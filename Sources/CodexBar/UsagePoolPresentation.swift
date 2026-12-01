@@ -43,6 +43,7 @@ final class UsagePoolPresentation {
     var accountLabels: [String: String] = [:]
     var errors: [String] = []
     var refreshing = false
+    var liveAgentCount: LiveAgentCount?
     private(set) var accounts: [UsagePoolForecast.Account] = []
     private var codexSnapshot: UsageSnapshot?
     private var codexInputs: [CodexAccountUsageSnapshot] = []
@@ -53,10 +54,19 @@ final class UsagePoolPresentation {
         self.codexAccounts.first(where: \.isActive) ?? self.codexAccounts.first
     }
 
-    /// Overview shows only the login in use, never a stand-in; the Claude tab keeps every login.
     var activeClaudeAccount: UsagePoolForecast.Account? {
         self.accounts.first(where: UsagePoolViewModel.isInUse)
     }
+    var claudeOverviewRows: [UsagePoolAccountRow] {
+        let active = self.activeClaudeAccount
+        let work = self.accounts.first(where: UsagePoolFleet.isCurrentWork)
+        let selected = [active, work?.id == active?.id ? nil : work].compactMap(\.self)
+        return selected.compactMap { account in
+            guard let index = self.accounts.firstIndex(where: { $0.id == account.id }) else { return nil }
+            return UsagePoolFleet.row(account, name: self.name(account, index: index), now: self.model.now)
+        }
+    }
+
     /// Whether the last token scan of each provider saw every log on disk.
     private(set) var scanStatus: [CostUsageScanStatus] = []
     private var scanStatusCheckedAt: Date?

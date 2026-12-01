@@ -12,6 +12,7 @@ struct UsagePoolPresentationAcceptanceTests {
         let files = [
             "UsagePoolPopoverView.swift", "UsagePoolAccountRowView.swift", "UsagePoolPaceGauge.swift",
             "UsagePoolViewModel.swift", "UsagePoolFleet.swift", "UsagePoolPresentation.swift", "AllAccountsUsageCard.swift",
+            "ClaudeAccountCard.swift",
         ]
         let banned = ["vs pace", "pts", "points ahead", "where you should be", "left out", "most room"]
         for file in files {
@@ -71,6 +72,83 @@ struct UsagePoolPresentationAcceptanceTests {
         let expired = window(reset: nil, stale: true, measuredAt: now.addingTimeInterval(-8 * 86400))
         #expect(UsagePoolAccountRowView.topUp(expired, now: now) == "Reset since last read")
         #expect(UsagePoolAccountRowView.readingNote(expired, measuredAt: nil, now: now) == "Estimated")
+    }
+
+    @Test func claudeHeaderDistinguishesReadabilityFromAccountRole() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func status(
+            _ age: TimeInterval, active: Bool, failure: ClaudeSwapUsage.ReadFailure? = nil)
+            -> (text: String, green: Bool)
+        {
+            var account = UsagePoolForecast.Account(
+                id: "claude:cswap:3",
+                displayName: "Work-3",
+                weekly: nil,
+                measuredAt: now.addingTimeInterval(-age),
+                isCurrentLogin: active)
+            account.claudeReadFailure = failure
+            let row = UsagePoolFleet.row(account, name: account.displayName, now: now)
+            return ClaudeAccountCard(row: row, tint: .orange, now: now).headerStatus
+        }
+        #expect(status(0, active: false) == ("live", true))
+        #expect(status(720, active: true) == ("12m ago", true))
+        #expect(status(7200, active: true) == ("2h ago", true))
+        #expect(status(7200, active: false) == ("2h ago", false))
+        #expect(status(60, active: true, failure: .noSeat) == ("no seat", false))
+        #expect(status(60, active: true, failure: .signInNeeded) == ("sign in", false))
+        #expect(status(720, active: false, failure: .rateLimited) == ("12m ago", false))
+    }
+
+    @Test func claudeCardSelectsOneResetAndOnlyElevatesFableAboveEighty() throws {
+        let now = UsagePoolPopoverTests.date("2026-12-01T12:42:00Z")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        func card(session: Double, week: Double, fable: Double) -> ClaudeAccountCard {
+            let scoped = UsagePoolPopoverTests.window(fable, "2026-12-01T13:00:00Z")
+            let account = UsagePoolForecast.Account(
+                id: "claude:cswap:3",
+                displayName: "Work-3",
+                weekly: UsagePoolPopoverTests.window(week, "2026-12-02T05:00:00Z"),
+                session: UsagePoolPopoverTests.window(session, "2026-12-01T13:30:00Z", minutes: 300),
+                scoped: [.init(id: "fable", title: "Fable", window: scoped)],
+                measuredAt: now)
+            let row = UsagePoolFleet.row(account, name: account.displayName, now: now)
+            return ClaudeAccountCard(row: row, tint: .orange, now: now)
+        }
+        let nearLimit = card(session: 40, week: 95, fable: 80)
+        #expect(nearLimit.windows.map(\.title) == ["5h", "Week"])
+        #expect(nearLimit.resetWindow?.title == "Week")
+        #expect(nearLimit.projection?.text.hasPrefix("5% left · Out ") == true)
+        #expect(nearLimit.projection?.warning == true)
+
+        let nextReset = card(session: 40, week: 49, fable: 81)
+        #expect(nextReset.windows.map(\.title) == ["5h", "Week", "Fable"])
+        #expect(nextReset.resetWindow?.title == "Fable")
+
+        let exhausted = card(session: 100, week: 95, fable: 80)
+        let session = try #require(exhausted.exhaustedWindow)
+        #expect(session.title == "5h")
+        #expect(exhausted.projection == nil)
+        #expect(exhausted.resetText(session, exhausted: true, calendar: calendar) == "5h used up · back 13:30 · in 48m")
+    }
+
+    @Test func claudeExpiredReadingUsesEstimatedZeroAndPastReset() throws {
+        let now = UsagePoolPopoverTests.date("2026-12-01T12:42:00Z")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let account = UsagePoolForecast.Account(
+            id: "claude:cswap:1",
+            displayName: "Work-1",
+            weekly: UsagePoolPopoverTests.window(100, "2026-11-30T20:59:00Z"),
+            measuredAt: now.addingTimeInterval(-86400))
+        let row = UsagePoolFleet.row(account, name: account.displayName, now: now)
+        let card = ClaudeAccountCard(row: row, tint: .orange, now: now)
+        let window = try #require(card.resetWindow)
+        #expect(window.awaitingRead)
+        #expect(ClaudeAccountCard.percentText(window) == "≈0%")
+        #expect(window.pacePoints == nil)
+        #expect(card.exhaustedWindow == nil)
+        #expect(card.resetText(window, calendar: calendar) == "reset Mon 20:59")
     }
 
     @Test func deltasUseBareIntegersAndStateColours() {

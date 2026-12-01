@@ -316,8 +316,10 @@ struct UsagePoolViewModel {
     /// about half of the weekly allowance.
     static func paceTitle(_ position: UsagePoolForecast.PacePosition) -> String {
         guard let delta = position.delta else { return "No pace" }
+        let points = Int((delta * 100).rounded())
+        guard points != 0 else { return "On pace" }
         let label = abs(delta) <= 0.10 + 0.000000001 ? "On pace" : delta > 0 ? "Fast" : "Slow"
-        return "\(label) \(UsagePoolPaceGauge.signed(Int((delta * 100).rounded())))"
+        return "\(label) \(UsagePoolPaceGauge.signed(points))"
     }
 
     /// Percentage points of the weekly allowance ahead of or behind an even pace.
