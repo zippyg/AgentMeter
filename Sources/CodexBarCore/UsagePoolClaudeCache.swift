@@ -113,7 +113,9 @@ public enum UsagePoolClaudeCache {
             // The JSON feed rounds its timestamp to seconds.
             let cacheIsNewer = difference.map { $0 > 1 } == true
             let sameReading = difference.map { abs($0) <= 1 } == true
-            let useCache = cacheIsNewer || snapshot.windows.isEmpty
+            let useCache = snapshot.windows.isEmpty || (cached?.measuredAt.map {
+                $0 > (measuredAt ?? .distantPast)
+            } == true && (cached?.session != nil || cached?.weekly != nil || cached?.scoped.isEmpty == false))
             let feedFailure = snapshot.claudeSwapReading?.failure
             let failure = cacheIsNewer && feedFailure != .disabled ? cached?.claudeReadFailure
                 : feedFailure ?? (sameReading || useCache ? cached?.claudeReadFailure : nil)
@@ -139,13 +141,12 @@ public enum UsagePoolClaudeCache {
             account.claudeLimitResets = cached?.claudeLimitResets
             account.claudeAddedAt = cached?.claudeAddedAt
             account.claudeStatusLineAccountKey = cached?.claudeStatusLineAccountKey ?? feedKey
-            let latest = [cached?.measuredAt, measuredAt].compactMap { $0 }.max()
-            return self.withStatusLine(account, now: now, newerThan: latest, read: statusLineUsage)
+            return self.withStatusLine(account, now: now, read: statusLineUsage)
         }
     }
 
     private static func withStatusLine(
-        _ account: UsagePoolForecast.Account, now: Date, newerThan: Date? = nil, read: (String) -> Data?)
+        _ account: UsagePoolForecast.Account, now: Date, read: (String) -> Data?)
         -> UsagePoolForecast.Account
     {
         switch account.claudeReadFailure {
@@ -156,12 +157,11 @@ public enum UsagePoolClaudeCache {
               let record = try? JSONDecoder().decode(StatusLineRecord.self, from: data),
               record.account_key == key, record.measured_at.isFinite else { return account }
         let measured = Date(timeIntervalSince1970: record.measured_at)
-        guard (0...self.liveReadingAge).contains(now.timeIntervalSince(measured)),
-              measured > (newerThan ?? account.measuredAt ?? .distantPast) else { return account }
+        guard measured <= now, measured > (account.measuredAt ?? .distantPast) else { return account }
         let limits = record.rate_limits
         guard [limits.five_hour, limits.seven_day].compactMap({ $0 }).allSatisfy(\.isValid) else { return account }
-        let session = limits.five_hour?.rate(minutes: 300, now: now)
-        let weekly = limits.seven_day?.rate(minutes: 10080, now: now)
+        let session = limits.five_hour?.rate(minutes: 300)
+        let weekly = limits.seven_day?.rate(minutes: 10080)
         guard session != nil || weekly != nil else { return account }
 
         var live = UsagePoolForecast.Account(
@@ -186,11 +186,10 @@ public enum UsagePoolClaudeCache {
                     self.used_percentage.isFinite && (0...100).contains(self.used_percentage) && self.resets_at.isFinite
                 }
 
-                func rate(minutes: Int, now: Date) -> RateWindow? {
-                    let reset = Date(timeIntervalSince1970: self.resets_at)
-                    guard reset > now else { return nil }
+                func rate(minutes: Int) -> RateWindow {
                     return RateWindow(
-                        usedPercent: self.used_percentage, windowMinutes: minutes, resetsAt: reset, resetDescription: nil)
+                        usedPercent: self.used_percentage, windowMinutes: minutes,
+                        resetsAt: Date(timeIntervalSince1970: self.resets_at), resetDescription: nil)
                 }
             }
 

@@ -186,7 +186,7 @@ extension ClaudeAccountCard {
         if recent, self.windows.contains(where: { !$0.awaitingRead }) {
             return ("live", "Live reading \(ago)", .green)
         }
-        return (ago, "Last read \(ago), estimated", .amber)
+        return (age < 60 ? ago : "as of \(ago)", "Last read \(ago), estimated", .amber)
     }
 
     private var allWindows: [UsagePoolAccountRow.Window] {
