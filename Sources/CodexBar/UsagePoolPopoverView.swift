@@ -133,31 +133,14 @@ struct UsagePoolPopoverView: View {
                 }
             }
         }.poolCard()
-        if let account = self.state.activeClaudeAccount {
-            self.overviewCard(account, provider: .claude)
-        } else if !self.state.accounts.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                self.brand(.claude, showsPlan: false)
-                Label("No active login", systemImage: "person.crop.circle.badge.questionmark")
-                    .fontWeight(.medium)
-            }.poolCard()
-        } else { self.empty("Claude").poolCard() }
-        if self.state.codexAccounts.isEmpty { self.empty("Codex").poolCard() }
-        if let account = self.state.codexAccount, UsagePoolViewModel.isInUse(account) {
-            self.overviewCard(account, provider: .codex)
-        } else if !self.state.codexAccounts.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                self.brand(.codex, showsPlan: false)
-                Label("No active login", systemImage: "person.crop.circle.badge.questionmark")
-                    .fontWeight(.medium)
-            }.poolCard()
-        }
+        self.fleetHeader(.claude, showsActiveLogin: true)
+        self.fleetHeader(.codex, showsActiveLogin: true)
     }
 
     @ViewBuilder private var claude: some View {
+        self.fleetHeader(.claude)
         if !self.state.accounts.isEmpty {
             let fleet = self.state.claudeFleet
-            self.fleetHeader(.claude)
             VStack(alignment: .leading, spacing: 10) {
                 let selected = self.state.claudeOverviewRows
                 let otherRows = fleet.rows.filter { row in !selected.contains { $0.id == row.id } }
@@ -179,7 +162,7 @@ struct UsagePoolPopoverView: View {
                 if let result = self.model.claude { self.runwayLine(result) }
             }.poolCard()
             self.comingUp.poolCard()
-        } else { self.empty("Claude").poolCard() }
+        }
     }
 
     private func claudeAccountRows(_ rows: [UsagePoolAccountRow]) -> some View {
@@ -216,48 +199,6 @@ struct UsagePoolPopoverView: View {
         .foregroundStyle(self.secondaryText)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(engine) \(count)")
-    }
-
-    private func overviewCard(_ account: UsagePoolForecast.Account, provider: UsageProvider) -> some View {
-        let accounts = provider == .claude ? self.state.accounts : self.state.codexAccounts
-        let index = accounts.firstIndex { $0.id == account.id } ?? 0
-        let row = UsagePoolFleet.row(account, name: self.state.name(account, index: index), now: self.model.now)
-        let tint = provider == .claude ? self.claudeColor : self.codexColor
-        let session: UsagePoolAccountRow.Window? = if provider == .claude, account.session?.windowMinutes == 300,
-                         let reset = row.session?.topUp, reset > self.model.now {
-            row.session
-        } else {
-            nil
-        }
-        return VStack(alignment: .leading, spacing: 10) {
-            self.brand(provider, showsPlan: false)
-            HStack {
-                UsagePoolAccountDot(status: row.status, hasReading: row.hasReading)
-                Text(row.name).font(.system(size: 14, weight: .medium))
-                Spacer()
-                Text("Active").font(.subheadline).foregroundStyle(self.secondaryText)
-            }
-            if let session { self.overviewUsageBar(session, tint: tint) }
-            if let week = row.weekly { self.overviewUsageBar(week, tint: tint) }
-            if session == nil && row.weekly == nil {
-                Text("No last reading available").font(.subheadline).foregroundStyle(self.secondaryText)
-            }
-        }.poolCard()
-    }
-
-    private func overviewUsageBar(_ window: UsagePoolAccountRow.Window, tint: Color) -> some View {
-        HStack(spacing: 8) {
-            Text(window.title)
-                .foregroundStyle(self.secondaryText)
-                .frame(width: 42, alignment: .leading)
-            UsageProgressBar(percent: window.usedPercent, tint: window.isStale ? tint.opacity(0.45) : tint,
-                             accessibilityLabel: window.title)
-                .accessibilityHidden(true)
-            Text("\(Int(window.usedPercent.rounded()))%")
-                .frame(width: 38, alignment: .trailing)
-        }
-        .font(.system(size: 12))
-        .accessibilityElement(children: .combine)
     }
 
     private var overallPaceGauge: some View {
@@ -298,21 +239,53 @@ struct UsagePoolPopoverView: View {
                 ? UsagePoolViewModel.paceUnavailableDetail(self.paceAccount(provider), now: self.model.now) : nil)
     }
 
-    private func fleetHeader(_ provider: UsageProvider) -> some View {
-        let fleet = provider == .claude ? self.state.claudeFleet : self.state.codexFleet
-        let total = provider == .claude ? self.state.accounts.count : self.state.codexAccounts.count
-        return VStack(alignment: .leading, spacing: 8) {
-            self.brand(provider, showsPlan: false, showsPace: true)
-            UsagePoolFleetStrip(fleet: fleet, total: total, now: self.model.now) {
-                self.providerPaceGauge(provider, showsLogins: false)
+    @ViewBuilder
+    private func fleetHeader(_ provider: UsageProvider, showsActiveLogin: Bool = false) -> some View {
+        let isClaude = provider == .claude
+        let accounts = isClaude ? self.state.accounts : self.state.codexAccounts
+        if accounts.isEmpty {
+            self.empty(isClaude ? "Claude" : "Codex").poolCard()
+        } else {
+            let fleet = isClaude ? self.state.claudeFleet : self.state.codexFleet
+            VStack(alignment: .leading, spacing: 8) {
+                self.brand(provider, showsPlan: false, showsPace: true)
+                UsagePoolFleetStrip(fleet: fleet, now: self.model.now,
+                                    showsNextTopUp: !showsActiveLogin) {
+                    self.providerPaceGauge(provider, showsLogins: false)
+                }
+                if showsActiveLogin {
+                    Divider()
+                    self.overviewFooter(accounts: accounts, nextTopUp: fleet.nextTopUp)
+                }
+            }.poolCard()
+        }
+    }
+
+    private func overviewFooter(accounts: [UsagePoolForecast.Account], nextTopUp: UsagePoolFleet.TopUp?) -> some View {
+        HStack(spacing: 6) {
+            if let index = accounts.firstIndex(where: UsagePoolViewModel.isInUse) {
+                UsagePoolAccountDot(status: .active).accessibilityHidden(true)
+                Text(self.state.name(accounts[index], index: index)).fontWeight(.semibold)
+                Text("Active").foregroundStyle(self.secondaryText)
+            } else {
+                Label("No active login", systemImage: "person.crop.circle.badge.questionmark")
+                    .fontWeight(.medium)
             }
-        }.poolCard()
+            Spacer(minLength: 4)
+            if let nextTopUp {
+                let time = UsagePoolFleet.topUpText(nextTopUp.at, now: self.model.now)
+                Text("Next top-up \(time)")
+                    .foregroundStyle(self.secondaryText)
+                    .layoutPriority(1)
+                    .help("\(nextTopUp.name) · \(UsagePoolFleet.relativeText(nextTopUp.at, now: self.model.now))")
+            }
+        }
+        .font(.subheadline)
+        .lineLimit(1)
     }
 
     @ViewBuilder private var codex: some View {
-        if !self.state.codexAccounts.isEmpty {
-            self.fleetHeader(.codex)
-        } else { self.empty("Codex").poolCard() }
+        self.fleetHeader(.codex)
         ForEach(self.model.codexSections) { section in
             VStack(alignment: .leading, spacing: 10) {
                 switch section {

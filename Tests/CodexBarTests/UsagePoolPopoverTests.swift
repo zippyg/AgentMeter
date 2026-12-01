@@ -83,17 +83,24 @@ struct UsagePoolPopoverTests {
         #expect(host.fittingSize.height <= 680 && host.fittingSize.height > 300, "\(host.fittingSize.height)")
     }
 
-    @Test func overviewDeduplicatesActiveWorkLoginAndKeepsCompactLabels() throws {
+    @Test func overviewUsesActiveLoginsAndKeepsFleetTopUpTimesInPrivacyMode() throws {
         let state = try Self.captureFixture()
         #expect(state.accounts.first?.isActive == false)
         #expect(state.activeClaudeAccount?.isActive == true)
         #expect(state.accounts.filter { !$0.isActive }.count == 3)
         let active = try #require(state.activeClaudeAccount)
         #expect(state.accounts.filter(\.isActive).map(\.id) == [active.id])
-        #expect(state.claudeOverviewRows.map(\.id) == [active.id])
+        let activeIndex = try #require(state.accounts.firstIndex { $0.id == active.id })
+        let activeCodex = try #require(state.codexAccounts.first(where: UsagePoolViewModel.isInUse))
+        let claudeTopUp = try #require(state.claudeFleet.nextTopUp)
+        let codexTopUp = try #require(state.codexFleet.nextTopUp)
+        #expect(state.name(active, index: activeIndex) == active.displayName)
+        #expect(state.name(activeCodex, index: 0) == activeCodex.displayName)
         state.hideNames = true
-        #expect(state.claudeOverviewRows.first?.name.hasPrefix("Login ") == true)
-        #expect(state.name(active, index: state.accounts.firstIndex { $0.isActive }!).hasPrefix("Login "))
+        #expect(state.name(active, index: activeIndex) == "Login \(activeIndex + 1)")
+        #expect(state.name(activeCodex, index: 0) == "Login 1")
+        #expect(state.claudeFleet.nextTopUp?.at == claudeTopUp.at)
+        #expect(state.codexFleet.nextTopUp?.at == codexTopUp.at)
         // With no chosen login (personal overflow only), Overview never stands in a saved login.
         let idle = UsagePoolPresentation()
         idle.update(accounts: state.accounts.map { account in
@@ -103,7 +110,51 @@ struct UsagePoolPopoverTests {
         }, codex: nil, sources: [], now: state.model.now)
         #expect(idle.accounts.count == 4)
         #expect(idle.activeClaudeAccount == nil)
-        #expect(idle.claudeOverviewRows.isEmpty)
+    }
+
+    @Test func fleetHeadroomAndPaceExcludeUnusableWeeklyReadings() throws {
+        let now = Self.now
+        let weekStart = now.addingTimeInterval(-84 * 3600)
+        let topUp = weekStart.addingTimeInterval(168 * 3600)
+        func login(_ id: String, used: Double, measuredAt: Date?) -> UsagePoolForecast.Account {
+            .init(id: id, displayName: id,
+                  weekly: .init(usedPercent: used, windowMinutes: 10080, resetsAt: topUp, resetDescription: nil),
+                  measuredAt: measuredAt)
+        }
+
+        let live = login("login-a", used: 75, measuredAt: now)
+        let stale = login("login-b", used: 0, measuredAt: now.addingTimeInterval(-2 * 3600))
+        var noSeat = login("login-c", used: 0, measuredAt: now)
+        noSeat.claudeReadFailure = .noSeat
+        let neverRead = login("login-d", used: 0, measuredAt: nil)
+        let accounts = [live, stale, noSeat, neverRead]
+
+        let fleet = UsagePoolFleet.make(accounts: accounts, now: now)
+        #expect(fleet.displayedHeadroomPoints == 25)
+        #expect(fleet.capacityPoints == 100)
+        #expect(fleet.loginCountText == "1 of 4 logins")
+        let model = UsagePoolViewModel(now: now, claude: nil, codex: nil, claudeAccounts: accounts,
+                                       codexAccounts: [live, stale, neverRead])
+        for position in [model.claudePosition, model.codexPosition] {
+            let pace = try #require(position)
+            #expect(pace.contributions.map(\.accountID) == [live.id])
+            #expect(UsagePoolViewModel.paceTitle(pace) == "Fast +25")
+        }
+        #expect(model.overallPaceTitle == "Fast +25")
+
+        let personal = login("login-e", used: 96, measuredAt: now)
+        let unreadable = login("login-f", used: 80, measuredAt: nil)
+        let claude = UsagePoolFleet.make(accounts: accounts + [personal, unreadable], now: now)
+        #expect(claude.displayedHeadroomPoints == 29)
+        #expect(claude.capacityPoints == 200)
+        #expect(claude.loginCountText == "2 of 6 logins")
+
+        let pro20x = login("login-g", used: 71, measuredAt: now)
+        let pro10x = login("login-h", used: 100, measuredAt: now)
+        let codex = UsagePoolFleet.make(accounts: [pro20x, pro10x], now: now)
+        #expect(codex.displayedHeadroomPoints == 29)
+        #expect(codex.capacityPoints == 200)
+        #expect(codex.loginCountText == nil)
     }
 
     /// During personal overflow, the active dot and Overview follow the signed-in login, not the
@@ -428,7 +479,7 @@ struct UsagePoolPopoverTests {
         return aggregate.engines.map { .init(user: NSUserName(), usage: $0, stale: false) }
     }
 
-    @Test func overviewOrdersActionsAndKeepsProviderRunwaysSeparate() throws {
+    @Test func ordersActionsAndKeepsProviderRunwaysSeparate() throws {
         let state = try Self.fixture()
         #expect(state.errors.isEmpty)
         #expect(state.model.results.count == 2)
@@ -1096,6 +1147,19 @@ struct UsagePoolPopoverTests {
                 try Self.capture(view, size: NSSize(width: 380, height: 680), dark: dark,
                     to: output.appendingPathComponent("\(tab.rawValue.lowercased())-fresh-week-\(dark ? "dark" : "light").png"))
             }
+        }
+
+        let warning = UsagePoolPresentation()
+        warning.update(accounts: state.accounts,
+            codex: .init(primary: nil, secondary: Self.window(71, "2026-11-08T10:00:00Z"),
+                         updatedAt: state.model.now, identity: .init(providerID: .codex, accountEmail: nil,
+                         accountOrganization: nil, loginMethod: "pro")), sources: [], now: state.model.now)
+        warning.liveAgentCount = state.liveAgentCount
+        #expect(warning.codexFleet.allExhausted != nil)
+        for dark in [false, true] {
+            let view = UsagePoolPopoverView(state: warning).environment(\.colorScheme, dark ? .dark : .light)
+            try Self.capture(view, size: NSSize(width: 380, height: 680), dark: dark,
+                to: output.appendingPathComponent("overview-empty-window-\(dark ? "dark" : "light").png"))
         }
     }
 
