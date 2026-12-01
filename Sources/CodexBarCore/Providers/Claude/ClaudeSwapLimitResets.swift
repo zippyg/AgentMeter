@@ -10,7 +10,13 @@ public enum ClaudeSwapLimitResets {
         let slot: String
         let email: String
         let identity: String
+        let legacyIdentity: String
         let organization: String
+        let isActive: Bool
+
+        func matches(_ identity: String) -> Bool {
+            identity == self.identity || identity == self.legacyIdentity
+        }
     }
 
     struct Reading: Codable, Sendable {
@@ -24,6 +30,8 @@ public enum ClaudeSwapLimitResets {
         var failureKind: String? = nil
         /// Truncated SHA-256 of the token used, so a re-login clears an old backoff.
         var tokenFingerprint: String? = nil
+        var wasActive: Bool? = nil
+        var noSeat: Bool? = nil
     }
 
     static func fingerprint(_ token: String?) -> String? {
@@ -39,10 +47,18 @@ public enum ClaudeSwapLimitResets {
             guard let number = Int(slot), number > 0, String(number) == slot,
                   let metadata = accounts[slot], let email = metadata["email"] as? String,
                   !email.contains("/"), !email.contains("\\"),
-                  let identity = try? JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys]) else { return nil }
-            return Login(slot: slot, email: email,
-                         identity: SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined(),
-                         organization: metadata["organizationUuid"] as? String ?? "")
+                  let legacy = try? JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys]),
+                  let accountKey = ClaudeSwapUsage.statusLineAccountKey(
+                      email: email, organization: metadata["organizationUuid"] as? String) else { return nil }
+            let identity = ClaudeSwapUsage.signInKey(
+                accountKey: accountKey, uuid: metadata["uuid"] as? String, added: metadata["added"] as? String)
+            return Login(
+                slot: slot,
+                email: email,
+                identity: identity,
+                legacyIdentity: SHA256.hash(data: legacy).map { String(format: "%02x", $0) }.joined(),
+                organization: metadata["organizationUuid"] as? String ?? "",
+                isActive: root["activeAccountNumber"] as? Int == number)
         }
     }
 
@@ -58,7 +74,7 @@ public enum ClaudeSwapLimitResets {
     public static func cached(home: URL, now: Date) -> [String: ClaudeLimitResets] {
         let readings = self.readings(home: home)
         return Dictionary(uniqueKeysWithValues: self.logins(home: home).compactMap { login in
-            guard let reading = readings[login.slot], reading.identity == login.identity,
+            guard let reading = readings[login.slot], login.matches(reading.identity),
                   now.timeIntervalSince(reading.fetchedAt) >= 0,
                   now.timeIntervalSince(reading.fetchedAt) <= 7 * 86400, var resets = reading.resets else { return nil }
             resets.fetchedAt = reading.fetchedAt
@@ -74,94 +90,162 @@ public enum ClaudeSwapLimitResets {
     }()
 
     public static func refresh(home: URL, now: Date = Date(), manual: Bool = false) async {
-        await self.refresh(home: home, now: now, manual: manual,
-                           token: { self.accessToken($0, home: home, now: now) }, transport: self.grantTransport)
+        guard let cache = try? UsagePoolClaudeCache.accounts(home: home, now: now) else { return }
+        let accounts = UsagePoolClaudeCache.merging(feed: nil, cache: cache, now: now)
+        await self.refresh(home: home, accounts: accounts, now: now, manual: manual)
+    }
+
+    package static func refresh(
+        home: URL, accounts: [UsagePoolForecast.Account], now: Date = Date(), manual: Bool = false)
+        async
+    {
+        await self.refresh(
+            home: home,
+            accounts: accounts,
+            now: now,
+            manual: manual,
+            token: { self.accessToken($0, home: home, now: now) },
+            transport: self.grantTransport)
     }
 
     static func refresh(
-        home: URL, now: Date, manual: Bool = false,
-        token: @escaping @Sendable (Login) -> String?, transport: any ProviderHTTPTransport) async
+        home: URL, accounts: [UsagePoolForecast.Account], now: Date, manual: Bool = false,
+        token: @escaping @Sendable (Login) -> String?, transport: any ProviderHTTPTransport,
+        gap: Duration = .seconds(1)) async
     {
         guard await self.refreshGate.begin(home.path) else { return }
-        await self.fetchReadings(home: home, now: now, manual: manual, token: token, transport: transport)
+        await self.fetchReadings(
+            home: home,
+            accounts: accounts,
+            now: now,
+            manual: manual,
+            token: token,
+            transport: transport,
+            gap: gap)
         await self.refreshGate.end(home.path)
     }
 
     private static func fetchReadings(
-        home: URL, now: Date, manual: Bool,
-        token: @escaping @Sendable (Login) -> String?, transport: any ProviderHTTPTransport) async
+        home: URL, accounts: [UsagePoolForecast.Account], now: Date, manual: Bool,
+        token: @escaping @Sendable (Login) -> String?, transport: any ProviderHTTPTransport, gap: Duration) async
     {
+        let accounts = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
         var readings = self.readings(home: home)
         let logins = self.logins(home: home)
-        readings = readings.filter { slot, reading in
-            logins.contains { $0.slot == slot && $0.identity == reading.identity }
-        }
-        await withTaskGroup(of: (String, Reading)?.self) { group in
-            for login in logins {
-                let previous = readings[login.slot]
-                let accessToken = token(login)
-                let fingerprint = self.fingerprint(accessToken)
-                // A new token (re-login) skips any backoff or interval earned by the old one.
-                if let previous, previous.tokenFingerprint == fingerprint {
-                    if let next = previous.nextAttemptAt, next > now { continue }
-                    let interval: TimeInterval = manual ? 5 * 60 : 45 * 60
-                    let elapsed = now.timeIntervalSince(previous.attemptedAt)
-                    if manual ? elapsed <= interval : elapsed < interval { continue }
+        let clock = ContinuousClock()
+        let started = clock.now
+        var lastRequestEnded: ContinuousClock.Instant?
+        let interval: TimeInterval = 6 * 3600
+        for login in logins {
+            guard !Task.isCancelled else { return }
+            let previous = readings[login.slot]
+            if !login.isActive { readings[login.slot]?.wasActive = false }
+            guard let account = accounts["claude:cswap:\(login.slot)"],
+                  account.claudeStatusLineAccountKey == ClaudeSwapUsage.statusLineAccountKey(
+                      email: login.email, organization: login.organization),
+                  account.claudeReadFailure != .disabled,
+                  account.claudeReadFailure != .signInNeeded else { continue }
+            let attempt = account.claudeLastAttempt
+            guard Self.canProbe(attempt, now: now) else { continue }
+            let seatless = account.claudeReadFailure == .noSeat || (previous?.noSeat == true
+                && (account.measuredAt ?? .distantPast) <= (previous?.attemptedAt ?? .distantPast))
+            guard seatless || account.measuredAt != nil || attempt?.outcome == .success else { continue }
+            guard let accessToken = token(login) else { continue }
+            let fingerprint = self.fingerprint(accessToken)
+            let changedSignIn = previous.map {
+                !login.matches($0.identity) || ($0.tokenFingerprint != nil && $0.tokenFingerprint != fingerprint)
+            } ?? ((account.claudeAddedAt ?? .distantPast) > (attempt?.at ?? .distantFuture))
+            let becameActive = login.isActive && previous?.wasActive != true
+            let seatlessRetry = seatless && (manual || becameActive || changedSignIn)
+            if !changedSignIn, let next = previous?.nextAttemptAt, next > now { continue }
+            if !seatlessRetry {
+                let lastCheck = previous?.attemptedAt ?? account.claudeNoSeatObservedAt ?? .distantPast
+                guard now.timeIntervalSince(lastCheck) >= interval else { continue }
+            }
+            if let lastRequestEnded {
+                do { try await clock.sleep(until: lastRequestEnded.advanced(by: gap)) }
+                catch { return }
+            }
+            let elapsed = started.duration(to: clock.now).components
+            let attemptedAt = now.addingTimeInterval(
+                gap == .zero ? 0 : Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
+            // A switch or another cswap process may have changed eligibility during the gap.
+            let shared = UsagePoolClaudeCache.sharedAttempt(
+                home: home, slot: login.slot, email: login.email, organization: login.organization)
+            guard let current = self.logins(home: home).first(where: { $0.slot == login.slot }),
+                  current.identity == login.identity, current.isActive == login.isActive,
+                  Self.canProbe(shared, now: attemptedAt),
+                  shared?.outcome != .noSeat || seatless else { continue }
+            let prior = previous.flatMap { login.matches($0.identity) ? $0 : nil }
+            var reading = Reading(
+                identity: login.identity,
+                fetchedAt: prior?.fetchedAt ?? attemptedAt,
+                attemptedAt: attemptedAt,
+                resets: prior?.resets,
+                failed: true,
+                failures: prior?.failures,
+                tokenFingerprint: fingerprint,
+                wasActive: login.isActive,
+                noSeat: seatless)
+            do {
+                let response = try await ClaudeOAuthUsageFetcher.fetchUsage(
+                    accessToken: accessToken, includeLimitResets: true, detectClaudeVersion: false,
+                    now: attemptedAt, transport: transport)
+                try Task.checkCancellation()
+                reading.noSeat = false
+                reading.failures = 0
+                if let resets = response.limitResets {
+                    reading = Reading(
+                        identity: login.identity,
+                        fetchedAt: attemptedAt,
+                        attemptedAt: attemptedAt,
+                        resets: resets,
+                        failed: false,
+                        failures: 0,
+                        tokenFingerprint: fingerprint,
+                        wasActive: login.isActive,
+                        noSeat: false)
+                } else {
+                    reading.failureKind = "unavailable"
                 }
-                guard !Task.isCancelled else { break }
-                group.addTask {
-                    guard !Task.isCancelled else { return nil }
-                    var reading = Reading(identity: login.identity, fetchedAt: previous?.fetchedAt ?? now,
-                                          attemptedAt: now, resets: previous?.resets, failed: true,
-                                          failures: previous?.failures, tokenFingerprint: fingerprint)
-                    do {
-                        guard let accessToken else {
-                            reading.failureKind = "credentials"
-                            return (login.slot, reading)
-                        }
-                        let response = try await ClaudeOAuthUsageFetcher.fetchUsage(
-                            accessToken: accessToken, includeLimitResets: true, detectClaudeVersion: false,
-                            now: now, transport: transport)
-                        try Task.checkCancellation()
-                        guard let resets = response.limitResets else {
-                            reading.failureKind = "unavailable"
-                            return (login.slot, reading)
-                        }
-                        reading = Reading(identity: login.identity, fetchedAt: now, attemptedAt: now,
-                                          resets: resets, failed: false, failures: 0, tokenFingerprint: fingerprint)
-                    } catch {
-                        guard !Task.isCancelled else { return nil }
-                        reading.failureKind = "network"
-                        if let failure = error as? ClaudeGrantRequestError {
-                            let failures = min((previous?.failures ?? 0) + 1, 4)
-                            reading.failures = failures
-                            reading.failureKind = "http\(failure.status)"
-                            let delay = min(2 * 3600 * pow(2, Double(failures - 1)), 12 * 3600)
-                            reading.nextAttemptAt = max(now.addingTimeInterval(delay), failure.retryAfter ?? now)
-                        } else if case let ClaudeOAuthFetchError.rateLimited(retryAfter) = error {
-                            let failures = min((previous?.failures ?? 0) + 1, 4)
-                            reading.failures = failures
-                            reading.failureKind = "http429"
-                            reading.nextAttemptAt = max(
-                                now.addingTimeInterval(min(2 * 3600 * pow(2, Double(failures - 1)), 12 * 3600)),
-                                retryAfter ?? now)
-                        }
+            } catch {
+                guard !Task.isCancelled else { return }
+                reading.failureKind = "network"
+                if let failure = error as? ClaudeGrantRequestError {
+                    reading.failureKind = "http\(failure.status)"
+                    if failure.noSeat { reading.noSeat = true }
+                    if failure.status == 429 || failure.retryAfter != nil {
+                        Self.applyBackoff(to: &reading, retryAfter: failure.retryAfter)
                     }
-                    return (login.slot, reading)
+                } else if case let ClaudeOAuthFetchError.rateLimited(retryAfter) = error {
+                    reading.failureKind = "http429"
+                    Self.applyBackoff(to: &reading, retryAfter: retryAfter)
                 }
             }
-            for await result in group {
-                if let (slot, reading) = result { readings[slot] = reading }
-            }
+            lastRequestEnded = clock.now
+            readings[login.slot] = reading
         }
         guard !Task.isCancelled else { return }
         // Do not persist a result under a slot that was replaced while its request was in flight.
         let current = self.logins(home: home)
-        readings = readings.filter { slot, reading in current.contains { $0.slot == slot && $0.identity == reading.identity } }
+        readings = readings
+            .filter { slot, reading in current.contains { $0.slot == slot && $0.matches(reading.identity) } }
         let url = self.cacheURL(home: home)
         guard let data = try? JSONEncoder().encode(readings) else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: url, options: [.atomic])
+    }
+
+    private static func canProbe(_ attempt: ClaudeSwapUsage.Attempt?, now: Date) -> Bool {
+        attempt?.outcome != .rateLimited && attempt?.outcome != .signInNeeded && attempt?.outcome != .disabled
+            && (attempt?.retryAt ?? .distantPast) <= now
+    }
+
+    private static func applyBackoff(to reading: inout Reading, retryAfter: Date?) {
+        let failures = min((reading.failures ?? 0) + 1, 4)
+        reading.failures = failures
+        let delay = min(2 * 3600 * pow(2, Double(failures - 1)), 12 * 3600)
+        reading.nextAttemptAt = max(reading.attemptedAt.addingTimeInterval(delay), retryAfter ?? .distantPast)
     }
 
     static func accessToken(

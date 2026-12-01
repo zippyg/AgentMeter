@@ -1,10 +1,22 @@
 import Foundation
 
-/// Decodes only supplied cache bytes. Does not read disk, poll, switch accounts or retain emails.
+/// Merges local Claude account data without polling or switching accounts.
 public enum UsagePoolClaudeCache {
     package static let liveReadingAge: TimeInterval = 600
 
     public enum CacheError: Error { case invalidCache }
+
+    package static func accounts(home: URL, now: Date) throws -> [UsagePoolForecast.Account] {
+        let root = home.appendingPathComponent(".claude-swap-backup")
+        return try self.accounts(
+            usage: (try? Data(contentsOf: root.appendingPathComponent("cache/usage.json")))
+                ?? Data(#"{"schemaVersion":2,"accounts":{}}"#.utf8),
+            sequence: Data(contentsOf: root.appendingPathComponent("sequence.json")),
+            umbrella: (try? Data(contentsOf: root.appendingPathComponent("umbrella.json")))
+                ?? Data(#"{"enabled":false}"#.utf8),
+            umbrellaState: try? Data(contentsOf: root.appendingPathComponent("umbrella-state.json")),
+            now: now)
+    }
 
     public static func accounts(
         usage: Data, sequence: Data, umbrella: Data, umbrellaState: Data? = nil, now: Date,
@@ -43,7 +55,13 @@ public enum UsagePoolClaudeCache {
         var workNumber = 0
         return slots.map { slot in
             let metadata = sequence.accounts[String(slot)]
-            let reading = cache.accounts[String(slot)]
+            let cached = cache.accounts[String(slot)]
+            // Older cache schemas can omit identity. When present it must match the roster.
+            let reading: Reading? = cached.flatMap { row in
+                if let email = row.email, email != metadata?.email ||
+                    (row.organizationUuid ?? "") != (metadata?.organizationUuid ?? "") { return nil }
+                return row
+            }
             let personal = umbrella.enabled != false && metadata?.email != nil && metadata?.email == umbrella.personal
             if !personal { workNumber += 1 }
             let fallback = personal ? "Personal" : "Work-\(workNumber)"
@@ -80,10 +98,16 @@ public enum UsagePoolClaudeCache {
                 // sequence.json's activeAccountNumber is the login claude-swap has signed in now.
                 isCurrentLogin: sequence.activeAccountNumber.map { $0 == slot })
             account.claudeReadFailure = ClaudeSwapUsage.ReadFailure(status: nil, error: reading?.lastError)
+            account.claudeLastAttempt = reading?.attempt
+            account.claudeScopedMeasuredAt = scoped.isEmpty ? nil : measuredAt
+            account.updateClaudeResetState(now: now)
             account.claudeStatusLineAccountKey = ClaudeSwapUsage.statusLineAccountKey(
                 email: metadata?.email, organization: metadata?.organizationUuid)
             account.claudeAddedAt = metadata?.added.flatMap {
                 try? Date($0, strategy: .iso8601)
+            }
+            account.claudeSignInKey = account.claudeStatusLineAccountKey.map {
+                ClaudeSwapUsage.signInKey(accountKey: $0, uuid: metadata?.uuid, added: metadata?.added)
             }
             return account
         }
@@ -95,10 +119,16 @@ public enum UsagePoolClaudeCache {
         feed: [AgentMeterProviderSnapshot]?,
         cache: [UsagePoolForecast.Account],
         now: Date,
+        noSeatHistory: [String: Date] = [:],
         statusLineUsage: (String) -> Data? = { _ in nil }) -> [UsagePoolForecast.Account]
     {
         guard let feed, feed.contains(where: { $0.accountID != nil }) else {
-            return cache.map { self.withStatusLine($0, now: now, read: statusLineUsage) }
+            return cache.map {
+                self.withStatusLine(
+                    self.classify($0, history: noSeatHistory, now: now),
+                    now: now,
+                    read: statusLineUsage)
+            }
         }
         let cachedAccounts = Dictionary(uniqueKeysWithValues: cache.map { ($0.id, $0) })
         return feed.compactMap { snapshot in
@@ -106,20 +136,36 @@ public enum UsagePoolClaudeCache {
             let cached = cachedAccounts[snapshot.id]
             let feedKey = snapshot.claudeSwapReading?.accountKey
             if let cached, let rosterKey = cached.claudeStatusLineAccountKey, let feedKey, rosterKey != feedKey {
-                return self.withStatusLine(cached, now: now, read: statusLineUsage)
+                return self.withStatusLine(
+                    self.classify(cached, history: noSeatHistory, now: now), now: now, read: statusLineUsage)
             }
             let measuredAt = snapshot.claudeSwapReading?.measuredAt
             let difference = measuredAt.flatMap { date in cached?.measuredAt?.timeIntervalSince(date) }
             // The JSON feed rounds its timestamp to seconds.
             let cacheIsNewer = difference.map { $0 > 1 } == true
+            let feedAttempt = snapshot.claudeSwapReading?.attempt
+            let cacheAttempt = cached?.claudeLastAttempt
+            let attempt = if let cacheAttempt, feedAttempt == nil || cacheIsNewer ||
+                (feedAttempt?.at == nil && feedAttempt?.outcome == cacheAttempt.outcome) ||
+                (cacheAttempt.at ?? .distantPast) > (feedAttempt?.at ?? .distantFuture)
+            {
+                cacheAttempt
+            } else {
+                feedAttempt
+            }
             let sameReading = difference.map { abs($0) <= 1 } == true
             let useCache = snapshot.windows.isEmpty || (cached?.measuredAt.map {
                 $0 > (measuredAt ?? .distantPast)
             } == true && (cached?.session != nil || cached?.weekly != nil || cached?.scoped.isEmpty == false))
             let feedFailure = snapshot.claudeSwapReading?.failure
-            let failure = cacheIsNewer && feedFailure != .disabled ? cached?.claudeReadFailure
+            let failure = feedFailure == .disabled ? .disabled
+                : attempt?.outcome == .success ? nil
+                : attempt == cacheAttempt ? cached?.claudeReadFailure
                 : feedFailure ?? (sameReading || useCache ? cached?.claudeReadFailure : nil)
             let usage = snapshot.claudeSwapLastGoodSnapshot
+            let feedScoped = usage.extraRateWindows ?? []
+            let useCachedScopes = cached?.scoped.isEmpty == false && (feedScoped.isEmpty ||
+                (cached?.claudeScopedMeasuredAt ?? .distantPast) > (measuredAt ?? .distantPast))
             let name = cached?.displayName ?? snapshot.accountDisplayHint ?? "Account " + id.dropFirst("cswap:".count)
             let feedUnavailable = snapshot.lastError != nil || snapshot.status == .unavailable
                 || snapshot.status == .error
@@ -129,7 +175,7 @@ public enum UsagePoolClaudeCache {
                 displayName: name,
                 weekly: useCache ? cached?.weekly : usage.secondary,
                 session: useCache ? cached?.session : usage.primary,
-                scoped: useCache ? cached?.scoped ?? [] : usage.extraRateWindows ?? [],
+                scoped: useCachedScopes ? cached?.scoped ?? [] : feedScoped,
                 measuredAt: useCache ? cached?.measuredAt : measuredAt,
                 refusedSince: unavailable ? cached?.refusedSince ?? now : nil,
                 isActive: cached?.isActive ?? false,
@@ -138,11 +184,45 @@ public enum UsagePoolClaudeCache {
                 isRateLimited: failure == .rateLimited,
                 isCurrentLogin: cached?.isCurrentLogin ?? snapshot.isActiveCLI)
             account.claudeReadFailure = failure
+            account.claudeLastAttempt = attempt
+            account.claudeScopedMeasuredAt = account.scoped.isEmpty ? nil
+                : useCachedScopes ? cached?.claudeScopedMeasuredAt : measuredAt
+            account.updateClaudeResetState(now: now)
             account.claudeLimitResets = cached?.claudeLimitResets
             account.claudeAddedAt = cached?.claudeAddedAt
             account.claudeStatusLineAccountKey = cached?.claudeStatusLineAccountKey ?? feedKey
-            return self.withStatusLine(account, now: now, read: statusLineUsage)
+            account.claudeSignInKey = cached?.claudeSignInKey ?? feedKey
+            return self.withStatusLine(
+                self.classify(account, history: noSeatHistory, now: now), now: now, read: statusLineUsage)
         }
+    }
+
+    private static func classify(
+        _ account: UsagePoolForecast.Account, history: [String: Date], now: Date) -> UsagePoolForecast.Account
+    {
+        var account = account
+        let observed = account.claudeSignInKey.flatMap { history[$0] }
+        let attempt = account.claudeLastAttempt
+        switch attempt?.outcome {
+        case .signInNeeded, .disabled:
+            account.claudeNoSeatObservedAt = observed
+        case .success:
+            if let observed, let readAt = account.measuredAt ?? attempt?.at, readAt <= observed {
+                account.claudeNoSeatObservedAt = observed
+                account.claudeReadFailure = .noSeat
+            }
+        case .noSeat:
+            let stillSeatless = observed.flatMap { date in
+                account.measuredAt.map { $0 > date } == true ? nil : date
+            }
+            account.claudeNoSeatObservedAt = stillSeatless ?? attempt?.at ?? now
+        case .rateLimited, .failed, nil:
+            if let observed, account.measuredAt.map({ $0 > observed }) != true {
+                account.claudeNoSeatObservedAt = observed
+                account.claudeReadFailure = .noSeat
+            }
+        }
+        return account
     }
 
     private static func withStatusLine(
@@ -165,9 +245,14 @@ public enum UsagePoolClaudeCache {
         guard session != nil || weekly != nil else { return account }
 
         var live = UsagePoolForecast.Account(
-            id: account.id, displayName: account.displayName, weekly: weekly, session: session,
+            id: account.id, displayName: account.displayName, weekly: weekly, session: session, scoped: account.scoped,
             measuredAt: measured, isActive: account.isActive, isPersonal: account.isPersonal,
             calibratedCapacity: account.sizeEstimated ? nil : account.capacity, isCurrentLogin: account.isCurrentLogin)
+        live.claudeLastAttempt = account.claudeLastAttempt
+        live.claudeScopedMeasuredAt = account.claudeScopedMeasuredAt
+        live.claudeSignInKey = account.claudeSignInKey
+        live.claudeStatusLineAccountKey = account.claudeStatusLineAccountKey
+        live.updateClaudeResetState(now: now)
         live.claudeAddedAt = account.claudeAddedAt
         live.claudeLimitResets = account.claudeLimitResets
         live.claudeStatusLineExpiresAt = min(
@@ -202,6 +287,16 @@ public enum UsagePoolClaudeCache {
         let rate_limits: Limits
     }
 
+    static func sharedAttempt(home: URL, slot: String, email: String, organization: String) -> ClaudeSwapUsage
+    .Attempt? {
+        let file = home.appendingPathComponent(".claude-swap-backup/cache/usage.json")
+        guard let data = try? Data(contentsOf: file), data.count <= 2 * 1024 * 1024,
+              let cache = try? JSONDecoder().decode(Cache.self, from: data), [1, 2].contains(cache.schemaVersion),
+              let row = cache.accounts[slot], row.email == email,
+              (row.organizationUuid ?? "") == organization else { return nil }
+        return row.attempt
+    }
+
     private struct Cache: Decodable {
         let schemaVersion: Int
         let accounts: [String: Reading]
@@ -211,14 +306,44 @@ public enum UsagePoolClaudeCache {
         let fetchedAt: Double?
         let lastAttemptAt: Double?
         let lastError: String?
+        let backoffUntil: Double?
+        let claimUntil: Double?
+        let heldUntil: Double?
+        let email: String?
+        let organizationUuid: String?
 
-        enum CodingKeys: String, CodingKey { case lastGood, fetchedAt, lastAttemptAt, lastError }
+        var attempt: ClaudeSwapUsage.Attempt? {
+            let at = self.lastAttemptAt.flatMap(Self.date)
+            let succeeded = (self.lastError ?? "").isEmpty && self.lastGood != nil
+            let retryAt = [self.backoffUntil, self.claimUntil, self.heldUntil].compactMap { $0.flatMap(Self.date) }
+                .max()
+            guard at != nil || self.lastError != nil || succeeded || retryAt != nil else { return nil }
+            return ClaudeSwapUsage.Attempt(
+                at: at ?? (succeeded ? self.fetchedAt.flatMap(Self.date) : nil),
+                outcome: succeeded ? .success : .init(.init(status: nil, error: self.lastError)),
+                retryAt: retryAt)
+        }
+
+        private static func date(_ epoch: Double) -> Date? {
+            epoch.isFinite && epoch > 0 ? Date(timeIntervalSince1970: epoch) : nil
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case lastGood, fetchedAt, lastAttemptAt, lastError, backoffUntil, claimUntil, heldUntil, email,
+                 organizationUuid
+        }
+
         init(from decoder: Decoder) throws {
             let container = try? decoder.container(keyedBy: CodingKeys.self)
             self.lastGood = try? container?.decodeIfPresent(Windows.self, forKey: .lastGood)
             self.fetchedAt = try? container?.decodeIfPresent(Double.self, forKey: .fetchedAt)
             self.lastAttemptAt = try? container?.decodeIfPresent(Double.self, forKey: .lastAttemptAt)
             self.lastError = try? container?.decodeIfPresent(String.self, forKey: .lastError)
+            self.backoffUntil = try? container?.decodeIfPresent(Double.self, forKey: .backoffUntil)
+            self.claimUntil = try? container?.decodeIfPresent(Double.self, forKey: .claimUntil)
+            self.heldUntil = try? container?.decodeIfPresent(Double.self, forKey: .heldUntil)
+            self.email = try? container?.decodeIfPresent(String.self, forKey: .email)
+            self.organizationUuid = try? container?.decodeIfPresent(String.self, forKey: .organizationUuid)
         }
     }
     private struct Windows: Decodable {
@@ -257,6 +382,7 @@ public enum UsagePoolClaudeCache {
         let organizationUuid: String?
         let alias: String?
         let added: String?
+        let uuid: String?
     }
     private struct Umbrella: Decodable {
         let enabled: Bool?

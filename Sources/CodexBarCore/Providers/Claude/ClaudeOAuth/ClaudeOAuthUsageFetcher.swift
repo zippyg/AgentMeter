@@ -44,6 +44,7 @@ public enum ClaudeOAuthFetchError: LocalizedError, Sendable {
 struct ClaudeGrantRequestError: Error {
     let status: Int
     let retryAfter: Date?
+    let noSeat: Bool
 }
 
 enum ClaudeOAuthUsageFetcher {
@@ -95,8 +96,18 @@ enum ClaudeOAuthUsageFetcher {
             let response = try await transport.response(for: request)
             let data = response.data
             if includeLimitResets, [401, 403, 429].contains(response.statusCode) {
-                throw ClaudeGrantRequestError(status: response.statusCode,
-                                             retryAfter: Self.retryAfterDate(from: response.response, now: now))
+                throw ClaudeGrantRequestError(
+                    status: response.statusCode,
+                    retryAfter: Self.retryAfterDate(from: response.response, now: now),
+                    noSeat: response.statusCode == 403)
+            }
+            if includeLimitResets, response.statusCode != 200,
+               ClaudeSwapUsage.ReadFailure.isNoSeat(String(data: data, encoding: .utf8))
+            {
+                throw ClaudeGrantRequestError(
+                    status: response.statusCode,
+                    retryAfter: Self.retryAfterDate(from: response.response, now: now),
+                    noSeat: true)
             }
             switch response.statusCode {
             case 200:

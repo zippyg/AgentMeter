@@ -2,17 +2,14 @@ import CodexBarCore
 import Foundation
 
 extension UsageStore {
+    private static let claudeNoSeatHistoryKey = "claudeSwapNoSeatHistory"
+
     /// Read the switcher's existing cache during its normal refresh, with no extra provider polling.
     static func readUsagePoolClaudeCache(
         home: URL = FileManager.default.homeDirectoryForCurrentUser, now: Date = Date()) -> [UsagePoolForecast.Account]
     {
-        let root = home.appendingPathComponent(".claude-swap-backup")
         do {
-            var accounts = try UsagePoolClaudeCache.accounts(
-                usage: Data(contentsOf: root.appendingPathComponent("cache/usage.json")),
-                sequence: Data(contentsOf: root.appendingPathComponent("sequence.json")),
-                umbrella: Data(contentsOf: root.appendingPathComponent("umbrella.json")),
-                umbrellaState: try? Data(contentsOf: root.appendingPathComponent("umbrella-state.json")), now: now)
+            var accounts = try UsagePoolClaudeCache.accounts(home: home, now: now)
             let resets = ClaudeSwapLimitResets.cached(home: home, now: now)
             for index in accounts.indices { accounts[index].claudeLimitResets = resets[accounts[index].id] }
             return accounts
@@ -20,14 +17,29 @@ extension UsageStore {
     }
 
     /// Re-reads the switcher's files whenever its state folder changes, so the active login follows a
-    /// switch within a moment. No provider polling: these are the same local files read at refresh.
+    /// switch within a moment, and observe failures before a subsequent attempt replaces them.
     func startClaudeSwapStateWatch(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         guard self.claudeSwapStateWatcher == nil else { return }
         let reload: @Sendable () -> Void = { [weak self] in
             Task { @MainActor [weak self] in self?.reloadUsagePoolClaudeCache(home: home) }
         }
-        self.claudeSwapStateWatcher = ClaudeSwapStateWatcher(
-            directory: home.appendingPathComponent(".claude-swap-backup"), onChange: reload)
+        let root = home.appendingPathComponent(".claude-swap-backup")
+        self.claudeSwapStateWatcher = ClaudeSwapStateWatcher(directory: root) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isEnabled(.claude) else { return }
+                let previous = self.usagePoolClaudeAccounts
+                self.reloadUsagePoolClaudeCache(home: home)
+                if self.usagePoolClaudeAccounts.contains(where: { account in
+                    guard let prior = previous.first(where: { $0.id == account.id }) else { return true }
+                    return prior.claudeSignInKey != account.claudeSignInKey ||
+                        prior.isCurrentLogin != account.isCurrentLogin
+                }) {
+                    self.startClaudeGrantRefresh(home: home, manual: false)
+                }
+            }
+        }
+        self.claudeSwapUsageWatcher = ClaudeSwapStateWatcher(
+            directory: root.appendingPathComponent("cache"), filename: "usage.json", onChange: reload)
         self.claudeStatusLineWatcher = ClaudeSwapStateWatcher(
             directory: home.appendingPathComponent(".claude/usage-by-account"), filename: nil, onChange: reload)
     }
@@ -36,24 +48,46 @@ extension UsageStore {
         guard self.isEnabled(.claude) else { return }
         let now = Date()
         let statusLine = home.appendingPathComponent(".claude/usage-by-account", isDirectory: true)
-        self.usagePoolClaudeAccounts = UsagePoolClaudeCache.merging(
-            feed: self.claudeSwapAccounts, cache: Self.readUsagePoolClaudeCache(home: home, now: now), now: now
-        ) { key in
+        let defaults = UserDefaults.standard
+        let history = defaults.dictionary(forKey: Self.claudeNoSeatHistoryKey) as? [String: Date] ?? [:]
+        let accounts = UsagePoolClaudeCache.merging(
+            feed: self.claudeSwapAccounts, cache: Self.readUsagePoolClaudeCache(home: home, now: now), now: now,
+            noSeatHistory: history) { key in
             try? Data(contentsOf: statusLine.appendingPathComponent(key + ".json"))
         }
+        self.usagePoolClaudeAccounts = accounts
+        guard !accounts.isEmpty else { return }
+        var updated = [String: Date]()
+        for account in accounts {
+            if let key = account.claudeSignInKey, let observedAt = account.claudeNoSeatObservedAt {
+                updated[key] = observedAt
+            }
+        }
+        if updated != history { defaults.set(updated, forKey: Self.claudeNoSeatHistoryKey) }
     }
 
-    private func startClaudeGrantRefresh() {
-        guard (!SettingsStore.isRunningTests || self._test_claudeGrantRefresh != nil),
-              self.claudeGrantRefreshTask == nil else { return }
-        let manual = ProviderInteractionContext.current == .userInitiated
-        let fetch = self._test_claudeGrantRefresh
+    private func startClaudeGrantRefresh(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        manual: Bool = ProviderInteractionContext.current == .userInitiated)
+    {
+        guard !SettingsStore.isRunningTests || self._test_claudeGrantRefresh != nil else { return }
+        self.claudeGrantRefreshPending = true
+        self.claudeGrantManualPending = self.claudeGrantManualPending || manual
+        guard self.claudeGrantRefreshTask == nil else { return }
         self.claudeGrantRefreshTask = Task { [weak self] in
-            if let fetch {
-                await fetch()
-            } else {
-                await ClaudeSwapLimitResets.refresh(home: FileManager.default.homeDirectoryForCurrentUser, manual: manual)
-                self?.reloadUsagePoolClaudeCache()
+            while let self, self.claudeGrantRefreshPending, !Task.isCancelled {
+                let manual = self.claudeGrantManualPending
+                self.claudeGrantRefreshPending = false
+                self.claudeGrantManualPending = false
+                if let fetch = self._test_claudeGrantRefresh {
+                    await fetch()
+                } else {
+                    await ClaudeSwapLimitResets.refresh(
+                        home: home,
+                        accounts: self.usagePoolClaudeAccounts,
+                        manual: manual)
+                    self.reloadUsagePoolClaudeCache(home: home)
+                }
             }
             self?.claudeGrantRefreshTask = nil
         }

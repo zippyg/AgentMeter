@@ -100,13 +100,19 @@ struct ClaudeLimitResetsTests {
             return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: 200,
                                                    httpVersion: nil, headerFields: nil)!)
         }
-        await ClaudeSwapLimitResets.refresh(home: home, now: self.now,
-                                            token: { "invented-slot-\($0.slot)" }, transport: transport)
+        await self.refresh(
+            home: home,
+            now: self.now,
+            token: { "invented-slot-\($0.slot)" },
+            transport: transport)
         let cache = ClaudeSwapLimitResets.cached(home: home, now: self.now)
         #expect(cache["claude:cswap:1"]?.count(at: self.now) == 3)
         #expect(cache["claude:cswap:2"]?.count(at: self.now) == 0)
-        await ClaudeSwapLimitResets.refresh(home: home, now: self.now.addingTimeInterval(60),
-                                            token: { "invented-slot-\($0.slot)" }, transport: transport)
+        await self.refresh(
+            home: home,
+            now: self.now.addingTimeInterval(60),
+            token: { "invented-slot-\($0.slot)" },
+            transport: transport)
         #expect(await recorder.count == 2)
         let persisted = try String(contentsOf: ClaudeSwapLimitResets.cacheURL(home: home), encoding: .utf8)
         #expect(!persisted.contains("@"))
@@ -123,6 +129,24 @@ struct ClaudeLimitResetsTests {
         try Data(#"{"accounts":{"1":{"email":"invented@example.invalid","organizationUuid":"invented-org"}}}"#.utf8)
             .write(to: root.appendingPathComponent("sequence.json"))
         return home
+    }
+
+    private func refresh(
+        home: URL, now: Date, manual: Bool = false,
+        token: @escaping @Sendable (ClaudeSwapLimitResets.Login) -> String?, transport: any ProviderHTTPTransport,
+        accounts: [UsagePoolForecast.Account]? = nil, gap: Duration = .zero) async
+    {
+        let seated = ClaudeSwapLimitResets.logins(home: home).map { login in
+            var account = UsagePoolForecast.Account(
+                id: "claude:cswap:\(login.slot)", displayName: "Fixture", weekly: nil,
+                measuredAt: self.now.addingTimeInterval(-60))
+            account.claudeStatusLineAccountKey = ClaudeSwapUsage.statusLineAccountKey(
+                email: login.email, organization: login.organization)
+            return account
+        }
+        await ClaudeSwapLimitResets.refresh(
+            home: home, accounts: accounts ?? seated, now: now, manual: manual,
+            token: token, transport: transport, gap: gap)
     }
 
     private var success: ProviderHTTPTransportHandler {
@@ -192,18 +216,18 @@ struct ClaudeLimitResetsTests {
     func failuresKeepLastGoodWithAge(kind: Int) async throws {
         let home = try self.fixtureHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        await ClaudeSwapLimitResets.refresh(home: home, now: self.now, token: { _ in "fixture-token" }, transport: self.success)
-        let later = self.now.addingTimeInterval(2 * 3600)
+        await self.refresh(home: home, now: self.now, token: { _ in "fixture-token" }, transport: self.success)
+        let later = self.now.addingTimeInterval(6 * 3600)
         let failure = ProviderHTTPTransportHandler { request in
             if kind == -1 { throw URLError(.timedOut) }
             if kind == -2 { throw CancellationError() }
             return (Data("{}".utf8), HTTPURLResponse(url: request.url!, statusCode: kind,
                 httpVersion: nil, headerFields: ["Retry-After": "10800"])!)
         }
-        await ClaudeSwapLimitResets.refresh(home: home, now: later, token: { _ in "fixture-token" }, transport: failure)
+        await self.refresh(home: home, now: later, token: { _ in "fixture-token" }, transport: failure)
         let reading = try #require(ClaudeSwapLimitResets.cached(home: home, now: later)["claude:cswap:1"])
         #expect(reading.count(at: later) == 3)
-        #expect(reading.age(at: later) == "as of 2h ago")
+        #expect(reading.age(at: later) == "as of 6h ago")
         let persisted = try #require(ClaudeSwapLimitResets.readings(home: home)["1"])
         #expect(persisted.fetchedAt == self.now)
         #expect(persisted.attemptedAt == later)
@@ -212,39 +236,27 @@ struct ClaudeLimitResetsTests {
         #expect(ClaudeSwapLimitResets.cached(home: home, now: self.now.addingTimeInterval(7 * 86400 + 1)).isEmpty)
     }
 
-    @Test func cadenceBackoffAndSuccessReset() async throws {
+    @Test func manualRefreshStillUsesSixHoursForSeatedLogins() async throws {
         let home = try self.fixtureHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let recorder = ResetRequests()
-        let failed = ProviderHTTPTransportHandler { request in
+        let transport = ProviderHTTPTransportHandler { request in
             await recorder.record()
-            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!)
+            return (Data(Self.grants.utf8), HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: nil)!)
         }
-        var now = self.now
-        for hours in [2, 4, 8, 12, 12] {
-            await ClaudeSwapLimitResets.refresh(home: home, now: now, manual: true,
-                                                token: { _ in "fixture-token" }, transport: failed)
-            let reading = try #require(ClaudeSwapLimitResets.readings(home: home)["1"])
-            #expect(reading.nextAttemptAt == now.addingTimeInterval(Double(hours * 3600)))
-            let before = await recorder.count
-            await ClaudeSwapLimitResets.refresh(home: home, now: now.addingTimeInterval(Double(hours * 3600 - 1)),
-                manual: true, token: { _ in "fixture-token" }, transport: failed)
-            #expect(await recorder.count == before)
-            now = try #require(reading.nextAttemptAt)
+        for seconds in [0, 300, 21599, 21600] {
+            await self.refresh(
+                home: home,
+                now: self.now.addingTimeInterval(Double(seconds)),
+                manual: true,
+                token: { _ in "fixture-token" },
+                transport: transport)
         }
-        await ClaudeSwapLimitResets.refresh(home: home, now: now, token: { _ in "fixture-token" }, transport: self.success)
-        #expect(ClaudeSwapLimitResets.readings(home: home)["1"]?.failures == 0)
-        #expect(ClaudeSwapLimitResets.readings(home: home)["1"]?.nextAttemptAt == nil)
-        // Automatic reads wait 45 minutes; manual reads require strictly more than five minutes.
-        await ClaudeSwapLimitResets.refresh(home: home, now: now.addingTimeInterval(44 * 60),
-            token: { _ in "fixture-token" }, transport: failed)
-        #expect(await recorder.count == 5)
-        await ClaudeSwapLimitResets.refresh(home: home, now: now.addingTimeInterval(5 * 60), manual: true,
-            token: { _ in "fixture-token" }, transport: failed)
-        #expect(await recorder.count == 5)
-        await ClaudeSwapLimitResets.refresh(home: home, now: now.addingTimeInterval(5 * 60 + 1), manual: true,
-            token: { _ in "fixture-token" }, transport: failed)
-        #expect(await recorder.count == 6)
+        #expect(await recorder.count == 2)
     }
 
     @Test func newTokenClearsBackoff() async throws {
@@ -253,17 +265,29 @@ struct ClaudeLimitResetsTests {
         let recorder = ResetRequests()
         let failed = ProviderHTTPTransportHandler { request in
             await recorder.record()
-            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!)
+            return (Data(), HTTPURLResponse(
+                url: request.url!,
+                statusCode: 403,
+                httpVersion: nil,
+                headerFields: ["Retry-After": "7200"])!)
         }
-        await ClaudeSwapLimitResets.refresh(home: home, now: self.now, token: { _ in "stale-token" }, transport: failed)
+        await self.refresh(home: home, now: self.now, token: { _ in "stale-token" }, transport: failed)
         #expect(await recorder.count == 1)
         // Same token during backoff: no request.
-        await ClaudeSwapLimitResets.refresh(home: home, now: self.now.addingTimeInterval(3600), manual: true,
-            token: { _ in "stale-token" }, transport: failed)
+        await self.refresh(
+            home: home,
+            now: self.now.addingTimeInterval(3600),
+            manual: true,
+            token: { _ in "stale-token" },
+            transport: failed)
         #expect(await recorder.count == 1)
         // After a re-login the new token is tried at once and its success clears the backoff.
-        await ClaudeSwapLimitResets.refresh(home: home, now: self.now.addingTimeInterval(3600), manual: true,
-            token: { _ in "fresh-token" }, transport: self.success)
+        await self.refresh(
+            home: home,
+            now: self.now.addingTimeInterval(3600),
+            manual: true,
+            token: { _ in "fresh-token" },
+            transport: self.success)
         let reading = try #require(ClaudeSwapLimitResets.readings(home: home)["1"])
         #expect(reading.failures == 0)
         #expect(reading.nextAttemptAt == nil)
@@ -271,7 +295,7 @@ struct ClaudeLimitResetsTests {
         #expect(reading.tokenFingerprint?.contains("fresh") == false)
     }
 
-    @Test func automaticCadenceConcurrentLoginsAndExpiredTokenSkip() async throws {
+    @Test func automaticCadenceSerialLoginsAndExpiredTokenSkip() async throws {
         let home = try self.fixtureHome()
         defer { try? FileManager.default.removeItem(at: home) }
         try Data(#"{"accounts":{"1":{"email":"invented-one@example.invalid"},"2":{"email":"invented-two@example.invalid"},"3":{"email":"invented-expired@example.invalid"}}}"#.utf8)
@@ -292,30 +316,109 @@ struct ClaudeLimitResetsTests {
             }
             return "invented-slot-\(login.slot)"
         }
-        await ClaudeSwapLimitResets.refresh(home: home, now: now, token: tokens, transport: transport)
-        #expect(await recorder.maximum == 2)
+        await self.refresh(home: home, now: now, token: tokens, transport: transport, gap: .milliseconds(25))
+        #expect(await recorder.maximum == 1)
+        #expect(await recorder.shortestGap.map { $0 >= .milliseconds(25) } == true)
         #expect(await recorder.count == 2)
         #expect(ClaudeSwapLimitResets.cached(home: home, now: now)["claude:cswap:3"] == nil)
-        await ClaudeSwapLimitResets.refresh(home: home, now: now.addingTimeInterval(45 * 60 - 1),
-                                            token: tokens, transport: transport)
+        await self.refresh(
+            home: home,
+            now: now.addingTimeInterval(6 * 3600 - 1),
+            token: tokens,
+            transport: transport)
         #expect(await recorder.count == 2)
-        await ClaudeSwapLimitResets.refresh(home: home, now: now.addingTimeInterval(45 * 60),
-                                            token: tokens, transport: transport)
+        await self.refresh(
+            home: home,
+            now: now.addingTimeInterval(6 * 3600 + 1),
+            token: tokens,
+            transport: transport)
+        #expect(await recorder.count == 4)
+    }
+
+    @Test func seatlessRetriesRespectActivationSignInAndSharedBackoff() async throws {
+        let home = try self.fixtureHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let root = home.appendingPathComponent(".claude-swap-backup")
+        let sequence = root.appendingPathComponent("sequence.json")
+        let cache = root.appendingPathComponent("cache")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        let usage = cache.appendingPathComponent("usage.json")
+        let recorder = ResetRequests()
+        let transport = ProviderHTTPTransportHandler { request in
+            await recorder.record()
+            return (
+                Data(#"{"error":"Organization has disabled Claude subscription access"}"#.utf8),
+                HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!)
+        }
+        func update(active: Bool, added: String, error: String, retry: Date?) throws {
+            try Data("""
+            {"activeAccountNumber":\(active ? "1" : "null"),"accounts":{"1":{
+             "email":"invented@example.invalid","organizationUuid":"invented-org","added":"\(added)"}}}
+            """.utf8).write(to: sequence)
+            try Data("""
+            {"schemaVersion":2,"accounts":{"1":{
+             "email":"invented@example.invalid","organizationUuid":"invented-org",
+             "lastError":"\(error)","lastAttemptAt":\(self.now.timeIntervalSince1970),
+             "backoffUntil":\(retry?.timeIntervalSince1970 ?? 0)}}}
+            """.utf8).write(to: usage)
+        }
+        func check(after seconds: TimeInterval, manual: Bool = false) async throws {
+            let now = self.now.addingTimeInterval(seconds)
+            let cache = try UsagePoolClaudeCache.accounts(
+                usage: Data(contentsOf: usage), sequence: Data(contentsOf: sequence),
+                umbrella: Data("{}".utf8), now: now)
+            let accounts = UsagePoolClaudeCache.merging(feed: nil, cache: cache, now: now)
+            await self.refresh(
+                home: home,
+                now: now,
+                manual: manual,
+                token: { _ in "fixture-token" },
+                transport: transport,
+                accounts: accounts)
+        }
+
+        try update(active: false, added: "first", error: "http-403", retry: nil)
+        try await check(after: 0)
+        #expect(await recorder.count == 0)
+        try await check(after: 1, manual: true)
+        #expect(await recorder.count == 1)
+        #expect(ClaudeSwapLimitResets.readings(home: home)["1"]?.noSeat == true)
+        try await check(after: 21600)
+        #expect(await recorder.count == 1)
+        try await check(after: 21601)
+        #expect(await recorder.count == 2)
+
+        try update(active: true, added: "first", error: "http-403", retry: self.now.addingTimeInterval(24000))
+        try await check(after: 22000, manual: true)
+        #expect(await recorder.count == 2)
+        try update(active: true, added: "first", error: "http-429", retry: nil)
+        try await check(after: 24000, manual: true)
+        #expect(await recorder.count == 2)
+        try update(active: true, added: "first", error: "http-403", retry: nil)
+        try await check(after: 24001)
+        try await check(after: 24002)
+        #expect(await recorder.count == 3)
+
+        try update(active: true, added: "second", error: "http-403", retry: nil)
+        try await check(after: 24003)
         #expect(await recorder.count == 4)
     }
 
     @Test func cancellationDoesNotOverwriteOrThrottleGoodReading() async throws {
         let home = try self.fixtureHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        await ClaudeSwapLimitResets.refresh(home: home, now: self.now, token: { _ in "fixture-token" }, transport: self.success)
+        await self.refresh(home: home, now: self.now, token: { _ in "fixture-token" }, transport: self.success)
         let before = try Data(contentsOf: ClaudeSwapLimitResets.cacheURL(home: home))
         let transport = ProviderHTTPTransportHandler { _ in
             withUnsafeCurrentTask { $0?.cancel() }
             throw CancellationError()
         }
         let task = Task {
-            await ClaudeSwapLimitResets.refresh(home: home, now: self.now.addingTimeInterval(3600),
-                token: { _ in "fixture-token" }, transport: transport)
+            await self.refresh(
+                home: home,
+                now: self.now.addingTimeInterval(6 * 3600),
+                token: { _ in "fixture-token" },
+                transport: transport)
         }
         await task.value
         #expect(try Data(contentsOf: ClaudeSwapLimitResets.cacheURL(home: home)) == before)
@@ -363,10 +466,20 @@ private actor ConcurrentResetRequests {
     var count = 0
     var maximum = 0
     private var active = 0
+    private var finishedAt: ContinuousClock.Instant?
+    var shortestGap: Duration?
     func enter() {
+        if let finishedAt {
+            let gap = finishedAt.duration(to: ContinuousClock().now)
+            self.shortestGap = min(self.shortestGap ?? gap, gap)
+        }
         self.count += 1
         self.active += 1
         self.maximum = max(self.maximum, self.active)
     }
-    func leave() { self.active -= 1 }
+
+    func leave() {
+        self.active -= 1
+        self.finishedAt = ContinuousClock().now
+    }
 }
