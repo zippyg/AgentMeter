@@ -117,9 +117,34 @@ extension StatusItemController {
         }
     }
 
+    private func reportQALiveStatus() async {
+        let count = await Task.detached(priority: .utility, operation: LiveAgentCount.read).value
+        if let count {
+            fputs("AgentMeter QA agents: Claude \(count.claude.summary), Codex \(count.codex.summary), "
+                + "total \(count.total), partial \(count.partial)\n", stderr)
+        }
+        if let row = self.usagePoolPresentation.claudeOverviewRows.first(where: \.isActiveLogin),
+           let account = self.usagePoolPresentation.accounts.first(where: { $0.id == row.id })
+        {
+            let card = ClaudeAccountCard(row: row, tint: .orange, now: self.usagePoolPresentation.model.now)
+            fputs("AgentMeter QA active: \(row.id), \(card.freshness.label ?? card.freshness.help), "
+                + "dot \(card.freshness.tone), status line \(account.claudeStatusLineExpiresAt != nil)\n", stderr)
+        }
+    }
+
     func scheduleQAPopoverIfRequested() {
-        guard !SettingsStore.isRunningTests,
-              let tab = Self.qaPopoverTab(environment: ProcessInfo.processInfo.environment) else { return }
+        guard !SettingsStore.isRunningTests else { return }
+        let environment = ProcessInfo.processInfo.environment
+        if environment["AGENTMETER_QA_ALLOW"] == "1", environment["AGENTMETER_QA_LIVE_STATUS"] == "1" {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                guard let self, !self.hasPreparedForAppShutdown else { return }
+                self.store.reloadUsagePoolClaudeCache()
+                self.refreshUsagePoolPresentation()
+                await self.reportQALiveStatus()
+            }
+        }
+        guard let tab = Self.qaPopoverTab(environment: environment) else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self, !self.hasPreparedForAppShutdown else { return }
             if let range = Self.qaAnalyticsRange(environment: ProcessInfo.processInfo.environment) {

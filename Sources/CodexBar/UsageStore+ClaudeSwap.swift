@@ -23,17 +23,24 @@ extension UsageStore {
     /// switch within a moment. No provider polling: these are the same local files read at refresh.
     func startClaudeSwapStateWatch(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         guard self.claudeSwapStateWatcher == nil else { return }
-        self.claudeSwapStateWatcher = ClaudeSwapStateWatcher(
-            directory: home.appendingPathComponent(".claude-swap-backup")) { [weak self] in
+        let reload: @Sendable () -> Void = { [weak self] in
             Task { @MainActor [weak self] in self?.reloadUsagePoolClaudeCache(home: home) }
         }
+        self.claudeSwapStateWatcher = ClaudeSwapStateWatcher(
+            directory: home.appendingPathComponent(".claude-swap-backup"), onChange: reload)
+        self.claudeStatusLineWatcher = ClaudeSwapStateWatcher(
+            directory: home.appendingPathComponent(".claude/usage-by-account"), filename: nil, onChange: reload)
     }
 
     func reloadUsagePoolClaudeCache(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         guard self.isEnabled(.claude) else { return }
         let now = Date()
+        let statusLine = home.appendingPathComponent(".claude/usage-by-account", isDirectory: true)
         self.usagePoolClaudeAccounts = UsagePoolClaudeCache.merging(
-            feed: self.claudeSwapAccounts, cache: Self.readUsagePoolClaudeCache(home: home, now: now), now: now)
+            feed: self.claudeSwapAccounts, cache: Self.readUsagePoolClaudeCache(home: home, now: now), now: now
+        ) { key in
+            try? Data(contentsOf: statusLine.appendingPathComponent(key + ".json"))
+        }
     }
 
     private func startClaudeGrantRefresh() {

@@ -51,6 +51,9 @@ struct LiveAgentCountTests {
         #expect(count.claude == .init(sessions: 1, subagents: 1))
         #expect(count.codex == .init(sessions: 1, subagents: 1))
         #expect(count.total == 4)
+        #expect(count.claude.summary == "2 · 1 top · 1 sub")
+        #expect(count.codex.summary == "2 · 1 top · 1 sub")
+        #expect(LiveAgentCount.Breakdown(sessions: 1, subagents: 9).summary == "10 · 1 top · 9 sub")
         #expect(!count.partial)
         #expect(LiveAgentCount.read(processes: processes, t3PID: 99, database: database) { executables[$0] }.partial)
     }

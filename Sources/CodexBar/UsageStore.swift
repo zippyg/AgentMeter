@@ -144,6 +144,7 @@ final class UsageStore {
     @ObservationIgnored var _test_claudeGrantRefresh: (@Sendable () async -> Void)?
     @ObservationIgnored var claudeGrantRefreshTask: Task<Void, Never>?
     @ObservationIgnored var claudeSwapStateWatcher: ClaudeSwapStateWatcher?
+    @ObservationIgnored var claudeStatusLineWatcher: ClaudeSwapStateWatcher?
     var claudeSwapAccounts: [AgentMeterProviderSnapshot]?
     @ObservationIgnored var _test_claudeSwapFetch: (@Sendable () async throws -> [AgentMeterProviderSnapshot]?)?
     var accountSnapshots: [UsageProvider: [TokenAccountUsageSnapshot]] = [:]

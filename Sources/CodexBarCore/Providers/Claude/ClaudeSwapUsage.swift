@@ -1,4 +1,5 @@
 import CoreFoundation
+import Crypto
 import Foundation
 
 /// Sanitized account data only. The feed's email, alias and raw errors never enter exported state.
@@ -15,8 +16,9 @@ public enum ClaudeSwapUsage {
             }
             switch (status, error) {
             case (_, "http-429"): self = .rateLimited
-            case (_, "http-403"): self = .noSeat
-            case ("relogin_required", _), ("token_expired", _), ("no_credentials", _), (_, "http-401"):
+            case ("api_key", _), (_, "http-403"): self = .noSeat
+            case ("relogin_required", _), ("token_expired", _), ("no_credentials", _),
+                 ("foreign_credential", _), (_, "http-401"), (_, "invalid_grant"):
                 self = .signInNeeded
             default: return nil
             }
@@ -27,6 +29,14 @@ public enum ClaudeSwapUsage {
         let measuredAt: Date?
         let failure: ReadFailure?
         let originalWindows: [AgentMeterUsageWindow]?
+        let accountKey: String?
+    }
+
+    static func statusLineAccountKey(email: String?, organization: String?) -> String? {
+        guard let email, !email.isEmpty else { return nil }
+        let canonicalEmail = email.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        return SHA256.hash(data: Data("\(canonicalEmail)\0\(organization ?? "")".utf8))
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     public static func executable(
@@ -164,9 +174,11 @@ public enum ClaudeSwapUsage {
                 error: account["usageError"] as? String,
                 disabled: disabled)
             let originalWindows = windows == snapshotWindows ? nil : windows
-            if readDate != nil || failure != nil || originalWindows != nil {
+            let accountKey = self.statusLineAccountKey(
+                email: account["email"] as? String, organization: account["organizationUuid"] as? String)
+            if readDate != nil || failure != nil || originalWindows != nil || accountKey != nil {
                 snapshot.claudeSwapReading = Reading(
-                    measuredAt: readDate, failure: failure, originalWindows: originalWindows)
+                    measuredAt: readDate, failure: failure, originalWindows: originalWindows, accountKey: accountKey)
             }
             return snapshot
         }

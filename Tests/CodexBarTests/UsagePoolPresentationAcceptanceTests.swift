@@ -74,32 +74,128 @@ struct UsagePoolPresentationAcceptanceTests {
         #expect(UsagePoolAccountRowView.readingNote(expired, measuredAt: nil, now: now) == "Estimated")
     }
 
-    @Test func claudeHeaderDistinguishesReadabilityFromAccountRole() {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        func status(
-            _ age: TimeInterval, active: Bool, failure: ClaudeSwapUsage.ReadFailure? = nil)
-            -> (text: String, green: Bool)
-        {
+    @Test func claudeHeaderDistinguishesFreshnessFromAccountRole() {
+        let now = UsagePoolPopoverTests.date("2026-12-01T12:42:00Z")
+        func card(_ age: TimeInterval, active: Bool, failure: ClaudeSwapUsage.ReadFailure? = nil) -> ClaudeAccountCard {
             var account = UsagePoolForecast.Account(
-                id: "claude:cswap:3",
-                displayName: "Work-3",
-                weekly: nil,
-                measuredAt: now.addingTimeInterval(-age),
-                isCurrentLogin: active)
+                id: "claude:cswap:3", displayName: "Work-3",
+                weekly: UsagePoolPopoverTests.window(49, "2026-12-03T02:00:00Z"),
+                measuredAt: now.addingTimeInterval(-age), isCurrentLogin: active)
             account.claudeReadFailure = failure
-            let row = UsagePoolFleet.row(account, name: account.displayName, now: now)
-            return ClaudeAccountCard(row: row, tint: .orange, now: now).headerStatus
+            return ClaudeAccountCard(row: UsagePoolFleet.row(account, name: account.displayName, now: now),
+                                     tint: .orange, now: now)
         }
-        #expect(status(0, active: false) == ("live", true))
-        #expect(status(720, active: true) == ("12m ago", true))
-        #expect(status(7200, active: true) == ("2h ago", true))
-        #expect(status(7200, active: false) == ("2h ago", false))
-        #expect(status(60, active: true, failure: .noSeat) == ("no seat", false))
-        #expect(status(60, active: true, failure: .signInNeeded) == ("sign in", false))
-        #expect(status(720, active: false, failure: .rateLimited) == ("12m ago", false))
+        let idle = card(120, active: false)
+        #expect(!idle.row.isActiveLogin)
+        #expect(idle.freshness.label == "live")
+        #expect(idle.freshness.help == "Live reading 2m ago")
+        #expect(idle.freshness.tone == .green)
+
+        let stale = card(7200, active: true)
+        #expect(stale.row.isActiveLogin)
+        #expect(stale.freshness.tone == .amber)
+        #expect(stale.freshness.help == "Last read 2h ago, estimated")
+        #expect(card(601, active: true).freshness.tone == .amber)
+        #expect(card(600, active: true).freshness.tone == .green)
+        #expect(card(60, active: false, failure: .noSeat).freshness.help == "No seat")
+        #expect(card(60, active: false, failure: .noSeat).freshness.tone == .grey)
+        #expect(card(60, active: false, failure: .signInNeeded).freshness.tone == .grey)
+        #expect(card(720, active: false, failure: .rateLimited).freshness.tone == .amber)
     }
 
-    @Test func claudeCardSelectsOneResetAndOnlyElevatesFableAboveEighty() throws {
+    @Test func claudeStatusLineFreshnessUsesAccountIdentityAndNewestValidReading() throws {
+        let now = UsagePoolPopoverTests.date("2026-12-01T12:42:00Z")
+        // SHA-256 of Python's casefolded email, a NUL byte and the exact organization UUID.
+        let expectedDigest: [UInt8] = [
+            0xef, 0x7c, 0x9c, 0x87, 0xaa, 0xbf, 0x8a, 0xfa,
+            0x0a, 0x12, 0xce, 0xf3, 0x80, 0xac, 0x03, 0xaa,
+            0xad, 0x97, 0x41, 0x13, 0xd6, 0xda, 0xee, 0xbb,
+            0x1d, 0x6c, 0x94, 0x00, 0xcb, 0x85, 0xae, 0xa4,
+        ]
+        let key = expectedDigest.map { String(format: "%02x", $0) }.joined()
+        let sequence = Data("""
+        {"activeAccountNumber":3,"accounts":{
+         "3":{"alias":"Work-3","email":"MÜLLER+ß@example.invalid","organizationUuid":"test-org"},
+         "4":{"alias":"Work-4","email":"MÜLLER+ß@example.invalid","organizationUuid":"other-org",
+              "added":"2026-12-01T09:00:00Z"}
+        }}
+        """.utf8)
+        let cache = try UsagePoolClaudeCache.accounts(
+            usage: Data(#"{"schemaVersion":2,"accounts":{}}"#.utf8), sequence: sequence,
+            umbrella: Data("{}".utf8), now: now)
+        let feed = try ClaudeSwapUsage.parse(Data("""
+        {"schemaVersion":1,"activeAccountNumber":3,"accounts":[
+         {"number":3,"email":"müller+ss@example.invalid","organizationUuid":"test-org",
+          "usageStatus":"unavailable","usageError":"http-429","lastGoodAgeSeconds":7200,
+          "lastGoodUsage":{"fiveHour":{"pct":80},"sevenDay":{"pct":95}}},
+         {"number":4,"email":"müller+ss@example.invalid","organizationUuid":"other-org","usageStatus":"unavailable"}
+        ]}
+        """.utf8), now: now)
+        func record(
+            age: TimeInterval = 120, accountKey: String? = nil, percent: Double = 10, resetsIn: TimeInterval = 3600)
+            -> Data
+        {
+            let timestamp = now.timeIntervalSince1970
+            return Data("""
+            {"account_key":"\(accountKey ?? key)","measured_at":\(timestamp - age),"rate_limits":{
+             "five_hour":{"used_percentage":\(percent),"resets_at":\(timestamp + resetsIn)},
+             "seven_day":{"used_percentage":50,"resets_at":\(timestamp + resetsIn)}
+            }}
+            """.utf8)
+        }
+        func merged(_ data: Data) -> [UsagePoolForecast.Account] {
+            UsagePoolClaudeCache.merging(feed: feed, cache: cache, now: now) { _ in data }
+        }
+        let accounts = merged(record())
+        let active = try #require(accounts.first)
+        #expect(active.session?.usedPercent == 10)
+        #expect(active.weekly?.usedPercent == 50)
+        #expect(active.refusedSince == nil && !active.isRateLimited)
+        #expect(active.measuredAt == now.addingTimeInterval(-120))
+        let activeRow = UsagePoolFleet.row(active, name: active.displayName, now: now)
+        let activeCard = ClaudeAccountCard(row: activeRow, tint: .orange, now: now)
+        #expect(activeRow.isActiveLogin)
+        #expect(activeCard.freshness.label == "live")
+        #expect(activeCard.freshness.tone == .green)
+        #expect(activeCard.availability().text == "Ready · 50% week left")
+
+        let other = try #require(accounts.last)
+        #expect(other.weekly == nil)
+        #expect(other.claudeAddedAt == UsagePoolPopoverTests.date("2026-12-01T09:00:00Z"))
+        let otherRow = UsagePoolFleet.row(other, name: other.displayName, now: now)
+        #expect(!otherRow.isActiveLogin)
+        let otherCard = ClaudeAccountCard(row: otherRow, tint: .orange, now: now)
+        #expect(otherCard.availability(calendar: Self.utc).text == "Never read · added today 09:00")
+
+        for invalid in [record(age: 601), record(age: -1), record(accountKey: "another-key"),
+                        record(percent: 101), record(resetsIn: 0)] {
+            let fallback = try #require(merged(invalid).first)
+            #expect(fallback.isRateLimited)
+            #expect(fallback.session?.usedPercent == 80)
+            #expect(fallback.claudeStatusLineExpiresAt == nil)
+        }
+        let newerFeed = try ClaudeSwapUsage.parse(Data("""
+        {"schemaVersion":1,"accounts":[{"number":3,"usageStatus":"ok","usageAgeSeconds":60,
+        "usage":{"fiveHour":{"pct":20},"sevenDay":{"pct":70}}}]}
+        """.utf8), now: now)
+        let newer = UsagePoolClaudeCache.merging(feed: newerFeed, cache: cache, now: now) { _ in record() }
+        #expect(newer.first?.weekly?.usedPercent == 70)
+
+        let wrongSlotFeed = try ClaudeSwapUsage.parse(Data("""
+        {"schemaVersion":1,"accounts":[{"number":4,"email":"MÜLLER+ß@example.invalid",
+         "organizationUuid":"test-org","usageStatus":"ok","usageAgeSeconds":60,"usage":{"sevenDay":{"pct":70}}}]}
+        """.utf8), now: now)
+        let wrongSlot = UsagePoolClaudeCache.merging(feed: wrongSlotFeed, cache: cache, now: now) { _ in record() }
+        #expect(wrongSlot.first?.weekly == nil)
+    }
+
+    private static var utc: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }
+
+    @Test func claudeCardShowsAvailabilityAndOnlyElevatesFableAboveEighty() throws {
         let now = UsagePoolPopoverTests.date("2026-12-01T12:42:00Z")
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
@@ -117,19 +213,37 @@ struct UsagePoolPresentationAcceptanceTests {
         }
         let nearLimit = card(session: 40, week: 95, fable: 80)
         #expect(nearLimit.windows.map(\.title) == ["5h", "Week"])
-        #expect(nearLimit.resetWindow?.title == "Week")
-        #expect(nearLimit.projection?.text.hasPrefix("5% left · Out ") == true)
-        #expect(nearLimit.projection?.warning == true)
+        #expect(nearLimit.availability(calendar: calendar).text == "Limited · 5% week left · tomorrow 05:00")
+        #expect(nearLimit.availability(calendar: calendar).tone == .amber)
+        #expect(nearLimit.projection?.hasPrefix("Out ") == true)
 
         let nextReset = card(session: 40, week: 49, fable: 81)
         #expect(nextReset.windows.map(\.title) == ["5h", "Week", "Fable"])
-        #expect(nextReset.resetWindow?.title == "Fable")
+        #expect(nextReset.availability(calendar: calendar).text == "Ready · 51% week left")
+        #expect(nextReset.availability(calendar: calendar).tone == .green)
+        #expect(card(session: 0, week: 0, fable: 0).availability().text == "Ready · full week")
+
+        let weekExhausted = card(session: 45, week: 99.5, fable: 0)
+        #expect(weekExhausted.availability(calendar: calendar).text == "Exhausted · back tomorrow 05:00 (16h 18m)")
 
         let exhausted = card(session: 100, week: 95, fable: 80)
         let session = try #require(exhausted.exhaustedWindow)
         #expect(session.title == "5h")
         #expect(exhausted.projection == nil)
-        #expect(exhausted.resetText(session, exhausted: true, calendar: calendar) == "5h used up · back 13:30 · in 48m")
+        #expect(exhausted.availability(calendar: calendar).text == "5h used up · back 13:30 (48m)")
+        #expect(exhausted.resetText(session, calendar: calendar) == "resets today 13:30")
+        let dates = [
+            ("2026-11-30T20:59:00Z", "yesterday 20:59"),
+            ("2026-11-28T13:30:00Z", "3 days ago"),
+            ("2026-12-01T11:30:00Z", "today 11:30"),
+            ("2026-12-01T18:00:00Z", "today 18:00"),
+            ("2026-12-02T05:00:00Z", "tomorrow 05:00"),
+            ("2026-12-03T02:00:00Z", "Thu 02:00"),
+            ("2026-12-08T15:00:00Z", "Tue 8 Dec 15:00"),
+        ]
+        for (date, wording) in dates {
+            #expect(exhausted.dayText(UsagePoolPopoverTests.date(date), calendar: calendar) == wording)
+        }
     }
 
     @Test func claudeExpiredReadingUsesEstimatedZeroAndPastReset() throws {
@@ -143,12 +257,13 @@ struct UsagePoolPresentationAcceptanceTests {
             measuredAt: now.addingTimeInterval(-86400))
         let row = UsagePoolFleet.row(account, name: account.displayName, now: now)
         let card = ClaudeAccountCard(row: row, tint: .orange, now: now)
-        let window = try #require(card.resetWindow)
+        let window = try #require(card.row.weekly)
         #expect(window.awaitingRead)
         #expect(ClaudeAccountCard.percentText(window) == "≈0%")
         #expect(window.pacePoints == nil)
         #expect(card.exhaustedWindow == nil)
-        #expect(card.resetText(window, calendar: calendar) == "reset Mon 20:59")
+        #expect(card.resetText(window, calendar: calendar) == "reset yesterday 20:59")
+        #expect(card.availability(calendar: calendar).text == "Ready · reset yesterday 20:59, likely empty")
     }
 
     @Test func deltasUseBareIntegersAndStateColours() {

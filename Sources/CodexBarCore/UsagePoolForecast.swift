@@ -17,6 +17,9 @@ public enum UsagePoolForecast {
         public let refusedSince: Date?
         public let isRateLimited: Bool
         package var claudeReadFailure: ClaudeSwapUsage.ReadFailure?
+        var claudeStatusLineAccountKey: String?
+        package var claudeAddedAt: Date?
+        package var claudeStatusLineExpiresAt: Date?
         /// The work login the forecast plans around (claude-swap's chosen work login while Personal overflows).
         public let isActive: Bool
         /// The login claude-swap has signed in right now, which can be Personal during overflow.
