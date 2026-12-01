@@ -88,6 +88,7 @@ struct UsagePoolAccountRowView: View {
                 if let relative { Text(relative).font(.system(size: 11)) }
             }
             .foregroundStyle(.secondary)
+            .multilineTextAlignment(.trailing)
             .fixedSize(horizontal: false, vertical: true)
             .frame(width: 126, alignment: .trailing)
         }
