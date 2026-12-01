@@ -41,23 +41,87 @@ struct UsagePoolFleetTests {
         ].map { UsagePoolFleet.row($0, name: $0.id, now: Self.now) }
         #expect(rows.map(\.status) == [.active, .idle, .stale, .stale, .stale, .stale])
         #expect(rows.map(\.dotIsGreen) == [true, false, false, false, false, false])
-        #expect(rows[1].statusText == "Not active")
-        #expect(rows[2].statusText == "Unreadable · 13h ago")
-        #expect(rows[3].statusText == "Rate-limited · 6m ago")
-        #expect(rows[4].statusText == "Not read · last read 6m ago")
-        #expect(rows[5].statusText == "Never read")
+        #expect(rows[1].statusText == "Live")
+        #expect(rows[2].statusText == "Stale")
+        #expect(rows[3].statusText == "Rate-limited")
+        #expect(rows[4].statusText == "Not read")
+        #expect(rows[5].statusText == "Not read")
     }
 
     @Test func failedReadsKeepTheLastReadingButPreserveRateLimitAndNeverReadReasons() {
         let weekly = Self.weekly(30, started: 50)
         let cases: [(UsagePoolForecast.Account, String)] = [
-            (Self.account("login-a", weekly: weekly, refused: true), "Not read · last read 6m ago"),
-            (Self.account("login-b", weekly: weekly, readAgo: nil, refused: true), "Never read"),
-            (Self.account("login-c", weekly: weekly, refused: true, rateLimited: true), "Rate-limited · 6m ago"),
-            (Self.account("login-d", weekly: Self.weekly(30, started: 169)), "Reset · 6m ago"),
+            (Self.account("login-a", weekly: weekly, refused: true), "Not read"),
+            (Self.account("login-b", weekly: weekly, readAgo: nil, refused: true), "Not read"),
+            (Self.account("login-c", weekly: weekly, refused: true, rateLimited: true), "Rate-limited"),
+            (Self.account("login-d", weekly: Self.weekly(30, started: 169)), "Stale"),
         ]
         for (account, expected) in cases {
             #expect(UsagePoolFleet.row(account, name: account.id, now: Self.now).statusText == expected)
+        }
+    }
+
+    @Test func listFeedSuppliesWindowsAndFailuresWhileSwitcherStateSuppliesWorkRole() throws {
+        let feed = try ClaudeSwapUsage.parse(Data(#"""
+        {"schemaVersion":1,"activeAccountNumber":1,"accounts":[
+          {"number":1,"usageStatus":"ok","usageAgeSeconds":60,"usage":{"sevenDay":{"pct":33}}},
+          {"number":2,"usageStatus":"unavailable","usageError":"http-429","lastGoodAgeSeconds":75600,
+           "lastGoodUsage":{"fiveHour":{"pct":30,"resetsAt":"2026-11-06T20:59:00Z"},
+           "sevenDay":{"pct":95,"resetsAt":"2026-11-08T01:00:00Z"},
+           "scoped":[{"name":"Fable","pct":12,"resetsAt":"2026-11-06T20:59:00Z"}]}},
+          {"number":3,"usageStatus":"unavailable","usageError":"http-403"},
+          {"number":4,"usageStatus":"relogin_required","lastGoodFetchedAt":"2026-11-06T12:00:00Z",
+           "lastGoodUsage":{"fiveHour":{"pct":17}}}
+        ]}
+        """#.utf8), now: Self.now)
+        let cache = [
+            UsagePoolForecast.Account(
+                id: "claude:cswap:1", displayName: "Account 1", weekly: nil, isPersonal: true, isCurrentLogin: true),
+            UsagePoolForecast.Account(
+                id: "claude:cswap:2", displayName: "Account 2", weekly: nil, isActive: true, isCurrentLogin: false),
+            UsagePoolForecast.Account(
+                id: "claude:cswap:3",
+                displayName: "Account 3",
+                weekly: Self.weekly(20, started: 60),
+                measuredAt: Self.hours(-4)),
+        ]
+        let accounts = UsagePoolClaudeCache.merging(feed: feed, cache: cache, now: Self.now)
+        let rows = accounts.map { UsagePoolFleet.row($0, name: $0.displayName, now: Self.now) }
+        #expect(rows.map(\.statusText) == ["Live", "Rate-limited", "No seat (403)", "Sign-in needed"])
+        #expect(rows.map(\.isActiveLogin) == [true, false, false, false])
+        #expect(rows.map(\.isCurrentWork) == [false, true, false, false])
+        #expect(rows[1].measuredAt == Self.hours(-21))
+        #expect(rows[1].session?.usedPercent == 30)
+        #expect(rows[1].session?.displayedPercent == 0)
+        #expect(rows[1].weekly?.displayedPercent == 95)
+        let fable = try #require(rows[1].scoped.first)
+        #expect(fable.title == "Fable")
+        #expect(fable.usedPercent == 12)
+        #expect(fable.displayedPercent == 0)
+        #expect(fable.topUp == rows[1].session?.topUp)
+        #expect(rows[2].measuredAt == Self.hours(-4))
+        #expect(rows[2].weekly?.displayedPercent == 20)
+        #expect(rows[3].measuredAt == Self.hours(-24))
+        #expect(rows[3].session?.usedPercent == 17)
+        #expect(rows[3].session?.displayedPercent == 0)
+        #expect(rows[3].session?.topUp == nil)
+    }
+
+    @Test func unknownResetIsInferredAfterTheWindowDuration() throws {
+        let session = RateWindow(usedPercent: 17, windowMinutes: 300, resetsAt: nil, resetDescription: nil)
+        let weekly = RateWindow(usedPercent: 95, windowMinutes: 10080, resetsAt: nil, resetDescription: nil)
+        let cases: [(readAgo: Double?, sessionPercent: Double, weeklyPercent: Double)] = [
+            (nil, 17, 95), (5, 17, 95), (5.1, 0, 95), (168, 0, 95), (168.1, 0, 0),
+        ]
+        for (readAgo, sessionPercent, weeklyPercent) in cases {
+            let account = Self.account("login-a", weekly: weekly, session: session, readAgo: readAgo, refused: true)
+            let row = UsagePoolFleet.row(account, name: account.id, now: Self.now)
+            let session = try #require(row.session)
+            let weekly = try #require(row.weekly)
+            #expect(session.displayedPercent == sessionPercent, "Last read \(String(describing: readAgo)) hours ago")
+            #expect(weekly.displayedPercent == weeklyPercent, "Last read \(String(describing: readAgo)) hours ago")
+            #expect(session.topUp == nil && weekly.topUp == nil)
+            #expect(row.headroom == nil)
         }
     }
 
@@ -66,7 +130,7 @@ struct UsagePoolFleetTests {
             Self.account("login-a", weekly: Self.weekly(95, started: 100), readAgo: 50, rateLimited: true),
             name: "A", now: Self.now)
         let weekly = try #require(stale.weekly)
-        #expect(stale.statusText == "Rate-limited · 2d ago")
+        #expect(stale.statusText == "Rate-limited")
         #expect(weekly.usedPercent == 95)
         #expect(weekly.pacePoints == nil)
         #expect(weekly.topUp == Self.hours(68))
@@ -84,7 +148,7 @@ struct UsagePoolFleetTests {
 
     /// Review item 1: after a reset with no new reading, usage is unknown. The row is stale: no room,
     /// no runway, never most room, until a reading after the reset arrives.
-    @Test func aReadingFromBeforeAPassedResetIsStaleNotEmpty() {
+    @Test func passedResetKeepsTheRecordedPercentageWithoutContributingHeadroom() {
         let passedWeekly = RateWindow(
             usedPercent: 95,
             windowMinutes: 10080,
@@ -98,19 +162,19 @@ struct UsagePoolFleetTests {
         let stale = UsagePoolFleet.row(
             Self.account("login-a", weekly: passedWeekly, session: passedSession, readAgo: 14, refused: true),
             name: "A", now: Self.now)
-        #expect(stale.statusText == "Not read · last read 14h ago")
-        #expect(stale.weekly?.usedPercent == nil)
+        #expect(stale.statusText == "Not read")
+        #expect(stale.weekly?.usedPercent == 95)
         #expect(stale.weekly?.awaitingRead == true)
         #expect(stale.session?.awaitingRead == true)
 
-        // Read ten minutes ago, but before the weekly reset two hours ago.
+        // A passed reported reset excludes the account from current headroom.
         let reset = Self.account("login-b", weekly: passedWeekly, session: passedSession, readAgo: 0.1)
         let row = UsagePoolFleet.row(reset, name: "B", now: Self.now)
         #expect(UsagePoolFleet.isStale(reset, now: Self.now))
         #expect(row.status == .stale)
-        #expect(row.statusText == "Reset · 6m ago")
-        #expect(row.weekly?.usedPercent == nil)
-        #expect(row.session?.usedPercent == nil)
+        #expect(row.statusText == "Stale")
+        #expect(row.weekly?.usedPercent == 95)
+        #expect(row.session?.usedPercent == 13)
         #expect(row.headroom == nil)
         #expect(row.runway == nil)
 
@@ -277,9 +341,7 @@ struct UsagePoolFleetTests {
         #expect(UsagePoolFleet.make(accounts: [fresh, stale], now: Self.now).readableCount == 1)
     }
 
-    /// A Fable allowance that tops up with the week does not repeat the week's top-up time; one with its
-    /// own clock keeps it. A login whose reading reports no Fable allowance gets no Fable line.
-    @Test func fableLineDropsATopUpTimeThatMatchesTheWeek() {
+    @Test func fableLineKeepsItsOwnResetTime() {
         let week = Self.weekly(40, started: 50)
         func fable(resetOffset: TimeInterval) -> NamedRateWindow {
             .init(id: "scoped-0", title: "Fable", window: .init(
@@ -294,10 +356,9 @@ struct UsagePoolFleetTests {
         // claude-swap stamps the two resets microseconds apart.
         let same = row([fable(resetOffset: 0.0002)])
         #expect(same.scoped.map(\.title) == ["Fable"])
-        #expect(same.scoped.first?.sharesWeeklyTopUp == true)
-        #expect(same.weekly?.sharesWeeklyTopUp == false)
+        #expect(same.scoped.first?.topUp == week.resetsAt?.addingTimeInterval(0.0002))
         let own = row([fable(resetOffset: -86400)])
-        #expect(own.scoped.first?.sharesWeeklyTopUp == false)
+        #expect(own.scoped.first?.topUp == week.resetsAt?.addingTimeInterval(-86400))
         #expect(row([]).scoped.isEmpty)
     }
 }

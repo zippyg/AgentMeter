@@ -5,6 +5,30 @@ import Foundation
 public enum ClaudeSwapUsage {
     public enum FeedError: Error { case invalidFeed }
 
+    package enum ReadFailure: Equatable, Sendable {
+        case rateLimited, noSeat, signInNeeded, disabled
+
+        init?(status: String?, error: String?, disabled: Bool = false) {
+            if disabled {
+                self = .disabled
+                return
+            }
+            switch (status, error) {
+            case (_, "http-429"): self = .rateLimited
+            case (_, "http-403"): self = .noSeat
+            case ("relogin_required", _), ("token_expired", _), ("no_credentials", _), (_, "http-401"):
+                self = .signInNeeded
+            default: return nil
+            }
+        }
+    }
+
+    package struct Reading: Equatable, Sendable {
+        let measuredAt: Date?
+        let failure: ReadFailure?
+        let originalWindows: [AgentMeterUsageWindow]?
+    }
+
     public static func executable(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String?
@@ -83,51 +107,22 @@ public enum ClaudeSwapUsage {
             let live = account["usageStatus"] as? String == "ok" && !hasError
             let usage = (live ? account["usage"] : account["lastGoodUsage"]) as? [String: Any] ?? [:]
             let fetchedAt = self.date(account[live ? "usageFetchedAt" : "lastGoodFetchedAt"])
-            let age = live ? self.nonnegative(account["usageAgeSeconds"]).map { min($0, 100 * 365 * 86400) } : nil
-            let measurementDates = [fetchedAt, age.map { now.addingTimeInterval(-$0) }].compactMap(\.self)
-            let updatedAt = min(
-                measurementDates.min() ??
-                    (live ? now : now.addingTimeInterval(-15 * 60)),
-                now)
-            var windows = ["fiveHour", "sevenDay"].compactMap { key -> AgentMeterUsageWindow? in
-                guard let raw = usage[key] as? [String: Any],
-                      let percent = self.nonnegative(raw["pct"]) else { return nil }
-                let resetsAt = self.date(raw["resetsAt"])
-                // A cached reading whose window has since reset says nothing about the new window:
-                // show it empty rather than the old figure, which read 95% days after the reset.
-                let reset = resetsAt.map { $0 <= now } ?? false
+            let age = self.nonnegative(account[live ? "usageAgeSeconds" : "lastGoodAgeSeconds"])
+                .map { min($0, 100 * 365 * 86400) }
+            let measuredAt = [fetchedAt, age.map { now.addingTimeInterval(-$0) }]
+                .compactMap(\.self).min().map { min($0, now) }
+            let updatedAt = measuredAt ?? (live ? now : now.addingTimeInterval(-15 * 60))
+            let windows = self.windows(usage, now: now)
+            let snapshotWindows = windows.map { window in
+                guard let reset = window.resetsAt, reset <= now else { return window }
                 return AgentMeterUsageWindow(
-                    id: key == "fiveHour" ? "session" : "weekly",
-                    title: key == "fiveHour" ? "5-hour" : "Weekly",
-                    rateWindow: RateWindow(
-                        usedPercent: reset ? 0 : percent,
-                        windowMinutes: key == "fiveHour" ? 300 : 10080,
-                        resetsAt: reset ? nil : resetsAt,
-                        resetDescription: reset ? "Reset since last reading" : nil),
-                    feedPace: key == "sevenDay" && !reset ? self.pace(raw) : nil)
-            }
-            // Additive v1 shapes verified in CodexBar upstream e30054646's ClaudeSwapListParser.
-            var windowIDs = Set(windows.map(\.id))
-            for scope in (usage["scoped"] as? [[String: Any]] ?? []).prefix(64) {
-                guard let name = scope["name"] as? String, name.count <= 80,
-                      name.range(
-                          of: "^(?:Claude )?(?:Sonnet|Opus|Haiku)(?: [0-9]+(?:[.][0-9]+)*)?(?: only)?$",
-                          options: [.regularExpression, .caseInsensitive]) != nil,
-                      !AgentMeterSnapshotSecurity.containsSensitiveMaterial(Data(name.utf8)),
-                      let percent = self.nonnegative(scope["pct"]) else { continue }
-                let id = "model:" + name.lowercased()
-                guard windowIDs.insert(id).inserted else { continue }
-                let resetsAt = self.date(scope["resetsAt"])
-                let reset = resetsAt.map { $0 <= now } ?? false
-                windows.append(AgentMeterUsageWindow(
-                    id: id,
-                    title: name,
-                    rateWindow: RateWindow(
-                        usedPercent: reset ? 0 : percent,
-                        windowMinutes: nil,
-                        resetsAt: reset ? nil : resetsAt,
-                        resetDescription: reset ? "Reset since last reading" : nil),
-                    feedPace: reset ? nil : self.pace(scope)))
+                    id: window.id,
+                    title: window.title,
+                    usedPercent: 0,
+                    remainingPercent: 100,
+                    resetsAt: nil,
+                    resetDescription: "Reset since last reading",
+                    windowMinutes: window.windowMinutes)
             }
             let spend: AgentMeterSpendSummary? = (usage["spend"] as? [String: Any]).flatMap { raw in
                 guard let used = self.nonnegative(raw["used"]), let limit = self.nonnegative(raw["limit"]),
@@ -145,7 +140,7 @@ public enum ClaudeSwapUsage {
             let status: AgentMeterProviderStatus = disabled ? .unavailable : windows
                 .isEmpty && spend == nil ? .unavailable :
                 (!live || staleAfter <= now) ? .stale : .ok
-            return AgentMeterProviderSnapshot(
+            var snapshot = AgentMeterProviderSnapshot(
                 id: "claude:cswap:\(number)",
                 displayName: "Claude",
                 providerID: "claude",
@@ -155,15 +150,61 @@ public enum ClaudeSwapUsage {
                     $0 ? "Organization" : "Personal"
                 }].compactMap(\.self).joined(separator: " · "),
                 accountDisplayHint: self.displayHint(account),
-                windows: windows,
+                windows: snapshotWindows,
                 spend: spend,
                 source: AgentMeterSourceDescriptor(confidence: .local, label: "claude-swap"),
                 status: status,
                 updatedAt: updatedAt,
                 staleAfter: staleAfter,
                 lastError: disabled ? "Account disabled in claude-swap." :
-                    live ? nil : self.staleReason(account, measuredAt: measurementDates.min(), now: now))
+                    live ? nil : self.staleReason(account, measuredAt: measuredAt, now: now))
+            let readDate = windows.isEmpty ? nil : measuredAt
+            let failure = ReadFailure(
+                status: account["usageStatus"] as? String,
+                error: account["usageError"] as? String,
+                disabled: disabled)
+            let originalWindows = windows == snapshotWindows ? nil : windows
+            if readDate != nil || failure != nil || originalWindows != nil {
+                snapshot.claudeSwapReading = Reading(
+                    measuredAt: readDate, failure: failure, originalWindows: originalWindows)
+            }
+            return snapshot
         }
+    }
+
+    private static func windows(_ usage: [String: Any], now: Date) -> [AgentMeterUsageWindow] {
+        var windows = ["fiveHour", "sevenDay"].compactMap { key -> AgentMeterUsageWindow? in
+            guard let raw = usage[key] as? [String: Any],
+                  let percent = self.nonnegative(raw["pct"]) else { return nil }
+            let session = key == "fiveHour"
+            let reset = self.date(raw["resetsAt"])
+            let pace = !session && (reset ?? .distantFuture) > now ? self.pace(raw) : nil
+            return AgentMeterUsageWindow(
+                id: session ? "session" : "weekly",
+                title: session ? "5-hour" : "Weekly",
+                rateWindow: RateWindow(
+                    usedPercent: percent, windowMinutes: session ? 300 : 10080, resetsAt: reset, resetDescription: nil),
+                feedPace: pace)
+        }
+        var windowIDs = Set(windows.map(\.id))
+        for scope in (usage["scoped"] as? [[String: Any]] ?? []).prefix(64) {
+            guard let name = scope["name"] as? String, name.count <= 80,
+                  name.range(
+                      of: "^(?:Claude )?(?:Sonnet|Opus|Haiku|Fable)(?: [0-9]+(?:[.][0-9]+)*)?(?: only)?$",
+                      options: [.regularExpression, .caseInsensitive]) != nil,
+                  !AgentMeterSnapshotSecurity.containsSensitiveMaterial(Data(name.utf8)),
+                  let percent = self.nonnegative(scope["pct"]) else { continue }
+            let id = "model:" + name.lowercased()
+            guard windowIDs.insert(id).inserted else { continue }
+            let reset = self.date(scope["resetsAt"])
+            windows.append(AgentMeterUsageWindow(
+                id: id,
+                title: name,
+                rateWindow: RateWindow(
+                    usedPercent: percent, windowMinutes: nil, resetsAt: reset, resetDescription: nil),
+                feedPace: (reset ?? .distantFuture) > now ? self.pace(scope) : nil))
+        }
+        return windows
     }
 
     /// Usage-attribution keys per claude-swap slot: "slot:N" plus the fingerprint of the slot's
@@ -193,7 +234,8 @@ public enum ClaudeSwapUsage {
         let age = measured.map { "Last reading \(self.ageText(now.timeIntervalSince($0))) ago" } ?? "No recent reading"
         let cause: String? = switch account["usageError"] as? String {
         case "http-429": "Anthropic is rate-limiting the usage check"
-        case "http-401", "http-403": "sign-in needs refreshing"
+        case "http-401": "sign-in needs refreshing"
+        case "http-403": "No seat (403)"
         case .some: "usage check failed"
         case .none: nil
         }
@@ -296,6 +338,14 @@ extension AgentMeterProviderSnapshot {
     }
 
     public var claudeSwapUsageSnapshot: UsageSnapshot {
+        self.claudeSwapUsageSnapshot(windows: self.windows)
+    }
+
+    package var claudeSwapLastGoodSnapshot: UsageSnapshot {
+        self.claudeSwapUsageSnapshot(windows: self.claudeSwapReading?.originalWindows ?? self.windows)
+    }
+
+    private func claudeSwapUsageSnapshot(windows: [AgentMeterUsageWindow]) -> UsageSnapshot {
         func rate(_ window: AgentMeterUsageWindow?) -> RateWindow? {
             guard let window, let used = window.usedPercent else { return nil }
             return RateWindow(
@@ -305,9 +355,9 @@ extension AgentMeterProviderSnapshot {
                 resetDescription: window.resetDescription)
         }
         return UsageSnapshot(
-            primary: rate(self.windows.first { $0.id == "session" }),
-            secondary: rate(self.windows.first { $0.id == "weekly" }),
-            extraRateWindows: self.windows.filter { $0.id != "session" && $0.id != "weekly" }.compactMap { window in
+            primary: rate(windows.first { $0.id == "session" }),
+            secondary: rate(windows.first { $0.id == "weekly" }),
+            extraRateWindows: windows.filter { $0.id != "session" && $0.id != "weekly" }.compactMap { window in
                 rate(window).map { NamedRateWindow(id: window.id, title: window.title, window: $0) }
             },
             providerCost: self.spend.flatMap { spend in

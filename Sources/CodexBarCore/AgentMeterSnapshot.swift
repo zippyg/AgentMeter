@@ -158,6 +158,8 @@ public struct AgentMeterProviderSnapshot: Codable, Equatable, Sendable {
     /// is deliberately absent from CodingKeys: it must never be written to either snapshot file.
     /// Decoding therefore yields nil, and equality after a round trip holds only for nil hints.
     public let accountDisplayHint: String?
+    // Local presentation metadata. The snapshot wire format stays unchanged.
+    package var claudeSwapReading: ClaudeSwapUsage.Reading?
     public let plan: String?
     public let windows: [AgentMeterUsageWindow]
     public let spend: AgentMeterSpendSummary?
@@ -259,7 +261,7 @@ public struct AgentMeterProviderSnapshot: Codable, Equatable, Sendable {
         clearCLIActivity: Bool = false)
         -> AgentMeterProviderSnapshot
     {
-        AgentMeterProviderSnapshot(
+        var snapshot = AgentMeterProviderSnapshot(
             id: self.id,
             displayName: self.displayName,
             providerID: self.providerID,
@@ -280,6 +282,8 @@ public struct AgentMeterProviderSnapshot: Codable, Equatable, Sendable {
             staleAfter: staleAfter ?? self.staleAfter,
             nextRefreshAt: nextRefreshAt ?? self.nextRefreshAt,
             lastError: lastError ?? self.lastError)
+        snapshot.claudeSwapReading = self.claudeSwapReading
+        return snapshot
     }
 
     private enum CodingKeys: String, CodingKey {

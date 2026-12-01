@@ -15,8 +15,8 @@ struct UsagePoolAccountRow: Equatable, Identifiable {
 
     struct Window: Equatable {
         let title: String
-        /// Nil when the window reset after a stale reading: usage since then is unknown.
-        let usedPercent: Double?
+        let usedPercent: Double
+        let isStale: Bool
         let steadyPercent: Double?
         /// Used minus steady, in points. Nil for stale readings and unknown clocks.
         let pacePoints: Int?
@@ -24,8 +24,9 @@ struct UsagePoolAccountRow: Equatable, Identifiable {
         let topUp: Date?
         /// The window reset after the last reading, which is now void.
         let awaitingRead: Bool
-        /// A model allowance that tops up with the week: its time is already on the week's line.
-        var sharesWeeklyTopUp = false
+        var displayedPercent: Double {
+            self.awaitingRead ? 0 : self.usedPercent
+        }
     }
 
     /// Where this login's week ends at its own average burn so far.
@@ -41,7 +42,10 @@ struct UsagePoolAccountRow: Equatable, Identifiable {
     let id: String
     let name: String
     let status: Status
-    var statusText: String
+    let statusText: String
+    let measuredAt: Date?
+    let isActiveLogin: Bool
+    let isCurrentWork: Bool
     let session: Window?
     let weekly: Window?
     let scoped: [Window]
@@ -51,7 +55,9 @@ struct UsagePoolAccountRow: Equatable, Identifiable {
     var runway: Runway?
     var mostRoom = false
     var projectionText: String?
-    var hasReading = false
+    var hasReading: Bool {
+        self.measuredAt != nil
+    }
 
     var dotIsGreen: Bool {
         self.status == .active
@@ -182,67 +188,61 @@ struct UsagePoolFleet: Equatable {
         let stale = Self.isStale(account, now: now)
         let inUse = UsagePoolViewModel.isInUse(account)
         let status: UsagePoolAccountRow.Status = stale ? .stale : inUse ? .active : .idle
-        let text: String = switch status {
-        case .active: "Active"
-        case .idle: "Not active"
-        case .stale: Self.staleText(account, inUse: inUse, now: now)
-        }
-        let weekly = account.weekly.map { Self.window("Week", $0, stale: stale, now: now) }
+        let measuredAt = account.measuredAt
+        let weekly = account.weekly.map { Self.window("Week", $0, stale: stale, measuredAt: measuredAt, now: now) }
         return UsagePoolAccountRow(
             id: account.id,
             name: name,
             status: status,
-            statusText: text,
-            session: account.session.map { Self.window("5h", $0, stale: stale, now: now) },
+            statusText: Self.statusText(account, stale: stale),
+            measuredAt: measuredAt,
+            isActiveLogin: inUse,
+            isCurrentWork: account.id.hasPrefix("claude:cswap:") && account.isActive,
+            session: account.session.map { Self.window("5h", $0, stale: stale, measuredAt: measuredAt, now: now) },
             weekly: weekly,
             scoped: account.scoped.filter(\.usageKnown).map {
-                var line = Self.window($0.title, $0.window, stale: stale, now: now)
-                // claude-swap stamps the two resets microseconds apart, so compare to the minute.
-                if let own = line.topUp, let week = weekly?.topUp {
-                    line.sharesWeeklyTopUp = abs(own.timeIntervalSince(week)) < 60
-                }
-                return line
+                Self.window($0.title, $0.window, stale: stale, measuredAt: measuredAt, now: now)
             },
-            headroom: stale ? nil : weekly?.usedPercent.map { max(0, 100 - $0) },
-            runway: stale ? nil : account.weekly.flatMap { Self.runway($0, now: now) },
-            hasReading: account.measuredAt != nil)
+            headroom: stale ? nil : weekly.map { max(0, 100 - $0.usedPercent) },
+            runway: stale ? nil : account.weekly.flatMap { Self.runway($0, now: now) })
     }
 
-    static func staleText(_ account: UsagePoolForecast.Account, inUse: Bool, now: Date) -> String {
-        guard let measured = account.measuredAt else { return "Never read" }
-        if account.refusedSince != nil, !account.isRateLimited {
-            return "Not read · last read \(Self.age(measured, now: now)) ago"
+    private static func statusText(_ account: UsagePoolForecast.Account, stale: Bool) -> String {
+        switch account.claudeReadFailure {
+        case .rateLimited: return "Rate-limited"
+        case .noSeat: return "No seat (403)"
+        case .signInNeeded: return "Sign-in needed"
+        case .disabled: return "Disabled"
+        case nil: break
         }
-        let reason = account.isRateLimited ? "Rate-limited"
-            : Self.weeklyResetPassed(account, now: now) ? "Reset" : "Unreadable"
-        return "\(reason) · \(Self.age(measured, now: now)) ago"
+        if account.isRateLimited { return "Rate-limited" }
+        if !stale { return "Live" }
+        return account.measuredAt == nil || account.refusedSince != nil ? "Not read" : "Stale"
     }
 
     static func window(
         _ title: String,
         _ window: RateWindow,
         stale: Bool,
+        measuredAt: Date?,
         now: Date) -> UsagePoolAccountRow.Window
     {
-        guard let reset = window.resetsAt, reset <= now else {
-            // A stale reading shows where it was, never where it should be now.
-            let steady = stale ? nil : UsagePoolViewModel.steadyPercent(window, now: now)
-            return .init(
-                title: title,
-                usedPercent: window.usedPercent,
-                steadyPercent: steady,
-                pacePoints: steady.map { Int((window.usedPercent - $0).rounded()) },
-                topUp: window.resetsAt,
-                awaitingRead: false)
+        let passed = if let reset = window.resetsAt {
+            reset <= now
+        } else if let measuredAt, let minutes = window.windowMinutes, minutes > 0 {
+            now.timeIntervalSince(measuredAt) > Double(minutes) * 60
+        } else {
+            false
         }
-        // The window reset after this reading: usage since then is unknown until the next one.
+        let steady = stale || passed ? nil : UsagePoolViewModel.steadyPercent(window, now: now)
         return .init(
             title: title,
-            usedPercent: nil,
-            steadyPercent: nil,
-            pacePoints: nil,
-            topUp: reset,
-            awaitingRead: true)
+            usedPercent: window.usedPercent,
+            isStale: stale || passed,
+            steadyPercent: steady,
+            pacePoints: steady.map { Int((window.usedPercent - $0).rounded()) },
+            topUp: window.resetsAt,
+            awaitingRead: passed)
     }
 
     /// Coarse on purpose: "45m", "13h", "2d".
@@ -254,7 +254,8 @@ struct UsagePoolFleet: Equatable {
     /// "in 1d 14h" ahead, "3h 5m ago" behind.
     static func relativeText(_ date: Date, now: Date) -> String {
         let seconds = date.timeIntervalSince(now)
-        return seconds >= 0 ? "in \(Self.span(seconds))" : "\(Self.span(-seconds)) ago"
+        if seconds == 0 { return "now" }
+        return seconds > 0 ? "in \(Self.span(seconds))" : "\(Self.span(-seconds)) ago"
     }
 
     /// "Thu 02:00, in 1d 14h".

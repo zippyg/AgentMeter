@@ -405,12 +405,12 @@ struct UsagePoolForecastTests {
         }
     }
 
-    @Test func sessionPercentNeverBecomesWeeklyUnitsAndMissingResetIsDropped() throws {
+    @Test func sessionWithoutAResetNeverBecomesWeeklyUnits() throws {
         for percent in [0.0, 99, 100] {
             let work = UsagePoolForecast.Account(
                 id: "invented-work", displayName: "Work-1", weekly: self.window(50, nil),
                 session: self.window(percent, nil, minutes: 300), isActive: true, calibratedCapacity: 200)
-            #expect(work.session == nil)
+            #expect(work.session?.usedPercent == percent)
             let result = try UsagePoolForecast.forecast(
                 provider: .claude, accounts: [work], now: self.now,
                 pace: .init(unitsPerDay: 24, assumption: "invented one point/hour"), continuationDays: 7)

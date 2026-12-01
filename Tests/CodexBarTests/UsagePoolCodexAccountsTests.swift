@@ -385,13 +385,14 @@ struct UsagePoolCodexAccountsTests {
               measuredAt: self.now, isActive: active, calibratedCapacity: capacity)
     }
 
-    @Test func codexRowsUseClaudeActivityLabelsAndDotsAndHideMissingSession() {
+    @Test func codexRowsShowLiveStatusSeparatelyFromActivity() {
         for active in [false, true] {
             for used in [2.0, 95, 100, 105] {
                 let account = self.account(used: used, active: active)
                 let model = UsagePoolViewModel(now: self.now, claude: nil, codex: nil, codexAccounts: [account])
                 let row = model.codexRow(account, name: account.displayName)
-                #expect(row.statusText == (active ? "Active" : "Not active"))
+                #expect(row.statusText == "Live")
+                #expect(row.isActiveLogin == active)
                 #expect(row.dotIsGreen == active)
                 #expect(row.session == nil)
             }

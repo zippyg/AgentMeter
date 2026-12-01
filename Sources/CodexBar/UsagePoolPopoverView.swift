@@ -119,7 +119,14 @@ struct UsagePoolPopoverView: View {
     @ViewBuilder private var overview: some View {
         self.overallPaceGauge.poolCard()
         if let account = self.state.activeClaudeAccount {
-            self.overviewCard(account, provider: .claude)
+            let index = self.state.accounts.firstIndex { $0.id == account.id } ?? 0
+            VStack(alignment: .leading, spacing: 10) {
+                self.brand(.claude, showsPlan: false)
+                UsagePoolAccountRowView(
+                    row: UsagePoolFleet.row(account, name: self.state.name(account, index: index), now: self.model.now),
+                    tint: self.claudeColor,
+                    now: self.model.now)
+            }.poolCard()
         } else if !self.state.accounts.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 self.brand(.claude, showsPlan: false)

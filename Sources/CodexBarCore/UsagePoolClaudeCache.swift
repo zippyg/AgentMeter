@@ -29,7 +29,15 @@ public enum UsagePoolClaudeCache {
         }
         let activeEmail = sequence.activeAccountNumber.flatMap { sequence.accounts[String($0)]?.email }
         let overflowed = umbrella.enabled != false && activeEmail != nil && activeEmail == umbrella.personal
-        let chosenWork = state?.chosen_work.flatMap { $0.count == 2 ? $0.first : nil }
+        let chosenWork = state?.chosen_work.flatMap { identity -> Int? in
+            guard identity.count == 2 else { return nil }
+            let matches = slots.filter {
+                let metadata = sequence.accounts[String($0)]
+                return metadata?.email == identity[0] &&
+                    (metadata?.organizationUuid.map { $0 == identity[1] } ?? true)
+            }
+            return matches.count == 1 ? matches.first : nil
+        }
         var workNumber = 0
         return slots.map { slot in
             let metadata = sequence.accounts[String(slot)]
@@ -53,7 +61,7 @@ public enum UsagePoolClaudeCache {
                       !name.isEmpty, let rate = window.rate(minutes: 10080) else { return nil }
                 return NamedRateWindow(id: "scoped-\(index)", title: name, window: rate)
             }
-            return UsagePoolForecast.Account(
+            var account = UsagePoolForecast.Account(
                 id: id, displayName: label,
                 weekly: reading?.lastGood?.seven_day?.rate(minutes: 10080),
                 session: reading?.lastGood?.five_hour?.rate(minutes: 300), scoped: scoped,
@@ -62,12 +70,60 @@ public enum UsagePoolClaudeCache {
                     $0.isFinite ? Date(timeIntervalSince1970: $0) : nil
                 } ?? now.addingTimeInterval(-7 * 86400) : nil,
                 isActive: !personal && (overflowed
-                    ? chosenWork != nil && metadata?.email == chosenWork
-                    : slot == sequence.activeAccountNumber), isPersonal: personal,
+                    ? slot == chosenWork
+                    : slot == sequence.activeAccountNumber),
+                isPersonal: personal,
                 calibratedCapacity: calibratedCapacities[id],
                 isRateLimited: reading?.lastError == "http-429",
                 // sequence.json's activeAccountNumber is the login claude-swap has signed in now.
-                isCurrentLogin: sequence.activeAccountNumber == slot)
+                isCurrentLogin: sequence.activeAccountNumber.map { $0 == slot })
+            account.claudeReadFailure = ClaudeSwapUsage.ReadFailure(status: nil, error: reading?.lastError)
+            return account
+        }
+    }
+
+    /// Feed snapshots carry the reported windows. The state files carry the switcher's chosen work
+    /// login, and can contain a newer reading or failure before the next scheduled feed refresh.
+    package static func merging(
+        feed: [AgentMeterProviderSnapshot]?,
+        cache: [UsagePoolForecast.Account],
+        now: Date) -> [UsagePoolForecast.Account]
+    {
+        guard let feed, feed.contains(where: { $0.accountID != nil }) else { return cache }
+        let cachedAccounts = Dictionary(uniqueKeysWithValues: cache.map { ($0.id, $0) })
+        return feed.compactMap { snapshot in
+            guard let id = snapshot.accountID else { return nil }
+            let cached = cachedAccounts[snapshot.id]
+            let measuredAt = snapshot.claudeSwapReading?.measuredAt
+            let difference = measuredAt.flatMap { date in cached?.measuredAt?.timeIntervalSince(date) }
+            // The JSON feed rounds its timestamp to seconds.
+            let cacheIsNewer = difference.map { $0 > 1 } == true
+            let sameReading = difference.map { abs($0) <= 1 } == true
+            let useCache = cacheIsNewer || snapshot.windows.isEmpty
+            let feedFailure = snapshot.claudeSwapReading?.failure
+            let failure = cacheIsNewer && feedFailure != .disabled ? cached?.claudeReadFailure
+                : feedFailure ?? (sameReading || useCache ? cached?.claudeReadFailure : nil)
+            let usage = snapshot.claudeSwapLastGoodSnapshot
+            let name = cached?.displayName ?? snapshot.accountDisplayHint ?? "Account " + id.dropFirst("cswap:".count)
+            let feedUnavailable = snapshot.lastError != nil || snapshot.status == .unavailable
+                || snapshot.status == .error
+            let unavailable = failure != nil || (cacheIsNewer ? cached?.refusedSince != nil : feedUnavailable)
+            var account = UsagePoolForecast.Account(
+                id: snapshot.id,
+                displayName: name,
+                weekly: useCache ? cached?.weekly : usage.secondary,
+                session: useCache ? cached?.session : usage.primary,
+                scoped: useCache ? cached?.scoped ?? [] : usage.extraRateWindows ?? [],
+                measuredAt: useCache ? cached?.measuredAt : measuredAt,
+                refusedSince: unavailable ? cached?.refusedSince ?? now : nil,
+                isActive: cached?.isActive ?? false,
+                isPersonal: cached?.isPersonal ?? false,
+                calibratedCapacity: cached.flatMap { $0.sizeEstimated ? nil : $0.capacity },
+                isRateLimited: failure == .rateLimited,
+                isCurrentLogin: cached?.isCurrentLogin ?? snapshot.isActiveCLI)
+            account.claudeReadFailure = failure
+            account.claudeLimitResets = cached?.claudeLimitResets
+            return account
         }
     }
 
@@ -123,6 +179,7 @@ public enum UsagePoolClaudeCache {
     }
     private struct Metadata: Decodable {
         let email: String?
+        let organizationUuid: String?
         let alias: String?
     }
     private struct Umbrella: Decodable {

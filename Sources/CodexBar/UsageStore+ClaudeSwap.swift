@@ -31,7 +31,9 @@ extension UsageStore {
 
     func reloadUsagePoolClaudeCache(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         guard self.isEnabled(.claude) else { return }
-        self.usagePoolClaudeAccounts = Self.readUsagePoolClaudeCache(home: home)
+        let now = Date()
+        self.usagePoolClaudeAccounts = UsagePoolClaudeCache.merging(
+            feed: self.claudeSwapAccounts, cache: Self.readUsagePoolClaudeCache(home: home, now: now), now: now)
     }
 
     private func startClaudeGrantRefresh() {
@@ -63,7 +65,12 @@ extension UsageStore {
             guard self.isCurrentProviderRefreshGeneration(.claude, generation: generation) else { return true }
             let hadFeed = self.claudeSwapAccounts != nil
             self.claudeSwapAccounts = accounts?.isEmpty == false ? accounts : nil
-            self.usagePoolClaudeAccounts = SettingsStore.isRunningTests ? [] : Self.readUsagePoolClaudeCache()
+            if SettingsStore.isRunningTests {
+                self.usagePoolClaudeAccounts = UsagePoolClaudeCache.merging(
+                    feed: self.claudeSwapAccounts, cache: [], now: Date())
+            } else {
+                self.reloadUsagePoolClaudeCache()
+            }
             guard let accounts = self.claudeSwapAccounts else {
                 if hadFeed { self.snapshots.removeValue(forKey: .claude) }
                 return false
@@ -93,7 +100,6 @@ extension UsageStore {
             guard self.isCurrentProviderRefreshGeneration(.claude, generation: generation) else { return true }
             let now = Date()
             let message = "claude-swap feed unavailable. Retry refresh."
-            self.usagePoolClaudeAccounts = SettingsStore.isRunningTests ? [] : Self.readUsagePoolClaudeCache()
             self.claudeSwapAccounts = self.claudeSwapAccounts?.map {
                 $0.withStatus(
                     $0.status == .unavailable ? .unavailable : .stale,
@@ -110,6 +116,7 @@ extension UsageStore {
                 updatedAt: now,
                 staleAfter: now,
                 lastError: message)]
+            if !SettingsStore.isRunningTests { self.reloadUsagePoolClaudeCache() }
             self.snapshots.removeValue(forKey: .claude)
             self.errors[.claude] = message
             self.persistWidgetSnapshot(reason: "claude-swap-error")
