@@ -120,27 +120,21 @@ struct UsagePoolPopoverView: View {
 
     @ViewBuilder private var overview: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if self.readLiveAgents != nil || self.state.liveAgentCount != nil {
-                self.liveAgentsBlock.task {
-                    guard let readLiveAgents = self.readLiveAgents else { return }
-                    while !Task.isCancelled {
-                        let latest = await Task.detached(priority: .utility, operation: readLiveAgents).value
-                        guard !Task.isCancelled else { return }
-                        self.state.liveAgentCount = latest
-                        self.didReadLiveAgents = true
-                        try? await Task.sleep(for: .seconds(2))
-                    }
-                }
-                Divider()
-            }
             self.overallPaceGauge
+            Divider()
+            self.liveAgentSummary.task {
+                guard let readLiveAgents = self.readLiveAgents else { return }
+                while !Task.isCancelled {
+                    let latest = await Task.detached(priority: .utility, operation: readLiveAgents).value
+                    guard !Task.isCancelled else { return }
+                    self.state.liveAgentCount = latest
+                    self.didReadLiveAgents = true
+                    try? await Task.sleep(for: .seconds(2))
+                }
+            }
         }.poolCard()
-        let rows = self.state.claudeOverviewRows
-        if !rows.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                self.brand(.claude, showsPlan: false)
-                self.claudeAccountRows(rows)
-            }.poolCard()
+        if let account = self.state.activeClaudeAccount {
+            self.overviewCard(account, provider: .claude)
         } else if !self.state.accounts.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 self.brand(.claude, showsPlan: false)
@@ -195,64 +189,75 @@ struct UsagePoolPopoverView: View {
         }
     }
 
-    private var liveAgentsBlock: some View {
-        let count = self.state.liveAgentCount
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text("Agents").font(.system(size: 13, weight: .semibold))
-                if count?.partial == true {
-                    Text("Observed").font(.system(size: 11)).foregroundStyle(self.secondaryText)
-                        .help("Some local sessions are only partially visible.")
-                }
-                Spacer()
-                Text(count.map { $0.total.formatted() } ?? (self.didReadLiveAgents ? "Unavailable" : "Counting…"))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(count == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
-                    .monospacedDigit()
+    private var liveAgentSummary: some View {
+        HStack(spacing: 8) {
+            Text("Agents").font(.system(size: 13, weight: .semibold))
+            Spacer()
+            if let count = self.state.liveAgentCount {
+                Text("\(count.total.formatted()) running").fontWeight(.medium)
+                self.liveAgentTotal("Claude", count: count.claude.total, color: self.claudeColor)
+                self.liveAgentTotal("Codex", count: count.codex.total, color: self.codexColor)
+            } else {
+                Text(self.didReadLiveAgents || self.readLiveAgents == nil ? "Unavailable" : "Counting…")
+                    .foregroundStyle(self.secondaryText)
             }
-            .accessibilityElement(children: .combine)
-            if let count {
-                self.liveAgentsRow("Claude", count: count.claude, color: self.claudeColor)
-                self.liveAgentsRow("Codex", count: count.codex, color: self.codexColor)
-            }
-        }
-    }
-
-    private func liveAgentsRow(_ engine: String, count: LiveAgentCount.Breakdown, color: Color) -> some View {
-        HStack(spacing: 6) {
-            Circle().fill(color).frame(width: 7, height: 7)
-                .accessibilityHidden(true)
-            Text(engine)
-            Text(count.summary).monospacedDigit()
         }
         .font(.system(size: 12))
-        .foregroundStyle(self.secondaryText)
+        .monospacedDigit()
         .lineLimit(1)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func liveAgentTotal(_ engine: String, count: Int, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(count.formatted())
+        }
+        .foregroundStyle(self.secondaryText)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(engine) \(count.total), \(count.sessions) top-level sessions, \(count.subagents) subagents")
+        .accessibilityLabel("\(engine) \(count)")
     }
 
     private func overviewCard(_ account: UsagePoolForecast.Account, provider: UsageProvider) -> some View {
         let accounts = provider == .claude ? self.state.accounts : self.state.codexAccounts
         let index = accounts.firstIndex { $0.id == account.id } ?? 0
+        let row = UsagePoolFleet.row(account, name: self.state.name(account, index: index), now: self.model.now)
+        let tint = provider == .claude ? self.claudeColor : self.codexColor
+        let session: UsagePoolAccountRow.Window? = if provider == .claude, account.session?.windowMinutes == 300,
+                         let reset = row.session?.topUp, reset > self.model.now {
+            row.session
+        } else {
+            nil
+        }
         return VStack(alignment: .leading, spacing: 10) {
             self.brand(provider, showsPlan: false)
-            self.loginHeader(account, index: index)
-            self.accountUsage(account, provider: provider == .claude ? .claude : .codex,
-                              result: nil, includesScoped: false)
+            HStack {
+                UsagePoolAccountDot(status: row.status, hasReading: row.hasReading)
+                Text(row.name).font(.system(size: 14, weight: .medium))
+                Spacer()
+                Text("Active").font(.subheadline).foregroundStyle(self.secondaryText)
+            }
+            if let session { self.overviewUsageBar(session, tint: tint) }
+            if let week = row.weekly { self.overviewUsageBar(week, tint: tint) }
+            if session == nil && row.weekly == nil {
+                Text("No last reading available").font(.subheadline).foregroundStyle(self.secondaryText)
+            }
         }.poolCard()
     }
 
-    private func loginHeader(_ account: UsagePoolForecast.Account, index: Int) -> some View {
-        let row = UsagePoolFleet.row(account, name: self.state.name(account, index: index), now: self.model.now)
-        return HStack {
-            UsagePoolAccountDot(status: UsagePoolViewModel.isInUse(account) ? row.status : .idle, hasReading: row.hasReading)
-            Text(row.name).font(.system(size: 14, weight: .medium))
-            Spacer()
-            if UsagePoolViewModel.isInUse(account) {
-                Text("Active").font(.subheadline).foregroundStyle(self.secondaryText)
-            }
+    private func overviewUsageBar(_ window: UsagePoolAccountRow.Window, tint: Color) -> some View {
+        HStack(spacing: 8) {
+            Text(window.title)
+                .foregroundStyle(self.secondaryText)
+                .frame(width: 42, alignment: .leading)
+            UsageProgressBar(percent: window.usedPercent, tint: window.isStale ? tint.opacity(0.45) : tint,
+                             accessibilityLabel: window.title)
+                .accessibilityHidden(true)
+            Text("\(Int(window.usedPercent.rounded()))%")
+                .frame(width: 38, alignment: .trailing)
         }
+        .font(.system(size: 12))
+        .accessibilityElement(children: .combine)
     }
 
     private var overallPaceGauge: some View {
@@ -499,64 +504,6 @@ struct UsagePoolPopoverView: View {
                     .foregroundStyle(UsagePoolPaceGauge.color(state))
             }
         }
-    }
-
-    @ViewBuilder private func accountUsage(
-        _ account: UsagePoolForecast.Account, provider: UsagePoolForecast.Provider,
-        result: UsagePoolForecast.Result?, includesScoped: Bool = true) -> some View
-    {
-        let tint = provider == .claude ? self.claudeColor : self.codexColor
-        let creditsRemaining = provider == .codex ? self.state.codexAccountCredits[account.id]?.remaining : nil
-        let unreadable = account.refusedSince != nil
-        let estimated = unreadable || account.measuredAt.map { self.model.now.timeIntervalSince($0) > 900 } == true
-        if includesScoped && unreadable {
-            Text(UsagePoolViewModel.lastReadText(account, now: self.model.now))
-                .font(.subheadline).foregroundStyle(self.secondaryText)
-        }
-        if let session = account.session, session.windowMinutes == 300,
-           session.resetsAt.map({ $0 > self.model.now }) == true {
-            self.usageBar(title: "Session", window: session, tint: tint, estimated: estimated, unreadable: unreadable,
-                          creditsRemaining: creditsRemaining)
-        }
-        if let weekly = account.weekly {
-            self.usageBar(title: "Weekly", window: weekly, tint: tint, estimated: estimated, unreadable: unreadable,
-                          creditsRemaining: creditsRemaining)
-        }
-        ForEach(includesScoped ? account.scoped : [], id: \.id) { scoped in
-            if scoped.usageKnown {
-                self.usageBar(title: scoped.title, window: scoped.window, tint: tint, estimated: estimated, unreadable: unreadable,
-                              creditsRemaining: creditsRemaining)
-            } else {
-                Text("\(scoped.title): usage unavailable").font(.subheadline).foregroundStyle(self.secondaryText)
-            }
-        }
-        if account.weekly == nil && account.session == nil {
-            Text("No last reading available").font(.subheadline).foregroundStyle(self.secondaryText)
-        }
-    }
-
-    private func usageBar(title: String, window: RateWindow, tint: Color, estimated: Bool, unreadable: Bool = false,
-                          creditsRemaining: Double? = nil) -> some View {
-        let value = window.usedPercent
-        return VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.system(size: 14, weight: .medium))
-            // The green line is where usage would sit at an even pace through this window.
-            UsageProgressBar(percent: value, tint: estimated ? tint.opacity(0.55) : tint, accessibilityLabel: title,
-                             pacePercent: UsagePoolViewModel.steadyPercent(window, now: self.model.now))
-            HStack {
-                Text(UsagePoolViewModel.usageText(window, unreadable: unreadable, estimated: estimated, now: self.model.now,
-                                                  creditsRemaining: creditsRemaining))
-                Spacer(minLength: 4)
-                if let text = UsagePoolViewModel.topUpText(window, unreadable: unreadable, now: self.model.now) {
-                    Text(text)
-                        .foregroundStyle(self.secondaryText)
-                }
-            }.font(.subheadline).lineLimit(1).minimumScaleFactor(0.85)
-            if UsagePoolViewModel.isAwaitingTopUpRead(window, unreadable: unreadable, now: self.model.now) {
-                Text("Awaiting read")
-                    .font(.subheadline).foregroundStyle(self.secondaryText)
-            }
-        }.accessibilityElement(children: .combine)
     }
 
     /// Thirty days of API-equivalent cost as a small daily bar chart, today highlighted.
