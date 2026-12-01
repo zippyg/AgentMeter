@@ -150,7 +150,7 @@ public enum ClaudeSwapUsage {
             }
             let disabled = self.boolean(account["disabled"]) == true
             let hasError = account["usageError"].map { !($0 is NSNull) } ?? false
-            let live = !disabled && account["usageStatus"] as? String == "ok" && !hasError
+            let live = account["usageStatus"] as? String == "ok" && !hasError
             let usage = (live ? account["usage"] : account["lastGoodUsage"]) as? [String: Any] ?? [:]
             let fetchedAt = self.date(account[live ? "usageFetchedAt" : "lastGoodFetchedAt"])
             let age = self.nonnegative(account[live ? "usageAgeSeconds" : "lastGoodAgeSeconds"])
@@ -212,8 +212,10 @@ public enum ClaudeSwapUsage {
             let originalWindows = windows == snapshotWindows ? nil : windows
             let accountKey = self.statusLineAccountKey(
                 email: account["email"] as? String, organization: account["organizationUuid"] as? String)
-            let attempt: Attempt? = if live {
-                Attempt(at: measuredAt, outcome: .success)
+            let attempt: Attempt? = if disabled {
+                Attempt(at: nil, outcome: .disabled)
+            } else if live {
+                measuredAt.map { Attempt(at: $0, outcome: .success) }
             } else if hasError || failure != nil {
                 Attempt(
                     at: self.date(account["usageAttemptedAt"]),
