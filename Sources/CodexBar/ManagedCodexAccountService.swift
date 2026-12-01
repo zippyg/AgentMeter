@@ -50,7 +50,7 @@ extension ManagedCodexAccountServiceError {
         case .missingEmail:
             L("managed_login_missing_email")
         case .savedAccountConflict:
-            L("AgentMeter could not update managed account storage.")
+            L("A saved Codex login with this email belongs to another workspace. Remove it, then add this login again.")
         case .workspaceSelectionCancelled:
             L("workspace_selection_cancelled")
         case let .unsafeManagedHome(path):
