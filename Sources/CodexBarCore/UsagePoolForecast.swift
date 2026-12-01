@@ -17,6 +17,19 @@ public enum UsagePoolForecast {
         public let refusedSince: Date?
         public let isRateLimited: Bool
         package var claudeReadFailure: ClaudeSwapUsage.ReadFailure?
+        package var claudeLastAttempt: ClaudeSwapUsage.Attempt?
+        package var claudeScopedMeasuredAt: Date?
+        package var claudeSessionResetSinceReading = false
+        package var claudeWeeklyResetSinceReading = false
+        package var claudeNoSeatObservedAt: Date?
+        package var claudeSignInKey: String?
+
+        mutating func updateClaudeResetState(now: Date) {
+            guard let measuredAt else { return }
+            self.claudeSessionResetSinceReading = self.session?.resetsAt.map { measuredAt < $0 && $0 <= now } ?? false
+            self.claudeWeeklyResetSinceReading = self.weekly?.resetsAt.map { measuredAt < $0 && $0 <= now } ?? false
+        }
+
         var claudeStatusLineAccountKey: String?
         package var claudeAddedAt: Date?
         package var claudeStatusLineExpiresAt: Date?

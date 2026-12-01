@@ -143,7 +143,10 @@ final class UsageStore {
     var usagePoolClaudeAccounts: [UsagePoolForecast.Account] = []
     @ObservationIgnored var _test_claudeGrantRefresh: (@Sendable () async -> Void)?
     @ObservationIgnored var claudeGrantRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var claudeGrantRefreshPending = false
+    @ObservationIgnored var claudeGrantManualPending = false
     @ObservationIgnored var claudeSwapStateWatcher: ClaudeSwapStateWatcher?
+    @ObservationIgnored var claudeSwapUsageWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeStatusLineWatcher: ClaudeSwapStateWatcher?
     var claudeSwapAccounts: [AgentMeterProviderSnapshot]?
     @ObservationIgnored var _test_claudeSwapFetch: (@Sendable () async throws -> [AgentMeterProviderSnapshot]?)?
@@ -341,7 +344,7 @@ final class UsageStore {
             store: planUtilizationHistoryStore)
         self.providerMetadata = registry.metadata
         if self.startupBehavior.automaticallyStartsBackgroundWork {
-            self.usagePoolClaudeAccounts = Self.readUsagePoolClaudeCache()
+            self.reloadUsagePoolClaudeCache()
             self.startClaudeSwapStateWatch()
         }
         self

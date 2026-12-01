@@ -9,14 +9,23 @@ public enum ClaudeSwapUsage {
     package enum ReadFailure: Equatable, Sendable {
         case rateLimited, noSeat, signInNeeded, disabled
 
+        static func isNoSeat(_ error: String?) -> Bool {
+            error == "http-403" || error?.localizedCaseInsensitiveContains(
+                "organization has disabled Claude subscription access") == true
+        }
+
         init?(status: String?, error: String?, disabled: Bool = false) {
             if disabled {
                 self = .disabled
                 return
             }
+            if Self.isNoSeat(error) {
+                self = .noSeat
+                return
+            }
             switch (status, error) {
             case (_, "http-429"): self = .rateLimited
-            case ("api_key", _), (_, "http-403"): self = .noSeat
+            case ("api_key", _): self = .noSeat
             case ("relogin_required", _), ("token_expired", _), ("no_credentials", _),
                  ("foreign_credential", _), (_, "http-401"), (_, "invalid_grant"):
                 self = .signInNeeded
@@ -25,17 +34,44 @@ public enum ClaudeSwapUsage {
         }
     }
 
+    package enum Outcome: String, Sendable {
+        case success, rateLimited, noSeat, signInNeeded, disabled, failed
+
+        init(_ failure: ReadFailure?) {
+            self = switch failure {
+            case .rateLimited: .rateLimited
+            case .noSeat: .noSeat
+            case .signInNeeded: .signInNeeded
+            case .disabled: .disabled
+            case nil: .failed
+            }
+        }
+    }
+
+    package struct Attempt: Equatable, Sendable {
+        let at: Date?
+        let outcome: Outcome
+        var retryAt: Date?
+    }
+
     package struct Reading: Equatable, Sendable {
         let measuredAt: Date?
         let failure: ReadFailure?
         let originalWindows: [AgentMeterUsageWindow]?
         let accountKey: String?
+        let attempt: Attempt?
     }
 
     static func statusLineAccountKey(email: String?, organization: String?) -> String? {
         guard let email, !email.isEmpty else { return nil }
         let canonicalEmail = email.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
         return SHA256.hash(data: Data("\(canonicalEmail)\0\(organization ?? "")".utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func signInKey(accountKey: String, uuid: String?, added: String?) -> String {
+        let parts = [accountKey, uuid ?? "", added ?? ""]
+        return SHA256.hash(data: Data(parts.joined(separator: "\0").utf8))
             .map { String(format: "%02x", $0) }.joined()
     }
 
@@ -176,9 +212,20 @@ public enum ClaudeSwapUsage {
             let originalWindows = windows == snapshotWindows ? nil : windows
             let accountKey = self.statusLineAccountKey(
                 email: account["email"] as? String, organization: account["organizationUuid"] as? String)
-            if readDate != nil || failure != nil || originalWindows != nil || accountKey != nil {
+            let attempt: Attempt? = if disabled {
+                Attempt(at: nil, outcome: .disabled)
+            } else if live {
+                measuredAt.map { Attempt(at: $0, outcome: .success) }
+            } else if hasError || failure != nil {
+                Attempt(
+                    at: self.date(account["usageAttemptedAt"]),
+                    outcome: account["usageStatus"] as? String == "api_key" ? .signInNeeded : Outcome(failure),
+                    retryAt: self.date(account["usageRetryAt"]))
+            } else { nil }
+            if readDate != nil || attempt != nil || originalWindows != nil || accountKey != nil {
                 snapshot.claudeSwapReading = Reading(
-                    measuredAt: readDate, failure: failure, originalWindows: originalWindows, accountKey: accountKey)
+                    measuredAt: readDate, failure: failure, originalWindows: originalWindows, accountKey: accountKey,
+                    attempt: attempt)
             }
             return snapshot
         }
@@ -248,6 +295,7 @@ public enum ClaudeSwapUsage {
         case "http-429": "Anthropic is rate-limiting the usage check"
         case "http-401": "sign-in needs refreshing"
         case "http-403": "No seat (403)"
+        case let error where ReadFailure.isNoSeat(error): "No seat"
         case .some: "usage check failed"
         case .none: nil
         }
