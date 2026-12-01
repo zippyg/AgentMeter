@@ -9,9 +9,15 @@ extension StatusItemController {
         item.representedObject = Self.liveAgentsMenuID.rawValue
         item.isEnabled = true
         let breakdown = NSMenu()
-        for title in ["Claude", "Top-level sessions", "Subagents", "Codex", "Top-level sessions", "Subagents",
-                      "Some local sessions are only partially visible."]
-        {
+        for title in [
+            "Claude",
+            "Top-level sessions",
+            "Subagents",
+            "Codex",
+            "Top-level sessions",
+            "Subagents",
+            "Some local sessions are only partially visible.",
+        ] {
             let row = NSMenuItem(title: L(title), action: nil, keyEquivalent: "")
             row.indentationLevel = title == "Top-level sessions" || title == "Subagents" ? 1 : 0
             row.isEnabled = false
@@ -42,7 +48,9 @@ extension StatusItemController {
         guard let rows = item.submenu?.items, rows.count == 7 else { return }
         guard let count else {
             item.title = L("Live agent count unavailable")
-            for row in rows { row.isHidden = true }
+            for row in rows {
+                row.isHidden = true
+            }
             return
         }
         let title = count.partial ? L("Observed agents: %lld", Int64(count.total)) :

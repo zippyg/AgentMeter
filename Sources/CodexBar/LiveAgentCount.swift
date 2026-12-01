@@ -66,7 +66,7 @@ struct LiveAgentCount: Equatable, Sendable {
         }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
+        guard process.terminationStatus == 0, let processes = String(bytes: data, encoding: .utf8) else { return nil }
 
         let home = FileManager.default.homeDirectoryForCurrentUser
         let t3Data = home.appendingPathComponent(".t3/userdata", isDirectory: true)
@@ -77,7 +77,7 @@ struct LiveAgentCount: Equatable, Sendable {
             Runtime.self,
             from: Data(contentsOf: t3Data.appendingPathComponent("server-runtime.json")))
         return self.read(
-            processes: String(decoding: data, as: UTF8.self),
+            processes: processes,
             t3PID: runtime?.pid,
             database: t3Data.appendingPathComponent("statev2.sqlite"),
             cxOwners: self.readCxOwners(in: home.appendingPathComponent(".claude/codex-lanes")),
@@ -123,7 +123,7 @@ struct LiveAgentCount: Equatable, Sendable {
             }
             if isT3 { continue }
 
-            if engine == .codex && args.first == "app-server" {
+            if engine == .codex, args.first == "app-server" {
                 count.partial = true
                 continue
             }
