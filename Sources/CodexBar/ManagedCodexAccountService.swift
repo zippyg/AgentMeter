@@ -37,6 +37,7 @@ protocol ManagedCodexWorkspaceSelecting: Sendable {
 enum ManagedCodexAccountServiceError: Error, Equatable {
     case loginFailed(CodexLoginRunner.Result)
     case missingEmail
+    case savedAccountConflict
     case workspaceSelectionCancelled
     case unsafeManagedHome(String)
 }
@@ -48,6 +49,8 @@ extension ManagedCodexAccountServiceError {
             CodexLoginAlertPresentation.managedLoginFailureMessage(for: result)
         case .missingEmail:
             L("managed_login_missing_email")
+        case .savedAccountConflict:
+            L("AgentMeter could not update managed account storage.")
         case .workspaceSelectionCancelled:
             L("workspace_selection_cancelled")
         case let .unsafeManagedHome(path):
@@ -239,7 +242,6 @@ final class ManagedCodexAccountService {
         timeout: TimeInterval = 120)
         async throws -> ManagedCodexAccount
     {
-        let snapshot = try self.store.loadAccounts()
         let homeURL = self.homeFactory.makeHomeURL()
         try self.fileManager.createDirectory(at: homeURL, withIntermediateDirectories: true)
         let account: ManagedCodexAccount
@@ -275,11 +277,25 @@ final class ManagedCodexAccountService {
             }
 
             let now = Date().timeIntervalSince1970
+            let snapshot = try self.store.loadAccounts()
+            let normalizedEmail = Self.normalizeEmail(rawEmail)
+            let replacementSnapshot = try ManagedCodexAccountSet(
+                version: snapshot.version,
+                accounts: snapshot.accounts.filter { saved in
+                    let workspaceID = saved.workspaceAccountID ?? saved.providerAccountID
+                    let usesEmailOnly = providerAccountID == nil && saved.id == existingAccountID
+                    guard saved.email == normalizedEmail, workspaceID == nil || usesEmailOnly else { return true }
+                    let canReplace = self.canReplaceLegacyAccount(saved, providerAccountID: providerAccountID)
+                    guard canReplace || providerAccountID != nil else {
+                        throw ManagedCodexAccountServiceError.savedAccountConflict
+                    }
+                    return canReplace
+                })
             let existing = self.reconciledExistingAccount(
                 authenticatedEmail: rawEmail,
                 providerAccountID: providerAccountID,
                 existingAccountID: existingAccountID,
-                snapshot: snapshot)
+                snapshot: replacementSnapshot)
             let persistedMetadata = self.persistedProviderMetadata(
                 authenticatedProviderAccountID: providerAccountID,
                 resolvedWorkspaceIdentity: workspaceIdentity,
@@ -301,23 +317,22 @@ final class ManagedCodexAccountService {
             let replacedAccountIDs = self.replacedAccountIDs(
                 authenticatedEmail: rawEmail,
                 providerAccountID: providerAccountID,
-                existingAccountID: existingAccountID,
                 matchedAccountID: existing?.id,
-                snapshot: snapshot)
-            existingHomePathsToDelete = snapshot.accounts
-                .filter { replacedAccountIDs.contains($0.id) }
-                .map(\.managedHomePath)
-
+                snapshot: replacementSnapshot)
             let updatedSnapshot = ManagedCodexAccountSet(
                 version: snapshot.version,
                 accounts: snapshot.accounts.filter { replacedAccountIDs.contains($0.id) == false } + [account])
             try self.store.storeAccounts(updatedSnapshot)
+            existingHomePathsToDelete = snapshot.accounts
+                .filter { replacedAccountIDs.contains($0.id) }
+                .map(\.managedHomePath)
+                .filter { !updatedSnapshot.referencesManagedHome(at: $0) }
         } catch {
             try? self.removeManagedHomeIfSafe(atPath: homeURL.path)
             throw error
         }
 
-        for existingHomePathToDelete in existingHomePathsToDelete where existingHomePathToDelete != homeURL.path {
+        for existingHomePathToDelete in existingHomePathsToDelete {
             try? self.removeManagedHomeIfSafe(atPath: existingHomePathToDelete)
         }
         return account
@@ -327,16 +342,13 @@ final class ManagedCodexAccountService {
         let snapshot = try self.store.loadAccounts()
         guard let account = snapshot.account(id: id) else { return }
 
-        let homeURL = URL(fileURLWithPath: account.managedHomePath, isDirectory: true)
-        let canDeleteHome = (try? self.homeFactory.validateManagedHomeForDeletion(homeURL)) != nil
-
-        let remaining = snapshot.accounts.filter { $0.id != id }
-        try self.store.storeAccounts(ManagedCodexAccountSet(
+        let remaining = ManagedCodexAccountSet(
             version: snapshot.version,
-            accounts: remaining))
+            accounts: snapshot.accounts.filter { $0.id != id })
+        try self.store.storeAccounts(remaining)
 
-        if canDeleteHome, self.fileManager.fileExists(atPath: homeURL.path) {
-            try? self.fileManager.removeItem(at: homeURL)
+        if !remaining.referencesManagedHome(at: account.managedHomePath) {
+            try? self.removeManagedHomeIfSafe(atPath: account.managedHomePath)
         }
     }
 
@@ -400,66 +412,57 @@ final class ManagedCodexAccountService {
         snapshot: ManagedCodexAccountSet)
         -> ManagedCodexAccount?
     {
+        let normalizedEmail = Self.normalizeEmail(authenticatedEmail)
+        let sameEmail = snapshot.accounts.filter { $0.email == normalizedEmail }
         if let providerAccountID,
-           let existingByProviderAccountID = snapshot.account(
-               email: authenticatedEmail,
-               providerAccountID: providerAccountID)
+           let exactMatch = sameEmail.first(where: { ($0.workspaceAccountID ?? $0.providerAccountID) == providerAccountID })
         {
-            return existingByProviderAccountID
+            return exactMatch
         }
         if let existingAccountID,
-           let existingByID = snapshot.account(id: existingAccountID),
-           existingByID.email == Self.normalizeEmail(authenticatedEmail),
-           providerAccountID == nil || existingByID.providerAccountID == nil
+           let existingByID = sameEmail.first(where: { $0.id == existingAccountID }),
+           providerAccountID == nil || (existingByID.workspaceAccountID == nil && existingByID.providerAccountID == nil)
         {
             return existingByID
         }
-        guard providerAccountID == nil else {
-            return nil
-        }
-        // Email-only reconciliation is a legacy/hardening fallback. Once an auth payload carries a
-        // provider account ID, matching must stay on that ID so same-email workspaces can coexist.
-        return snapshot.account(email: authenticatedEmail)
+        return sameEmail.first { $0.workspaceAccountID == nil && $0.providerAccountID == nil }
     }
 
     private func replacedAccountIDs(
         authenticatedEmail: String,
         providerAccountID: String?,
-        existingAccountID: UUID?,
         matchedAccountID: UUID?,
         snapshot: ManagedCodexAccountSet) -> Set<UUID>
     {
-        var ids: Set<UUID> = []
-        let normalizedEmail = Self.normalizeEmail(authenticatedEmail)
-        if let matchedAccountID {
-            ids.insert(matchedAccountID)
-        }
-
+        var ids = Set(matchedAccountID.map { [$0] } ?? [])
         if providerAccountID != nil {
-            let legacySameEmailIDs = snapshot.accounts
-                .filter {
-                    $0.id != matchedAccountID &&
-                        $0.providerAccountID == nil &&
-                        $0.email == normalizedEmail
-                }
-                .map(\.id)
-            ids.formUnion(legacySameEmailIDs)
-        }
-
-        guard let existingAccountID,
-              existingAccountID != matchedAccountID,
-              let existingByID = snapshot.account(id: existingAccountID)
-        else {
-            return ids
-        }
-
-        if existingByID.providerAccountID == nil,
-           existingByID.email == normalizedEmail,
-           providerAccountID != nil
-        {
-            ids.insert(existingAccountID)
+            let normalizedEmail = Self.normalizeEmail(authenticatedEmail)
+            ids.formUnion(snapshot.accounts.lazy
+                .filter { $0.email == normalizedEmail && $0.workspaceAccountID == nil && $0.providerAccountID == nil }
+                .map(\.id))
         }
         return ids
+    }
+
+    private func canReplaceLegacyAccount(_ account: ManagedCodexAccount, providerAccountID: String?) -> Bool {
+        do {
+            let data = try Data(contentsOf: CodexAuthFingerprint.authFileURL(homePath: account.managedHomePath))
+            let identity = try PreparedPromotionContextBuilder.runtimeAccount(from: data)
+            // Email-only matching cannot authorize deleting another workspace's credentials.
+            guard identity.email == nil || identity.email == account.email else { return false }
+            switch identity.identity {
+            case let .providerAccount(id):
+                return id == providerAccountID
+            case let .emailOnly(email):
+                return providerAccountID == nil && email == account.email
+            case .unresolved:
+                return false
+            }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return true
+        } catch {
+            return false
+        }
     }
 
     private static func normalizeEmail(_ email: String) -> String {
@@ -493,5 +496,14 @@ final class ManagedCodexAccountService {
             providerAccountID: existingAccount.providerAccountID,
             workspaceLabel: existingAccount.workspaceLabel,
             workspaceAccountID: existingAccount.workspaceAccountID ?? existingAccount.providerAccountID)
+    }
+}
+
+extension ManagedCodexAccountSet {
+    func referencesManagedHome(at path: String) -> Bool {
+        let home = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
+        return self.accounts.contains {
+            URL(fileURLWithPath: $0.managedHomePath, isDirectory: true).standardizedFileURL.path == home
+        }
     }
 }

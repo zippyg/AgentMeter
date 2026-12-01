@@ -163,13 +163,14 @@ struct CodexDisplacedLivePreservationExecutor {
             createdAt: existingManagedAccount.createdAt,
             updatedAt: importedAccount.account.updatedAt,
             lastAuthenticatedAt: importedAccount.account.lastAuthenticatedAt)
-        try self.store.storeAccounts(ManagedCodexAccountSet(
+        let repairedAccounts = ManagedCodexAccountSet(
             version: persistedManagedAccounts.version,
             accounts: persistedManagedAccounts.accounts.map { account in
                 guard account.id == existingManagedAccount.id else { return account }
                 return repairedManagedAccount
-            }))
-        if existingManagedAccount.managedHomePath != importedAccount.homeURL.path {
+            })
+        try self.store.storeAccounts(repairedAccounts)
+        if !repairedAccounts.referencesManagedHome(at: existingManagedAccount.managedHomePath) {
             try? self.removeManagedHomeIfSafe(
                 URL(fileURLWithPath: existingManagedAccount.managedHomePath, isDirectory: true))
         }
