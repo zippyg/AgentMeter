@@ -163,13 +163,14 @@ struct CodexDisplacedLivePreservationExecutor {
             createdAt: existingManagedAccount.createdAt,
             updatedAt: importedAccount.account.updatedAt,
             lastAuthenticatedAt: importedAccount.account.lastAuthenticatedAt)
-        try self.store.storeAccounts(ManagedCodexAccountSet(
+        let repairedAccounts = ManagedCodexAccountSet(
             version: persistedManagedAccounts.version,
             accounts: persistedManagedAccounts.accounts.map { account in
                 guard account.id == existingManagedAccount.id else { return account }
                 return repairedManagedAccount
-            }))
-        if existingManagedAccount.managedHomePath != importedAccount.homeURL.path {
+            })
+        try self.store.storeAccounts(repairedAccounts)
+        if !repairedAccounts.referencesManagedHome(at: existingManagedAccount.managedHomePath) {
             try? self.removeManagedHomeIfSafe(
                 URL(fileURLWithPath: existingManagedAccount.managedHomePath, isDirectory: true))
         }
@@ -258,10 +259,7 @@ struct CodexDisplacedLivePreservationExecutor {
 
     private func writeManagedAuthData(_ data: Data, to homeURL: URL) throws {
         let authFileURL = CodexAccountPromotionService.authFileURL(for: homeURL)
-        try data.write(to: authFileURL, options: .atomic)
-        try self.fileManager.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o600))],
-            ofItemAtPath: authFileURL.path)
+        try CodexPromotionCredentialWriter.writePrivate(data, to: authFileURL)
     }
 
     private func removeManagedHomeIfSafe(_ homeURL: URL) throws {

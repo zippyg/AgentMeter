@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import CodexBarCore
 
@@ -14,6 +15,158 @@ struct CodexOAuthTests {
         #expect(credentials.accessToken == "invented-access")
         let context = self.makeContext(environment: ["CODEX_HOME": root.path])
         #expect(await CodexOAuthFetchStrategy().isAvailable(context))
+    }
+
+    @Test(arguments: ["missing", "partial", "incomplete", "stale"])
+    func `OAuth fetch retries an auth file publication in progress`(publication: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let auth = root.appendingPathComponent("auth.json")
+        switch publication {
+        case "partial":
+            try Data("{".utf8).write(to: auth)
+        case "incomplete":
+            try Data(#"{"tokens":{}}"#.utf8).write(to: auth)
+        case "stale":
+            try Self.credentialData(accessToken: "fixture-old", fresh: false).write(to: auth)
+        default:
+            break
+        }
+        let fresh = try Self.credentialData(accessToken: "fixture-fresh", fresh: true)
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let transport = ProviderHTTPTransportStub { request in
+            try Self.usageResponse(request)
+        }
+        let result = try await CodexOAuthFetchStrategy.$beforeCredentialReadForTesting.withValue({
+            let read = reads.withLock { count in
+                count += 1
+                return count
+            }
+            if read == 2 { try fresh.write(to: auth, options: .atomic) }
+        }) {
+            try await CodexAuthenticatedHTTPTransport.$overrideForTesting.withValue(transport) {
+                try await CodexOAuthFetchStrategy().fetch(self.makeContext(environment: ["CODEX_HOME": root.path]))
+            }
+        }
+        #expect(result.usage.primary?.usedPercent == 22)
+        #expect(reads.withLock { $0 } == 2)
+        #expect(await transport.requests().count == 1)
+        #expect(try Data(contentsOf: auth) == fresh)
+    }
+
+    @Test(arguments: ["missing", "incomplete"])
+    func `OAuth availability and fetch bound their retries and preserve the last error`(failure: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        if failure == "incomplete" {
+            try Data(#"{"tokens":{}}"#.utf8).write(to: root.appendingPathComponent("auth.json"))
+        }
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let strategy = CodexOAuthFetchStrategy()
+        let context = self.makeContext(environment: ["CODEX_HOME": root.path])
+        try await CodexOAuthFetchStrategy.$beforeCredentialReadForTesting.withValue({
+            reads.withLock { $0 += 1 }
+        }) {
+            #expect(await !strategy.isAvailable(context))
+            #expect(reads.withLock { $0 } == 3)
+            do {
+                _ = try await strategy.fetch(context)
+                Issue.record("Expected credentials to remain unavailable")
+            } catch CodexOAuthCredentialsError.notFound {
+                #expect(failure == "missing")
+            } catch CodexOAuthCredentialsError.missingTokens {
+                #expect(failure == "incomplete")
+            }
+        }
+        #expect(reads.withLock { $0 } == 6)
+    }
+
+    @Test
+    func `OAuth availability rereads a partial credential publication`() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let auth = root.appendingPathComponent("auth.json")
+        try Data("{".utf8).write(to: auth)
+        let fresh = try Self.credentialData(accessToken: "fixture-fresh", fresh: true)
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let available = await CodexOAuthFetchStrategy.$beforeCredentialReadForTesting.withValue({
+            let read = reads.withLock { count in
+                count += 1
+                return count
+            }
+            if read == 2 { try fresh.write(to: auth, options: .atomic) }
+        }) {
+            await CodexOAuthFetchStrategy().isAvailable(self.makeContext(environment: ["CODEX_HOME": root.path]))
+        }
+        #expect(available)
+        #expect(reads.withLock { $0 } == 2)
+    }
+
+    @Test
+    func `cancelled OAuth fetch does not read credentials`() async {
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let context = self.makeContext()
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await CodexOAuthFetchStrategy.$beforeCredentialReadForTesting.withValue({
+                reads.withLock { $0 += 1 }
+            }) {
+                await #expect(throws: CancellationError.self) {
+                    try await CodexOAuthFetchStrategy().fetch(context)
+                }
+            }
+        }
+        await task.value
+        #expect(reads.withLock { $0 } == 0)
+    }
+
+    @Test(arguments: [200, 401])
+    func `OAuth uses CLI credentials rotated while a token request is pending`(refreshStatus: Int) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let auth = root.appendingPathComponent("auth.json")
+        try Self.credentialData(accessToken: "fixture-old", fresh: false).write(to: auth)
+        let fresh = try Self.credentialData(accessToken: "fixture-fresh", fresh: true)
+        let transport = ProviderHTTPTransportStub { request in
+            guard request.httpMethod == "POST" else { return try Self.usageResponse(request) }
+            try fresh.write(to: auth, options: .atomic)
+            let url = try #require(request.url)
+            let response = try #require(HTTPURLResponse(
+                url: url, statusCode: refreshStatus, httpVersion: nil, headerFields: nil))
+            let body = refreshStatus == 200
+                ? #"{"access_token":"fixture-response","refresh_token":"fixture-response-refresh"}"#
+                : #"{"error":"refresh_token_reused"}"#
+            return (Data(body.utf8), response)
+        }
+        let result = try await CodexAuthenticatedHTTPTransport.$overrideForTesting.withValue(transport) {
+            try await CodexOAuthFetchStrategy().fetch(self.makeContext(environment: ["CODEX_HOME": root.path]))
+        }
+        #expect(result.usage.primary?.usedPercent == 22)
+        #expect(await transport.requests().count == 2)
+        #expect(try Data(contentsOf: auth) == fresh)
+    }
+
+    private static func credentialData(accessToken: String, fresh: Bool) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "last_refresh": ISO8601DateFormatter().string(from: fresh ? Date() : .distantPast),
+            "tokens": [
+                "access_token": accessToken, "refresh_token": "\(accessToken)-refresh", "account_id": "fixture-workspace",
+            ],
+        ])
+    }
+
+    private static func usageResponse(_ request: URLRequest) throws -> (Data, URLResponse) {
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-fresh")
+        #expect(request.value(forHTTPHeaderField: "ChatGPT-Account-Id") == "fixture-workspace")
+        let url = try #require(request.url)
+        let response = try #require(HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        let usage = #"{"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":22,"reset_at":2000000000,"limit_window_seconds":18000}}}"#
+        return (Data(usage.utf8), response)
     }
 
     private func makeContext(
