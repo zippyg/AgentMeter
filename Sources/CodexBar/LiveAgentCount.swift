@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -15,7 +16,7 @@ struct LiveAgentCount: Equatable, Sendable {
         self.claude.sessions + self.claude.subagents + self.codex.sessions + self.codex.subagents
     }
 
-    private enum Engine: String {
+    private enum Engine {
         case claude
         case codex
 
@@ -45,10 +46,38 @@ struct LiveAgentCount: Equatable, Sendable {
         var words: [Substring] {
             self.command.split(whereSeparator: \.isWhitespace)
         }
+    }
 
-        var engine: Engine? {
-            guard let executable = self.words.first?.split(separator: "/").last else { return nil }
-            return Engine(rawValue: String(executable))
+    private static func executableEngine(_ path: String) -> Engine? {
+        let components = path.split(separator: "/")
+        switch components.last {
+        case "codex", "codex-aarch64-apple-darwin", "codex-x86_64-apple-darwin":
+            return .codex
+        case "claude":
+            return .claude
+        case let version? where components.dropLast().suffix(2).elementsEqual(["claude", "versions"]):
+            let numbers = version.split(separator: ".", omittingEmptySubsequences: false)
+            return numbers.count == 3 && numbers.allSatisfy { Int($0) != nil } ? .claude : nil
+        default:
+            return nil
+        }
+    }
+
+    private static func isTemporaryExecutable(_ path: String) -> Bool {
+        guard path.hasPrefix("/") else { return false }
+        let components = (path as NSString).standardizingPath.split(separator: "/")
+        let location = components.first == "private" ? components.dropFirst() : components[...]
+        return location.first == "tmp" ||
+            (location.starts(with: ["var", "folders"]) && location.dropFirst(4).first == "T")
+    }
+
+    private static func executablePath(pid: Int) -> String? {
+        // Darwin defines PROC_PIDPATHINFO_MAXSIZE as 4 * MAXPATHLEN.
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let length = proc_pidpath(pid_t(pid), &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        return buffer.withUnsafeBytes { bytes in
+            String(bytes: bytes.prefix(Int(length)).prefix { $0 != 0 }, encoding: .utf8)
         }
     }
 
@@ -81,7 +110,8 @@ struct LiveAgentCount: Equatable, Sendable {
             t3PID: runtime?.pid,
             database: t3Data.appendingPathComponent("statev2.sqlite"),
             cxOwners: self.readCxOwners(in: home.appendingPathComponent(".claude/codex-lanes")),
-            claudeSessions: home.appendingPathComponent(".claude/sessions"))
+            claudeSessions: home.appendingPathComponent(".claude/sessions"),
+            executablePath: self.executablePath)
     }
 
     static func read(
@@ -89,7 +119,8 @@ struct LiveAgentCount: Equatable, Sendable {
         t3PID: Int?,
         database: URL,
         cxOwners: Set<Int> = [],
-        claudeSessions: URL? = nil) -> Self
+        claudeSessions: URL? = nil,
+        executablePath: (Int) -> String?) -> Self
     {
         let hostProcesses = processes.split(whereSeparator: \.isNewline).compactMap { line -> HostProcess? in
             let fields = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
@@ -108,8 +139,13 @@ struct LiveAgentCount: Equatable, Sendable {
         var count = verifiedServer == nil ? Self() : self.readT3(database: database) ?? Self(partial: true)
         var standalone: [Int: Engine] = [:]
         for process in hostProcesses {
-            guard let engine = process.engine else { continue }
-            let args = process.words.dropFirst()
+            let words = process.words
+            // A script can look like an agent in ps while its executable is Python or a shell.
+            guard let argv0 = words.first.map(String.init), let engine = self.executableEngine(argv0),
+                  !self.isTemporaryExecutable(argv0), let path = executablePath(process.pid),
+                  self.executableEngine(path) == engine, !self.isTemporaryExecutable(path)
+            else { continue }
+            let args = words.dropFirst()
             if args.contains("--chrome-native-host") { continue }
             var ancestor = byPID[process.parent]
             var isT3 = false
