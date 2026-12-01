@@ -142,6 +142,7 @@ extension StatusItemController {
             self.installProviderSwitcherShortcutMonitorIfNeeded(for: menu)
             // Only schedule refresh after menu is registered as open - refreshNow is called async
             self.scheduleOpenMenuRefresh(for: menu)
+            if menu === self.mergedMenu { self.trackLiveAgents(in: menu) }
         }
     }
 
@@ -156,6 +157,7 @@ extension StatusItemController {
     func forgetClosedMenu(_ menu: NSMenu) {
         let key = ObjectIdentifier(menu)
         let wasMergedMenu = menu === self.mergedMenu
+        if wasMergedMenu { self.liveAgentMenuTask?.cancel() }
 
         if key == self.providerSwitcherShortcutMenuID {
             self.removeProviderSwitcherShortcutMonitor()
@@ -741,6 +743,7 @@ extension StatusItemController {
         captureMenu: NSMenu? = nil)
     {
         if switcherSelection == .overview {
+            menu.addItem(self.makeLiveAgentCountItem())
             self.addAllAccountsUsageCard(to: menu, scope: .overview, width: context.menuWidth)
             if !self.addAgentMeterSummaryIfNeeded(to: menu, width: context.menuWidth) {
                 self.addOverviewEmptyState(to: menu, enabledProviders: self.store.enabledProvidersForDisplay())
