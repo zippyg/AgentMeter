@@ -109,7 +109,12 @@ struct AgentMeterRenderTests {
           "usage":{"fiveHour":{"pct":50,"resetsAt":"\(at(3))"},"sevenDay":{"pct":25,"resetsAt":"\(at(100))"}}},
          {"number":3,"alias":"work-2","organizationName":"Example Org","usageStatus":"unavailable","usage":null,
           "usageError":"http-429","usageRetryAt":"\(at(0.5))","lastGoodFetchedAt":"\(at(-50))",
-          "lastGoodUsage":{"fiveHour":{"pct":30,"resetsAt":"\(at(-45))"},"sevenDay":{"pct":95,"resetsAt":"\(at(-10))"}}}
+          "lastGoodUsage":{"fiveHour":{"pct":30,"resetsAt":"\(at(-45))"},
+                           "sevenDay":{"pct":95,"resetsAt":"\(at(-10))"}}},
+         {"number":4,"alias":"work-3","usageStatus":"unavailable"},
+         {"number":5,"alias":"work-4","usageStatus":"unavailable","usageError":"http-429"},
+         {"number":6,"alias":"work-5","usageStatus":"ok","usage":{"fiveHour":{"pct":0}}},
+         {"number":7,"alias":"work-6"}
         ]}
         """.utf8), now: now)
         func day(_ offset: Int, _ tokens: Int) -> CostUsageDailyReport.Entry {
@@ -141,11 +146,17 @@ struct AgentMeterRenderTests {
             updater: DisabledUpdaterController(), preferencesSelection: PreferencesSelection(), statusBar: .system)
         defer { controller.releaseStatusItemsForTesting() }
 
+        let aliases = ["personal-max", "work-1", "work-2", "work-3", "work-4", "work-5", "work-6"]
         let accountModels = controller.claudeSwapMenuCardModels()
-        #expect(accountModels.filter { $0.seatIsLive == true }.map(\.seatName) == ["Example Org · work-1"])
+        #expect(accountModels.map(\.seatName) == aliases)
+        #expect(accountModels.filter { $0.seatIsLive == true }.map(\.seatName) == ["work-1"])
         #expect(accountModels.allSatisfy { $0.seatName?.contains("CLI active") != true })
+        controller.refreshUsagePoolPresentation(now: now)
+        let local = try #require(controller.usagePoolPresentation.analytics?.providers.first { $0.id == "claude" }?
+            .users.first { $0.row.label == NSUserName() })
+        #expect(local.accounts.map(\.label).sorted() == aliases)
         let export = store.makeUsageExport(now: now)
-        #expect(export.claude?.bySubscription.map(\.label).sorted() == ["personal-max", "work-1", "work-2"])
+        #expect(export.claude?.bySubscription.map(\.label).sorted() == aliases)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(export)

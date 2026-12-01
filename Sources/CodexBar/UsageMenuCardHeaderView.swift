@@ -52,8 +52,6 @@ struct UsageMenuCardHeaderView: View {
                                 .frame(width: 7, height: 7)
                                 .accessibilityHidden(true)
                         }
-                        // "Org · subscription": the subscription is what tells two seats apart, so
-                        // the organisation is what gives way.
                         Text(seatName).font(.subheadline)
                             .foregroundStyle(MenuHighlightStyle.secondary(self.isHighlighted))
                             .lineLimit(1).truncationMode(.head)

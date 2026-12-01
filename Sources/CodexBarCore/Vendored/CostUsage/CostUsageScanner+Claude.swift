@@ -86,8 +86,8 @@ extension CostUsageScanner {
         return Self.claudeAccountKey(uuid: raw)
     }
 
-    /// claude-swap's switch history: (when, slot now active), oldest first, from its own log's
-    /// "Switched from account X to Y" lines. Used only for rows whose transcript names no account.
+    /// claude-swap's activation history (when, slot now active), oldest first.
+    /// Used only for rows whose transcript names no account.
     static func claudeSwapTimeline(
         home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [(at: Int64, slot: Int)]
     {
@@ -107,15 +107,23 @@ extension CostUsageScanner {
         formatter.timeZone = timeZone
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         var timeline: [(at: Int64, slot: Int)] = []
-        for line in text.split(separator: "\n") where line.contains("Switched from account ") {
-            guard line.count > 19, let date = formatter.date(from: String(line.prefix(19))),
-                  let range = line.range(of: "Switched from account "),
-                  case let parts = line[range.upperBound...].split(separator: " "),
-                  parts.count >= 3, parts[1] == "to",
-                  Int(parts[0]) != nil, let to = Int(parts[2].trimmingCharacters(in: .whitespaces))
-            else { continue }
+        for line in text.split(separator: "\n") {
+            guard let delimiter = line.range(of: " - INFO - ") else { continue }
+            let message = line[delimiter.upperBound...]
+            let slot: Int?
+            if message.hasPrefix("Switched from account ") {
+                let parts = message.dropFirst("Switched from account ".count).split(separator: " ")
+                guard parts.count >= 3, parts[1] == "to", Int(parts[0]) != nil else { continue }
+                slot = Int(parts[2])
+            } else if message.hasPrefix("Added account "), let colon = message.firstIndex(of: ":") {
+                // Saving the current login activates it. Adding an imported credential logs a source before the colon.
+                slot = Int(message[message.index(message.startIndex, offsetBy: "Added account ".count)..<colon])
+            } else {
+                continue
+            }
+            guard let slot, slot > 0, let date = formatter.date(from: String(line.prefix(19))) else { continue }
             let at = Int64(date.timeIntervalSince1970 * 1000)
-            timeline.append((at: at, slot: to))
+            timeline.append((at: at, slot: slot))
         }
         return timeline.sorted { $0.at < $1.at }
     }

@@ -128,7 +128,19 @@ struct AllAccountsDashboardModel: Equatable {
         let sources = sources.filter { scope.engines.contains($0.usage.engine) }.sorted {
             ($0.usage.engine, $0.user) < ($1.usage.engine, $1.user)
         }
-        guard !sources.isEmpty else { return nil }
+        var registeredAccounts: [String: Row] = [:]
+        if scope != .codex {
+            for slot in accountLabels.keys.sorted() where slot.hasPrefix("slot:") {
+                guard let label = accountLabels[slot] else { continue }
+                let keys = accountKeyGroups.first { $0.contains(slot) } ?? [slot]
+                let identity = keys.sorted().joined(separator: "|")
+                let id = keys.contains { $0.hasPrefix("acct:") } ? identity : "\(NSUserName()):\(identity)"
+                registeredAccounts[identity] = Row(
+                    id: "sub-" + id, label: label, tokens: 0, cost: 0,
+                    engine: "claude", privateLabel: privateAccountLabels[slot])
+            }
+        }
+        guard !sources.isEmpty || !registeredAccounts.isEmpty else { return nil }
         let today = Self.dayKey(from: now)
         let start = Self.dayKey(from: window.start(now: now))
         let sourceReports = sources.map { source in
@@ -195,32 +207,35 @@ struct AllAccountsDashboardModel: Equatable {
             }
         }
         // Resolve each user's slot keys before merging; fingerprints identify accounts across users.
-        var subscriptionTotals: [String: Row] = [:]
+        var subscriptionTotals = Dictionary(uniqueKeysWithValues: registeredAccounts.values.map { ($0.id, $0) })
         if scope != .codex {
             for (source, sourceReport) in zip(sources, sourceReports) where source.usage.engine == "claude" {
                 for entry in sourceReport.data {
-                    for account in entry.accountBreakdowns ?? [] {
+                    for account in entry.accountBreakdowns ?? []
+                        where (account.totalTokens ?? 0) > 0 || (account.costUSD ?? 0) > 0
+                    {
                         let key = account.modelName
                         let canResolve = source.user == NSUserName() || key.hasPrefix("acct:")
                         let keys = canResolve ? accountKeyGroups.first { $0.contains(key) } ?? [key] : [key]
                         let identity = keys.sorted().joined(separator: "|")
-                        let id = key == "unknown" ? "unknown" :
+                        let subscriptionID = key == "unknown" ? "unknown" :
                             keys.contains(where: { $0.hasPrefix("acct:") }) ? identity : "\(source.user):\(identity)"
+                        let id = "sub-" + subscriptionID
                         let label = canResolve ? accountLabels[key] ?? "Unattributed" :
                             key.hasPrefix("slot:") ? "\(source.user) slot \(key.dropFirst(5))" : "Unattributed"
                         let previous = subscriptionTotals[id]
                         subscriptionTotals[id] = Row(
-                            id: "sub-" + id, label: label,
+                            id: id, label: previous?.label ?? label,
                             tokens: (previous?.tokens ?? 0) + (account.totalTokens ?? 0),
                             cost: (previous?.cost ?? 0) + (account.costUSD ?? 0), engine: "claude",
-                            privateLabel: canResolve ? privateAccountLabels[key] : nil)
+                            privateLabel: previous?.privateLabel ?? (canResolve ? privateAccountLabels[key] : nil))
                     }
                 }
             }
         }
         var usedLabels: Set<String> = []
         for id in subscriptionTotals.keys.sorted() {
-            guard let row = subscriptionTotals[id], row.tokens > 0 else { continue }
+            guard let row = subscriptionTotals[id] else { continue }
             var label = row.label
             var number = 1
             while !usedLabels.insert(label).inserted {
@@ -260,33 +275,47 @@ struct AllAccountsDashboardModel: Equatable {
             models: Array(modelTotals.values.sorted {
                 $0.cost == $1.cost ? $0.id < $1.id : $0.cost > $1.cost
             }),
-            subscriptions: subscriptionTotals.values.filter { $0.tokens > 0 }.sorted {
+            subscriptions: subscriptionTotals.values.sorted {
                 $0.cost == $1.cost ? $0.id < $1.id : $0.cost > $1.cost
             }, window: window,
-            providers: Self.providerDetails(sources: sources, reports: sourceReports, engines: engines,
-                accountLabels: accountLabels, accountKeyGroups: accountKeyGroups,
-                privateAccountLabels: privateAccountLabels),
+            providers: Self.providerDetails(
+                sources: sources, reports: sourceReports, engines: engines, accountLabels: accountLabels,
+                accountKeyGroups: accountKeyGroups, privateAccountLabels: privateAccountLabels,
+                registeredAccounts: registeredAccounts),
             unpriced: unpricedTotals.map { Row(id: "unpriced-" + $0.key, label: $0.key, tokens: $0.value, cost: 0) }
                 .sorted { $0.tokens == $1.tokens ? $0.id < $1.id : $0.tokens > $1.tokens })
     }
 
     private static func providerDetails(
         sources: [SharedCostUsage.Source], reports: [CostUsageDailyReport], engines: [Row],
-        accountLabels: [String: String], accountKeyGroups: [[String]], privateAccountLabels: [String: String]) -> [ProviderDetail]
+        accountLabels: [String: String], accountKeyGroups: [[String]], privateAccountLabels: [String: String],
+        registeredAccounts: [String: Row]) -> [ProviderDetail]
     {
-        let users = Set(sources.map(\.user)).sorted()
+        var userNames = Set(sources.map(\.user))
+        if !registeredAccounts.isEmpty { userNames.insert(NSUserName()) }
+        let users = userNames.sorted()
         return engines.map { engine in
             let matching = zip(sources, reports).filter { $0.0.usage.engine == engine.id }
             let details = users.compactMap { user -> UserDetail? in
                 let owned = matching.filter { $0.0.user == user }
-                guard !owned.isEmpty else { return nil }
+                let localClaude = engine.id == "claude" && user == NSUserName()
+                guard !owned.isEmpty || (localClaude && !registeredAccounts.isEmpty) else { return nil }
                 let entries = owned.flatMap { $0.1.data }
                 let total = CostUsageDailyReport.merged(owned.map { $0.1 }).summary
-                let row = Row(id: "\(engine.id):\(user)", label: user,
+                let stale = !owned.isEmpty && owned.allSatisfy(\.0.stale)
+                let row = Row(
+                    id: "\(engine.id):\(user)", label: user,
                     tokens: total?.totalTokens ?? 0, cost: total?.totalCostUSD ?? 0, engine: engine.id,
-                    status: owned.allSatisfy { $0.0.stale } ? "stale, excluded" : nil,
+                    status: stale ? "stale, excluded" : nil,
                     privateLabel: "User \((users.firstIndex(of: user) ?? 0) + 1)")
                 var accounts: [String: Row] = [:]
+                if localClaude {
+                    for (identity, account) in registeredAccounts {
+                        accounts[identity] = Row(
+                            id: "\(row.id):\(identity)", label: account.label,
+                            tokens: 0, cost: 0, engine: engine.id, privateLabel: account.privateLabel)
+                    }
+                }
                 var accountModels: [String: [CostUsageDailyReport.ModelBreakdown]] = [:]
                 for account in entries.flatMap({ $0.accountBreakdowns ?? [] }) {
                     let key = account.modelName
@@ -297,10 +326,11 @@ struct AllAccountsDashboardModel: Equatable {
                     let previous = accounts[identity]
                     let label = canResolve ? accountLabels[key] ?? "Unattributed" :
                         key.hasPrefix("slot:") ? "\(user) slot \(key.dropFirst(5))" : "Unattributed"
-                    accounts[identity] = Row(id: "\(row.id):\(identity)", label: label,
+                    accounts[identity] = Row(
+                        id: "\(row.id):\(identity)", label: previous?.label ?? label,
                         tokens: (previous?.tokens ?? 0) + (account.totalTokens ?? 0),
                         cost: (previous?.cost ?? 0) + (account.costUSD ?? 0), engine: engine.id,
-                        privateLabel: canResolve ? privateAccountLabels[key] : nil)
+                        privateLabel: previous?.privateLabel ?? (canResolve ? privateAccountLabels[key] : nil))
                 }
                 var accountRows = accounts.keys.sorted().enumerated().map { index, key in
                     let account = accounts[key]!

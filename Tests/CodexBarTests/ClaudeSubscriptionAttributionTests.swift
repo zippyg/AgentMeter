@@ -32,14 +32,15 @@ struct ClaudeSubscriptionAttributionTests {
             }
         }
         let timeline = CostUsageScanner.parseClaudeSwapTimeline("""
-        2026-06-09 10:30:00,000 - INFO - Switched from account 4 to 1
-        2026-06-09 11:30:00,000 - INFO - Switched from account 1 to 2
+        2026-06-09 10:30:00,000 - INFO - Added account 5: synthetic@example.invalid (org: personal)
+        2026-06-09 10:45:00,000 - INFO - Added account 6 from setup token: synthetic@example.invalid
+        2026-06-09 11:30:00,000 - INFO - Switched from account 5 to 2
         """, timeZone: TimeZone(secondsFromGMT: 0)!)
         let report = CostUsageScanner.buildClaudeReportFromCache(cache: cache, range: range, timeline: timeline)
         let accounts = Dictionary(uniqueKeysWithValues: (report.data.first?.accountBreakdowns ?? []).map {
             ($0.modelName, $0.totalTokens ?? 0)
         })
-        #expect(accounts == ["unknown": 2, "slot:1": 11, "slot:2": 21, "slot:3": 41,
+        #expect(accounts == ["unknown": 2, "slot:5": 11, "slot:2": 21, "slot:3": 41,
                              CostUsageScanner.claudeAccountKey(uuid: uuid): 31])
         #expect(accounts.values.reduce(0, +) == report.summary?.totalTokens)
         for account in report.data.first?.accountBreakdowns ?? [] {

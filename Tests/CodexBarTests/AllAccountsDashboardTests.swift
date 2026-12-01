@@ -58,6 +58,31 @@ struct AllAccountsDashboardTests {
         #expect(Set(model.subscriptions.map(\.id)).count == 2)
     }
 
+    @Test func registeredClaudeAccountsShowInAnalyticsAndExportWithOrWithoutUsage() throws {
+        let labels = ["slot:5": "work-4", "acct:sample": "work-4", "slot:6": "work-5", "slot:7": "work-6"]
+        let keys = [["slot:5", "acct:sample"], ["slot:6"], ["slot:7"]]
+        let source = self.accountSource(user: NSUserName(), keys: ["slot:5", "acct:sample"])
+        for sources in [[], [source]] {
+            let model = try #require(AllAccountsDashboardModel.make(
+                sources: sources, accountLabels: labels, accountKeyGroups: keys, now: self.now))
+            let claude = try #require(model.providers.first { $0.id == "claude" })
+            let local = try #require(claude.users.first { $0.row.label == NSUserName() })
+            let activeTokens = sources.isEmpty ? 0 : 20
+            let activeCost: Double = sources.isEmpty ? 0 : 2
+            #expect(local.accounts.first { $0.label == "work-4" }?.tokens == activeTokens)
+            #expect(local.accounts.first { $0.label == "work-4" }?.cost == activeCost)
+            #expect(local.accounts.first { $0.label == "work-5" }?.tokens == 0)
+            #expect(local.accounts.first { $0.label == "work-6" }?.tokens == 0)
+            let encoded = try JSONEncoder().encode(AgentMeterUsageExport.Scope(model))
+            let export = try JSONDecoder().decode(AgentMeterUsageExport.Scope.self, from: encoded)
+            #expect(export.bySubscription.sorted { $0.label < $1.label } == [
+                .init(label: "work-4", tokens: activeTokens, costUSD: activeCost),
+                .init(label: "work-5", tokens: 0, costUSD: 0),
+                .init(label: "work-6", tokens: 0, costUSD: 0),
+            ])
+        }
+    }
+
     @Test func failedExportRemainsVisibleOnCard() throws {
         let model = try #require(UsageMenuCardView.Model.allAccountsDashboard(
             sources: [self.source(user: NSUserName(), provider: .codex)],

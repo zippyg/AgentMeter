@@ -131,8 +131,7 @@ extension UsageStore {
         for account in self.claudeSwapAccounts ?? [] {
             guard let number = account.accountID.flatMap({ Int($0.replacingOccurrences(of: "cswap:", with: "")) })
             else { continue }
-            let hint = account.accountDisplayHint ?? account.accountLabel ?? "Account \(number)"
-            let label = hint.components(separatedBy: " · ").last ?? hint
+            let label = account.accountDisplayHint ?? "Account \(number)"
             for key in keys[number] ?? ["slot:\(number)"] {
                 labels[key] = label
             }

@@ -596,8 +596,10 @@ extension StatusItemController {
     {
         guard self.settings.costUsageEnabled else { return }
         let now = Date()
+        let sources = self.store.allAccountsUsageSources(now: now)
+        guard sources.contains(where: { scope.engines.contains($0.usage.engine) }) else { return }
         guard let model = UsageMenuCardView.Model.allAccountsDashboard(
-            sources: self.store.allAccountsUsageSources(now: now), scope: scope,
+            sources: sources, scope: scope,
             exportFailures: self.store.sharedCostExportFailures,
             accountLabels: self.store.claudeSubscriptionLabels(),
             accountKeyGroups: Array(ClaudeSwapUsage.accountKeys().values), now: now) else { return }
