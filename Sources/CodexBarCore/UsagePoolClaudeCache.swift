@@ -103,7 +103,7 @@ public enum UsagePoolClaudeCache {
             let feedFailure = snapshot.claudeSwapReading?.failure
             let failure = cacheIsNewer && feedFailure != .disabled ? cached?.claudeReadFailure
                 : feedFailure ?? (sameReading || useCache ? cached?.claudeReadFailure : nil)
-            let usage = snapshot.claudeSwapUsageSnapshot
+            let usage = snapshot.claudeSwapLastGoodSnapshot
             let name = cached?.displayName ?? snapshot.accountDisplayHint ?? "Account " + id.dropFirst("cswap:".count)
             let feedUnavailable = snapshot.lastError != nil || snapshot.status == .unavailable
                 || snapshot.status == .error

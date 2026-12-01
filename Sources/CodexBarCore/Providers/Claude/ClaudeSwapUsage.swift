@@ -26,6 +26,7 @@ public enum ClaudeSwapUsage {
     package struct Reading: Equatable, Sendable {
         let measuredAt: Date?
         let failure: ReadFailure?
+        let originalWindows: [AgentMeterUsageWindow]?
     }
 
     public static func executable(
@@ -112,6 +113,17 @@ public enum ClaudeSwapUsage {
                 .compactMap(\.self).min().map { min($0, now) }
             let updatedAt = measuredAt ?? (live ? now : now.addingTimeInterval(-15 * 60))
             let windows = self.windows(usage, now: now)
+            let snapshotWindows = windows.map { window in
+                guard let reset = window.resetsAt, reset <= now else { return window }
+                return AgentMeterUsageWindow(
+                    id: window.id,
+                    title: window.title,
+                    usedPercent: 0,
+                    remainingPercent: 100,
+                    resetsAt: nil,
+                    resetDescription: "Reset since last reading",
+                    windowMinutes: window.windowMinutes)
+            }
             let spend: AgentMeterSpendSummary? = (usage["spend"] as? [String: Any]).flatMap { raw in
                 guard let used = self.nonnegative(raw["used"]), let limit = self.nonnegative(raw["limit"]),
                       limit > 0 else { return nil }
@@ -138,7 +150,7 @@ public enum ClaudeSwapUsage {
                     $0 ? "Organization" : "Personal"
                 }].compactMap(\.self).joined(separator: " · "),
                 accountDisplayHint: self.displayHint(account),
-                windows: windows,
+                windows: snapshotWindows,
                 spend: spend,
                 source: AgentMeterSourceDescriptor(confidence: .local, label: "claude-swap"),
                 status: status,
@@ -146,12 +158,16 @@ public enum ClaudeSwapUsage {
                 staleAfter: staleAfter,
                 lastError: disabled ? "Account disabled in claude-swap." :
                     live ? nil : self.staleReason(account, measuredAt: measuredAt, now: now))
-            snapshot.claudeSwapReading = Reading(
-                measuredAt: windows.isEmpty ? nil : measuredAt,
-                failure: ReadFailure(
-                    status: account["usageStatus"] as? String,
-                    error: account["usageError"] as? String,
-                    disabled: disabled))
+            let readDate = windows.isEmpty ? nil : measuredAt
+            let failure = ReadFailure(
+                status: account["usageStatus"] as? String,
+                error: account["usageError"] as? String,
+                disabled: disabled)
+            let originalWindows = windows == snapshotWindows ? nil : windows
+            if readDate != nil || failure != nil || originalWindows != nil {
+                snapshot.claudeSwapReading = Reading(
+                    measuredAt: readDate, failure: failure, originalWindows: originalWindows)
+            }
             return snapshot
         }
     }
@@ -322,6 +338,14 @@ extension AgentMeterProviderSnapshot {
     }
 
     public var claudeSwapUsageSnapshot: UsageSnapshot {
+        self.claudeSwapUsageSnapshot(windows: self.windows)
+    }
+
+    package var claudeSwapLastGoodSnapshot: UsageSnapshot {
+        self.claudeSwapUsageSnapshot(windows: self.claudeSwapReading?.originalWindows ?? self.windows)
+    }
+
+    private func claudeSwapUsageSnapshot(windows: [AgentMeterUsageWindow]) -> UsageSnapshot {
         func rate(_ window: AgentMeterUsageWindow?) -> RateWindow? {
             guard let window, let used = window.usedPercent else { return nil }
             return RateWindow(
@@ -331,9 +355,9 @@ extension AgentMeterProviderSnapshot {
                 resetDescription: window.resetDescription)
         }
         return UsageSnapshot(
-            primary: rate(self.windows.first { $0.id == "session" }),
-            secondary: rate(self.windows.first { $0.id == "weekly" }),
-            extraRateWindows: self.windows.filter { $0.id != "session" && $0.id != "weekly" }.compactMap { window in
+            primary: rate(windows.first { $0.id == "session" }),
+            secondary: rate(windows.first { $0.id == "weekly" }),
+            extraRateWindows: windows.filter { $0.id != "session" && $0.id != "weekly" }.compactMap { window in
                 rate(window).map { NamedRateWindow(id: window.id, title: window.title, window: $0) }
             },
             providerCost: self.spend.flatMap { spend in
