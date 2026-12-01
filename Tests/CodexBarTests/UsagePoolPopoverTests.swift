@@ -1049,6 +1049,8 @@ struct UsagePoolPopoverTests {
         let output = URL(fileURLWithPath: directory, isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         let state = try Self.captureFixture()
+        state.liveAgentCount = LiveAgentCount(
+            claude: .init(sessions: 3, subagents: 2), codex: .init(sessions: 2, subagents: 1), partial: true)
         // Prime the first offscreen hosting surface before accepting review captures.
         let warmup = output.appendingPathComponent(".warmup.png")
         try Self.capture(UsagePoolPopoverView(state: state).environment(\.colorScheme, .light),
