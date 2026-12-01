@@ -126,7 +126,8 @@ final class UsagePoolPresentation {
         self.accountLabels = labels
         for account in accounts {
             let slot = "slot:" + account.id.replacingOccurrences(of: "claude:cswap:", with: "")
-            for key in accountKeyGroups.first(where: { $0.contains(slot) }) ?? [slot] {
+            let keys = accountKeyGroups.first { $0.contains(slot) } ?? [slot]
+            for key in keys where self.accountLabels[key] == nil {
                 self.accountLabels[key] = account.displayName
             }
         }

@@ -90,7 +90,7 @@ struct ClaudeSwapUsageTests {
         ]}
         """#.utf8)
         let accounts = try ClaudeSwapUsage.parse(data, now: self.now)
-        #expect(accounts.map(\.accountDisplayHint) == [nil, "Contoso Work · work-2", nil, "Contoso Work"])
+        #expect(accounts.map(\.accountDisplayHint) == [nil, "work-2", nil, "Contoso Work"])
         #expect(accounts[1].accountDisplayName.contains("work-2 · CLI active"))
         #expect(!accounts.map(\.accountDisplayName).joined().contains("@"))
 

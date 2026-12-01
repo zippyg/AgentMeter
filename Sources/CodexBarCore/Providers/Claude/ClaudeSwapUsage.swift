@@ -268,10 +268,9 @@ public enum ClaudeSwapUsage {
         return name.contains("@") ? "Personal" : name
     }
 
-    /// Seat name plus the claude-swap alias, so cards on the same organisation read apart.
+    /// Prefer the user's alias when naming a seat in the menu.
     static func displayHint(_ account: [String: Any]) -> String? {
-        let parts = [self.seatName(account), self.alias(account)].compactMap(\.self)
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        self.alias(account) ?? self.seatName(account)
     }
 
     /// A user-set alias such as "work-2". Long values and anything with "@" are dropped, so an
