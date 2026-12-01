@@ -16,6 +16,7 @@ public enum UsagePoolForecast {
         public let measuredAt: Date?
         public let refusedSince: Date?
         public let isRateLimited: Bool
+        package var claudeReadFailure: ClaudeSwapUsage.ReadFailure?
         /// The work login the forecast plans around (claude-swap's chosen work login while Personal overflows).
         public let isActive: Bool
         /// The login claude-swap has signed in right now, which can be Personal during overflow.
@@ -35,7 +36,7 @@ public enum UsagePoolForecast {
             self.id = id
             self.displayName = displayName
             self.weekly = weekly
-            self.session = session?.resetsAt == nil ? nil : session
+            self.session = session
             self.scoped = scoped
             self.measuredAt = measuredAt
             self.refusedSince = refusedSince
