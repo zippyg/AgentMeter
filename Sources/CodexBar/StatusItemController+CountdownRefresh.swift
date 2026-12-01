@@ -33,11 +33,6 @@ extension StatusItemController {
             }
             guard let self, !Task.isCancelled else { return }
             self.menuBarCountdownRefreshTask = nil
-            if !SettingsStore.isRunningTests, claude.contains(where: {
-                $0.claudeStatusLineExpiresAt.map { $0 <= Date() } == true
-            }) {
-                self.store.reloadUsagePoolClaudeCache()
-            }
             self.refreshUsagePoolPresentation()
             self.updateIcons()
         }

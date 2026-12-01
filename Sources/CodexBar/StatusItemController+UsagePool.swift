@@ -127,8 +127,12 @@ extension StatusItemController {
            let account = self.usagePoolPresentation.accounts.first(where: { $0.id == row.id })
         {
             let card = ClaudeAccountCard(row: row, tint: .orange, now: self.usagePoolPresentation.model.now)
+            let session = account.session.map { String($0.usedPercent) } ?? "unknown"
+            let weekly = account.weekly.map { String($0.usedPercent) } ?? "unknown"
+            let measured = account.measuredAt.map { String($0.timeIntervalSince1970) } ?? "unknown"
             fputs("AgentMeter QA active: \(row.id), \(card.freshness.label ?? card.freshness.help), "
-                + "dot \(card.freshness.tone), status line \(account.claudeStatusLineExpiresAt != nil)\n", stderr)
+                + "dot \(card.freshness.tone), status line \(account.claudeStatusLineExpiresAt != nil), "
+                + "5h \(session), week \(weekly), measured \(measured)\n", stderr)
         }
     }
 

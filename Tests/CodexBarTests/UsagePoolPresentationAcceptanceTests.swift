@@ -167,8 +167,22 @@ struct UsagePoolPresentationAcceptanceTests {
         let otherCard = ClaudeAccountCard(row: otherRow, tint: .orange, now: now)
         #expect(otherCard.availability(calendar: Self.utc).text == "Never read · added today 09:00")
 
-        for invalid in [record(age: 601), record(age: -1), record(accountKey: "another-key"),
-                        record(percent: 101), record(resetsIn: 0)] {
+        let stale = try #require(merged(record(age: 746, percent: 59)).first)
+        let staleRow = UsagePoolFleet.row(stale, name: stale.displayName, now: now)
+        let staleCard = ClaudeAccountCard(row: staleRow, tint: .orange, now: now)
+        #expect(staleRow.session?.displayedPercent == 59)
+        #expect(staleRow.session?.awaitingRead == false)
+        #expect(staleCard.freshness.label == "as of 12m ago")
+        #expect(staleCard.freshness.tone == .amber)
+
+        let reset = try #require(merged(record(resetsIn: 0)).first)
+        #expect(reset.measuredAt == now.addingTimeInterval(-120))
+        let resetRow = UsagePoolFleet.row(reset, name: reset.displayName, now: now)
+        #expect(resetRow.session?.awaitingRead == true)
+        #expect(resetRow.session?.displayedPercent == 0)
+
+        for invalid in [record(age: 7201), record(age: -1), record(accountKey: "another-key"),
+                        record(percent: 101)] {
             let fallback = try #require(merged(invalid).first)
             #expect(fallback.isRateLimited)
             #expect(fallback.session?.usedPercent == 80)
@@ -180,6 +194,20 @@ struct UsagePoolPresentationAcceptanceTests {
         """.utf8), now: now)
         let newer = UsagePoolClaudeCache.merging(feed: newerFeed, cache: cache, now: now) { _ in record() }
         #expect(newer.first?.weekly?.usedPercent == 70)
+
+        let cacheAge: TimeInterval = 100
+        let cachedAt = now.timeIntervalSince1970 - cacheAge
+        let newerCache = try UsagePoolClaudeCache.accounts(
+            usage: Data("""
+            {"schemaVersion":2,"accounts":{"3":{"fetchedAt":\(cachedAt),"lastError":"http-429",
+             "lastGood":{"five_hour":{"pct":15},"seven_day":{"pct":65}}}}}
+            """.utf8),
+            sequence: sequence, umbrella: Data("{}".utf8), now: now)
+        let cacheWins = UsagePoolClaudeCache.merging(feed: feed, cache: newerCache, now: now) { _ in record() }
+        #expect(cacheWins.first?.weekly?.usedPercent == 65)
+        #expect(cacheWins.first?.measuredAt == now.addingTimeInterval(-cacheAge))
+        let statusLineWins = UsagePoolClaudeCache.merging(feed: feed, cache: newerCache, now: now) { _ in record(age: 90) }
+        #expect(statusLineWins.first?.weekly?.usedPercent == 50)
 
         let wrongSlotFeed = try ClaudeSwapUsage.parse(Data("""
         {"schemaVersion":1,"accounts":[{"number":4,"email":"MÜLLER+ß@example.invalid",
