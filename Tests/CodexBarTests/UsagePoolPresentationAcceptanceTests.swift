@@ -34,9 +34,9 @@ struct UsagePoolPresentationAcceptanceTests {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
 
-        func window(reset: Date?, stale: Bool) -> UsagePoolAccountRow.Window {
+        func window(reset: Date?, stale: Bool, measuredAt: Date? = nil) -> UsagePoolAccountRow.Window {
             let rate = RateWindow(usedPercent: 95, windowMinutes: 10080, resetsAt: reset, resetDescription: nil)
-            return UsagePoolFleet.window("Fable", rate, stale: stale, now: now)
+            return UsagePoolFleet.window("Fable", rate, stale: stale, measuredAt: measuredAt, now: now)
         }
         let reset = window(reset: passed, stale: true)
         #expect(reset.awaitingRead)
@@ -67,6 +67,10 @@ struct UsagePoolPresentationAcceptanceTests {
         #expect(UsagePoolAccountRowView.topUp(unknown, now: now) == "Reset time unknown")
         #expect(UsagePoolAccountRowView.readingNote(unknown, measuredAt: nil, now: now) == "Last known reading")
         #expect(UsagePoolAccountRowView.lastRead(nil, now: now) == "last read unavailable")
+
+        let expired = window(reset: nil, stale: true, measuredAt: now.addingTimeInterval(-8 * 86400))
+        #expect(UsagePoolAccountRowView.topUp(expired, now: now) == "Reset since last read")
+        #expect(UsagePoolAccountRowView.readingNote(expired, measuredAt: nil, now: now) == "Estimated")
     }
 
     @Test func deltasUseBareIntegersAndStateColours() {

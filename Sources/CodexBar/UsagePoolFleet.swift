@@ -188,19 +188,20 @@ struct UsagePoolFleet: Equatable {
         let stale = Self.isStale(account, now: now)
         let inUse = UsagePoolViewModel.isInUse(account)
         let status: UsagePoolAccountRow.Status = stale ? .stale : inUse ? .active : .idle
-        let weekly = account.weekly.map { Self.window("Week", $0, stale: stale, now: now) }
+        let measuredAt = account.measuredAt
+        let weekly = account.weekly.map { Self.window("Week", $0, stale: stale, measuredAt: measuredAt, now: now) }
         return UsagePoolAccountRow(
             id: account.id,
             name: name,
             status: status,
             statusText: Self.statusText(account, stale: stale),
-            measuredAt: account.measuredAt,
+            measuredAt: measuredAt,
             isActiveLogin: inUse,
             isCurrentWork: account.id.hasPrefix("claude:cswap:") && account.isActive,
-            session: account.session.map { Self.window("5h", $0, stale: stale, now: now) },
+            session: account.session.map { Self.window("5h", $0, stale: stale, measuredAt: measuredAt, now: now) },
             weekly: weekly,
             scoped: account.scoped.filter(\.usageKnown).map {
-                Self.window($0.title, $0.window, stale: stale, now: now)
+                Self.window($0.title, $0.window, stale: stale, measuredAt: measuredAt, now: now)
             },
             headroom: stale ? nil : weekly.map { max(0, 100 - $0.usedPercent) },
             runway: stale ? nil : account.weekly.flatMap { Self.runway($0, now: now) })
@@ -223,9 +224,16 @@ struct UsagePoolFleet: Equatable {
         _ title: String,
         _ window: RateWindow,
         stale: Bool,
+        measuredAt: Date?,
         now: Date) -> UsagePoolAccountRow.Window
     {
-        let passed = window.resetsAt.map { $0 <= now } == true
+        let passed = if let reset = window.resetsAt {
+            reset <= now
+        } else if let measuredAt, let minutes = window.windowMinutes, minutes > 0 {
+            now.timeIntervalSince(measuredAt) > Double(minutes) * 60
+        } else {
+            false
+        }
         let steady = stale || passed ? nil : UsagePoolViewModel.steadyPercent(window, now: now)
         return .init(
             title: title,

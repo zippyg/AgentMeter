@@ -76,20 +76,14 @@ struct UsagePoolAccountRowView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(width: 50, alignment: .leading)
-            VStack(alignment: .leading, spacing: 2) {
-                self.meter(window, percent: percent)
-                if let reading {
-                    Text(reading).font(.system(size: 11)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            self.meter(window, percent: percent)
             VStack(alignment: .trailing, spacing: 2) {
                 Text(reset)
-                if let relative { Text(relative).font(.system(size: 11)) }
+                    .minimumScaleFactor(0.85)
+                Text(relative ?? " ").font(.system(size: 11))
             }
             .foregroundStyle(.secondary)
-            .multilineTextAlignment(.trailing)
-            .fixedSize(horizontal: false, vertical: true)
+            .lineLimit(1)
             .frame(width: 126, alignment: .trailing)
         }
         .font(.system(size: 12))
@@ -111,19 +105,28 @@ struct UsagePoolAccountRowView: View {
             Text(window.awaitingRead ? "≈0%" : "\(percent)%")
                 .foregroundStyle(window.isStale ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
                 .frame(width: 36, alignment: .trailing)
-            Text(window.paceText)
-                .foregroundStyle(window.pacePoints.map {
-                    AnyShapeStyle(UsagePoolPaceGauge.color(UsagePoolPaceGauge.state(Double($0) / 100)))
-                } ?? AnyShapeStyle(.tertiary))
-                .frame(width: 26, alignment: .trailing)
-                .help("Usage against an even pace")
+            if window.awaitingRead {
+                Text("Estimated")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            } else {
+                Text(window.paceText)
+                    .foregroundStyle(window.pacePoints.map {
+                        AnyShapeStyle(UsagePoolPaceGauge.color(UsagePoolPaceGauge.state(Double($0) / 100)))
+                    } ?? AnyShapeStyle(.tertiary))
+                    .frame(width: 26, alignment: .trailing)
+                    .help("Usage against an even pace")
+            }
         }
     }
 
     static func topUp(
         _ window: UsagePoolAccountRow.Window, now: Date, calendar: Calendar = .current) -> String
     {
-        guard let date = window.topUp else { return "Reset time unknown" }
+        guard let date = window.topUp else {
+            return window.awaitingRead ? "Reset since last read" : "Reset time unknown"
+        }
         let clock = UsagePoolViewModel.dateText(date, now: date, calendar: calendar)
         let yesterday = calendar.date(byAdding: .day, value: -1, to: now)
             .map { calendar.isDate(date, inSameDayAs: $0) } == true
@@ -148,7 +151,7 @@ struct UsagePoolAccountRowView: View {
     private static func readingHelp(_ window: UsagePoolAccountRow.Window) -> String {
         if window.awaitingRead {
             let lastPercent = Int(window.usedPercent.rounded())
-            return "Last read \(lastPercent)% before the scheduled reset. Usage since then is unknown."
+            return "Last read \(lastPercent)% before the reset. Usage since then is unknown."
         }
         return window.isStale ? "Last successful reading. Usage may have changed since then." : ""
     }

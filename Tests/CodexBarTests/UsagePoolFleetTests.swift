@@ -102,8 +102,27 @@ struct UsagePoolFleetTests {
         #expect(rows[2].measuredAt == Self.hours(-4))
         #expect(rows[2].weekly?.displayedPercent == 20)
         #expect(rows[3].measuredAt == Self.hours(-24))
-        #expect(rows[3].session?.displayedPercent == 17)
+        #expect(rows[3].session?.usedPercent == 17)
+        #expect(rows[3].session?.displayedPercent == 0)
         #expect(rows[3].session?.topUp == nil)
+    }
+
+    @Test func unknownResetIsInferredAfterTheWindowDuration() throws {
+        let session = RateWindow(usedPercent: 17, windowMinutes: 300, resetsAt: nil, resetDescription: nil)
+        let weekly = RateWindow(usedPercent: 95, windowMinutes: 10080, resetsAt: nil, resetDescription: nil)
+        let cases: [(readAgo: Double?, sessionPercent: Double, weeklyPercent: Double)] = [
+            (nil, 17, 95), (5, 17, 95), (5.1, 0, 95), (168, 0, 95), (168.1, 0, 0),
+        ]
+        for (readAgo, sessionPercent, weeklyPercent) in cases {
+            let account = Self.account("login-a", weekly: weekly, session: session, readAgo: readAgo, refused: true)
+            let row = UsagePoolFleet.row(account, name: account.id, now: Self.now)
+            let session = try #require(row.session)
+            let weekly = try #require(row.weekly)
+            #expect(session.displayedPercent == sessionPercent, "Last read \(String(describing: readAgo)) hours ago")
+            #expect(weekly.displayedPercent == weeklyPercent, "Last read \(String(describing: readAgo)) hours ago")
+            #expect(session.topUp == nil && weekly.topUp == nil)
+            #expect(row.headroom == nil)
+        }
     }
 
     @Test func staleReadingsKeepTheirClockButNeverDrivePaceHeadroomOrRunway() throws {
