@@ -1,3 +1,4 @@
+import CodexBarCore
 import SwiftUI
 
 struct ClaudeAccountCard: View {
@@ -10,36 +11,39 @@ struct ClaudeAccountCard: View {
     private let columnGap: CGFloat = 8
 
     var body: some View {
-        let windows = self.windows
-        let exhausted = self.exhaustedWindow
-        let resetIndex = (exhausted ?? self.resetWindow).flatMap { windows.firstIndex(of: $0) }
+        let availability = self.availability()
         VStack(alignment: .leading, spacing: 6) {
             self.header
-            ForEach(windows.indices, id: \.self) { index in
-                let window = windows[index]
-                let detail = index == resetIndex ? self.resetText(window, exhausted: exhausted != nil) : nil
-                VStack(alignment: .leading, spacing: 3) {
-                    self.line(window, detail: detail)
-                    if let detail { self.detailLine(detail).accessibilityHidden(true) }
-                }
+            Text(availability.text)
+                .font(.system(size: 11))
+                .foregroundStyle(self.color(availability.tone))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .help(availability.text)
+            ForEach(Array(self.windows.enumerated()), id: \.offset) { _, window in
+                self.line(window)
             }
             if let projection = self.projection {
-                self.detailLine(projection.text, warning: projection.warning)
+                self.detailLine(projection)
             }
         }
         .accessibilityElement(children: .contain)
     }
 
     private var header: some View {
-        let status = self.headerStatus
+        let freshness = self.freshness
         let active = self.row.isActiveLogin
         let role = active ? "Active" : self.row.isCurrentWork ? "Work" : nil
         let spokenRole = role == "Work" ? "Current work seat" : role
-        let lastRead = UsagePoolAccountRowView.lastRead(self.row.measuredAt, now: self.now)
         return HStack(spacing: 6) {
             Circle()
-                .fill(status.green ? Color.green : Color.secondary.opacity(0.55))
+                .fill(self.color(freshness.tone))
                 .frame(width: 7, height: 7)
+                .padding(3)
+                .padding(.leading, -3)
+                .contentShape(Rectangle())
+                .help(freshness.help)
+                .accessibilityLabel(freshness.help)
             Text(self.row.name)
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
@@ -52,19 +56,19 @@ struct ClaudeAccountCard: View {
                     .padding(.vertical, 2)
                     .background(active ? self.tint.opacity(0.18) : Color.primary.opacity(0.07), in: Capsule())
                     .fixedSize()
+                    .accessibilityLabel(spokenRole ?? role)
             }
             Spacer(minLength: 4)
-            Text(status.text).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+            if let label = freshness.label {
+                Text(label).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+                    .accessibilityHidden(true)
+            }
         }
         .frame(minHeight: 18)
-        .contentShape(Rectangle())
-        .help("\(self.row.statusText) · \(lastRead)")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel([self.row.name, spokenRole, self.row.statusText, lastRead].compactMap(\.self)
-            .joined(separator: ", "))
+        .accessibilityElement(children: .combine)
     }
 
-    private func line(_ window: UsagePoolAccountRow.Window, detail: String?) -> some View {
+    private func line(_ window: UsagePoolAccountRow.Window) -> some View {
         let percent = Self.percentText(window)
         let pace = window.pacePoints
         let paceHelp = pace.map(Self.paceHelp)
@@ -74,7 +78,7 @@ struct ClaudeAccountCard: View {
             AnyShapeStyle(.secondary)
         }
         let reading = UsagePoolAccountRowView.readingHelp(window)
-        let reset = detail ?? self.resetText(window)
+        let reset = self.resetText(window)
         let spokenTitle = switch window.title {
         case "5h": "5-hour window"
         case "Week": "Weekly window"
@@ -112,14 +116,14 @@ struct ClaudeAccountCard: View {
         .contentShape(Rectangle())
         .help([reset, paceHelp, reading.isEmpty ? nil : reading].compactMap(\.self).joined(separator: "\n"))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel([spokenTitle, spokenPercent, detail, paceHelp, reading.isEmpty ? nil : reading]
+        .accessibilityLabel([spokenTitle, spokenPercent, reset, paceHelp, reading.isEmpty ? nil : reading]
             .compactMap(\.self).joined(separator: ", "))
     }
 
-    private func detailLine(_ text: String, warning: Bool = false) -> some View {
+    private func detailLine(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 11))
-            .foregroundStyle(warning ? AnyShapeStyle(self.amber) : AnyShapeStyle(.secondary))
+            .foregroundStyle(self.amber)
             .lineLimit(1)
             .minimumScaleFactor(0.85)
             .padding(.leading, self.labelWidth + self.columnGap)
@@ -156,63 +160,121 @@ struct ClaudeAccountCard: View {
 }
 
 extension ClaudeAccountCard {
-    var headerStatus: (text: String, green: Bool) {
-        let age = self.row.measuredAt.map { "\(UsagePoolFleet.age($0, now: self.now)) ago" }
-        switch self.row.readingStatus {
-        case .live:
-            let recent = self.row.measuredAt.map { self.now.timeIntervalSince($0) < 5 * 60 } ?? true
-            return (recent ? "live" : age ?? "live", true)
-        case .stale: return (age ?? "idle", self.row.isActiveLogin)
-        case .rateLimited, .unreadable: return (age ?? "unreadable", false)
-        case .noSeat: return ("no seat", false)
-        case .signInNeeded: return ("sign in", false)
-        case .disabled: return ("disabled", false)
+    enum Tone: Equatable {
+        case green, amber, grey
+    }
+
+    private func color(_ tone: Tone) -> Color {
+        switch tone {
+        case .green: self.green
+        case .amber: self.amber
+        case .grey: .secondary
         }
     }
 
+    var freshness: (label: String?, help: String, tone: Tone) {
+        switch self.row.readingStatus {
+        case .noSeat: return (nil, "No seat", .grey)
+        case .signInNeeded: return (nil, "Sign in needed", .grey)
+        case .disabled: return (nil, "Disabled", .grey)
+        case .live, .stale, .rateLimited, .unreadable: break
+        }
+        guard let measured = self.row.measuredAt else { return (nil, "Never read", .amber) }
+        let age = self.now.timeIntervalSince(measured)
+        let ago = age < 60 ? "just now" : "\(UsagePoolFleet.age(measured, now: self.now)) ago"
+        let recent = (0...UsagePoolClaudeCache.liveReadingAge).contains(age)
+        if recent, self.windows.contains(where: { !$0.awaitingRead }) {
+            return ("live", "Live reading \(ago)", .green)
+        }
+        return (ago, "Last read \(ago), estimated", .amber)
+    }
+
+    private var allWindows: [UsagePoolAccountRow.Window] {
+        [self.row.session, self.row.weekly].compactMap(\.self) + self.row.scoped
+    }
+
     var windows: [UsagePoolAccountRow.Window] {
-        [self.row.session, self.row.weekly].compactMap(\.self) + self.row.scoped.filter {
+        self.allWindows.filter {
             !$0.title.localizedCaseInsensitiveContains("Fable") || $0.displayedPercent > 80
         }
     }
 
-    var resetWindow: UsagePoolAccountRow.Window? {
-        let dated = self.windows.compactMap { window in window.topUp.map { (window, $0) } }
-        let upcoming = dated.filter { $0.1 > self.now }
-        return upcoming.filter { $0.0.displayedPercent >= 90 }.min { $0.1 < $1.1 }?.0
-            ?? upcoming.min { $0.1 < $1.1 }?.0
-            ?? dated.max { $0.1 < $1.1 }?.0
-    }
-
     var exhaustedWindow: UsagePoolAccountRow.Window? {
-        self.windows.filter { !$0.isStale && $0.displayedPercent >= UsagePoolFleet.emptyPercent }
-            .max { ($0.topUp ?? .distantPast) < ($1.topUp ?? .distantPast) }
+        self.allWindows.filter { $0.displayedPercent >= UsagePoolFleet.emptyPercent }
+            .max { ($0.topUp ?? .distantFuture) < ($1.topUp ?? .distantFuture) }
     }
 
-    func resetText(
-        _ window: UsagePoolAccountRow.Window, exhausted: Bool = false, calendar: Calendar = .current) -> String?
-    {
-        let usedUp = "\(window.title) used up"
-        guard let date = window.topUp else { return exhausted ? usedUp : nil }
-        if date <= self.now {
-            let sixDaysAgo = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: self.now))
-            let yesterday = calendar.date(byAdding: .day, value: -1, to: date) ?? date
-            let reference = date >= (sixDaysAgo ?? self.now) ? yesterday : self.now
-            let clock = UsagePoolViewModel.dateText(date, now: reference, calendar: calendar)
-            return "reset \(clock)"
+    func availability(calendar: Calendar = .current) -> (text: String, tone: Tone) {
+        let week = self.row.weekly
+        switch self.row.readingStatus {
+        case .noSeat: return ("No seat", .grey)
+        case .signInNeeded:
+            if let week, let reset = week.topUp, reset > self.now {
+                return ("Sign in needed · week \(Self.percentText(week)) until \(self.dayText(reset, calendar: calendar))", .grey)
+            }
+            return ("Sign in needed", .grey)
+        case .disabled: return ("Disabled", .grey)
+        case .live, .stale, .rateLimited, .unreadable: break
         }
-        let clock = UsagePoolViewModel.dateText(date, now: self.now, calendar: calendar)
-        let relative = UsagePoolFleet.relativeText(date, now: self.now)
-        let countdown = relative.hasSuffix(" 0m") || relative.hasSuffix(" 0h") ? String(relative.dropLast(3)) : relative
-        return "\(exhausted ? "\(usedUp) · back" : "resets") \(clock) · \(countdown)"
+        guard self.row.hasReading || !self.allWindows.isEmpty else {
+            let added = self.row.addedAt.map { " · added \(self.dayText($0, calendar: calendar))" } ?? ""
+            return ("Never read\(added)", .amber)
+        }
+        let estimated = self.freshness.tone != .green
+        let estimate = estimated ? " · estimated" : ""
+        if let window = self.exhaustedWindow {
+            let state = window.title == "5h" ? "5h used up" : "Exhausted"
+            guard let reset = window.topUp else { return ("\(state) · reset unknown\(estimate)", .amber) }
+            let date = self.dayText(reset, calendar: calendar, showToday: window.title != "5h")
+            let duration = UsagePoolFleet.relativeText(reset, now: self.now).dropFirst(3)
+            let countdown = duration.hasSuffix(" 0m") || duration.hasSuffix(" 0h") ? duration.dropLast(3) : duration
+            return ("\(state) · back \(date) (\(countdown))\(estimate)", .amber)
+        }
+        let limited = self.allWindows.contains { $0.displayedPercent >= 90 }
+        let state = limited ? "Limited" : "Ready"
+        let tone: Tone = limited ? .amber : .green
+        if let week, !week.awaitingRead {
+            let left = Int((100 - week.displayedPercent).rounded())
+            let remaining = left == 100 ? "full week" : "\(left)% week left"
+            let reset = limited && week.displayedPercent >= 90
+                ? week.topUp.map { " · \(self.dayText($0, calendar: calendar))" } ?? "" : ""
+            return ("\(state) · \(remaining)\(reset)\(estimate)", tone)
+        }
+        if !limited, let reset = self.allWindows.filter(\.awaitingRead).compactMap(\.topUp).max() {
+            return ("Ready · reset \(self.dayText(reset, calendar: calendar)), likely empty", .green)
+        }
+        let weeklyStatus = week == nil ? " · week unknown" : ""
+        return ("\(state)\(weeklyStatus)\(estimate)", tone)
     }
 
-    var projection: (text: String, warning: Bool)? {
-        guard self.exhaustedWindow == nil, let headroom = self.row.headroom else { return nil }
-        let left = "\(Int(headroom.rounded()))% left"
-        guard let runway = self.row.runway, case .runsOut = runway else { return (left, false) }
-        let out = UsagePoolFleet.runwayText(runway, now: self.now)
-        return ("\(left) · \(out)", true)
+    func resetText(_ window: UsagePoolAccountRow.Window, calendar: Calendar = .current) -> String? {
+        guard let reset = window.topUp else { return nil }
+        let verb = reset <= self.now ? "reset" : "resets"
+        return "\(verb) \(self.dayText(reset, calendar: calendar))"
+    }
+
+    func dayText(_ date: Date, calendar: Calendar = .current, showToday: Bool = true) -> String {
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: self.now),
+                                         to: calendar.startOfDay(for: date)).day ?? 0
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_GB")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "HH:mm"
+        switch days {
+        case 0: return (showToday ? "today " : "") + formatter.string(from: date)
+        case -1: return "yesterday " + formatter.string(from: date)
+        case 1: return "tomorrow " + formatter.string(from: date)
+        case ...(-2): return "\(-days) days ago"
+        case 2...6: formatter.dateFormat = "EEE HH:mm"
+        default: formatter.dateFormat = "EEE d MMM HH:mm"
+        }
+        return formatter.string(from: date)
+    }
+
+    var projection: String? {
+        guard self.exhaustedWindow == nil, let runway = self.row.runway, case .runsOut = runway else { return nil }
+        return UsagePoolFleet.runwayText(runway, now: self.now)
     }
 
     static func percentText(_ window: UsagePoolAccountRow.Window) -> String {

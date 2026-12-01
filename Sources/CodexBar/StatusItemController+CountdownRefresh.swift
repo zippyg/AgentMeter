@@ -10,7 +10,9 @@ extension StatusItemController {
 
         let legacyCountdown = self.settings.menuBarShowsBrandIconWithPercent &&
             self.settings.menuBarDisplayMode == .resetTime && self.settings.resetTimeDisplayStyle == .countdown
-        let hasPool = !self.usagePoolPresentation.model.results.isEmpty || self.usagePoolPresentation.codexAccounts.count > 1
+        let claude = self.usagePoolPresentation.accounts
+        let hasPool = !claude.isEmpty || !self.usagePoolPresentation.model.results.isEmpty
+            || self.usagePoolPresentation.codexAccounts.count > 1
         guard legacyCountdown || hasPool else { return }
 
         let resetDates = self.menuBarCountdownProviders().compactMap { provider in
@@ -20,7 +22,7 @@ extension StatusItemController {
         }
         let legacyDelay = legacyCountdown ? Self.menuBarCountdownRefreshDelay(resetDates: resetDates, now: now) : nil
         let poolDelay = hasPool ? Self.usagePoolRefreshDelay(
-            accounts: self.usagePoolPresentation.codexAccounts, now: now) : nil
+            accounts: claude + self.usagePoolPresentation.codexAccounts, now: now) : nil
         guard let delay = [legacyDelay, poolDelay].compactMap({ $0 }).min() else { return }
 
         self.menuBarCountdownRefreshTask = Task { @MainActor [weak self] in
@@ -31,6 +33,11 @@ extension StatusItemController {
             }
             guard let self, !Task.isCancelled else { return }
             self.menuBarCountdownRefreshTask = nil
+            if !SettingsStore.isRunningTests, claude.contains(where: {
+                $0.claudeStatusLineExpiresAt.map { $0 <= Date() } == true
+            }) {
+                self.store.reloadUsagePoolClaudeCache()
+            }
             self.refreshUsagePoolPresentation()
             self.updateIcons()
         }
@@ -38,7 +45,7 @@ extension StatusItemController {
 
     nonisolated static func usagePoolRefreshDelay(accounts: [UsagePoolForecast.Account], now: Date) -> TimeInterval {
         let nextReset = accounts.flatMap { account in
-            [account.session?.resetsAt, account.weekly?.resetsAt].compactMap { $0 }
+            [account.session?.resetsAt, account.weekly?.resetsAt, account.claudeStatusLineExpiresAt].compactMap { $0 }
         }.filter { $0 > now }.map { $0.timeIntervalSince(now) + Self.menuBarCountdownRefreshEpsilon }.min()
         return min(60, nextReset ?? 60)
     }

@@ -63,6 +63,7 @@ struct UsagePoolAccountRow: Equatable, Identifiable {
     let headroom: Double?
     /// Nil for stale readings, which are never projected, and for unknown weekly clocks.
     var runway: Runway?
+    var addedAt: Date?
     var mostRoom = false
     var projectionText: String?
 
@@ -223,7 +224,8 @@ struct UsagePoolFleet: Equatable {
                 Self.window($0.title, $0.window, stale: stale, measuredAt: measuredAt, now: now)
             },
             headroom: stale ? nil : weekly.map { max(0, 100 - $0.usedPercent) },
-            runway: stale ? nil : account.weekly.flatMap { Self.runway($0, now: now) })
+            runway: stale ? nil : account.weekly.flatMap { Self.runway($0, now: now) },
+            addedAt: account.claudeAddedAt)
     }
 
     private static func readingStatus(_ account: UsagePoolForecast.Account, stale: Bool) -> UsagePoolAccountRow

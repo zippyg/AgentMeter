@@ -2,6 +2,8 @@ import Foundation
 
 /// Decodes only supplied cache bytes. Does not read disk, poll, switch accounts or retain emails.
 public enum UsagePoolClaudeCache {
+    package static let liveReadingAge: TimeInterval = 600
+
     public enum CacheError: Error { case invalidCache }
 
     public static func accounts(
@@ -78,6 +80,11 @@ public enum UsagePoolClaudeCache {
                 // sequence.json's activeAccountNumber is the login claude-swap has signed in now.
                 isCurrentLogin: sequence.activeAccountNumber.map { $0 == slot })
             account.claudeReadFailure = ClaudeSwapUsage.ReadFailure(status: nil, error: reading?.lastError)
+            account.claudeStatusLineAccountKey = ClaudeSwapUsage.statusLineAccountKey(
+                email: metadata?.email, organization: metadata?.organizationUuid)
+            account.claudeAddedAt = metadata?.added.flatMap {
+                try? Date($0, strategy: .iso8601)
+            }
             return account
         }
     }
@@ -87,13 +94,20 @@ public enum UsagePoolClaudeCache {
     package static func merging(
         feed: [AgentMeterProviderSnapshot]?,
         cache: [UsagePoolForecast.Account],
-        now: Date) -> [UsagePoolForecast.Account]
+        now: Date,
+        statusLineUsage: (String) -> Data? = { _ in nil }) -> [UsagePoolForecast.Account]
     {
-        guard let feed, feed.contains(where: { $0.accountID != nil }) else { return cache }
+        guard let feed, feed.contains(where: { $0.accountID != nil }) else {
+            return cache.map { self.withStatusLine($0, now: now, read: statusLineUsage) }
+        }
         let cachedAccounts = Dictionary(uniqueKeysWithValues: cache.map { ($0.id, $0) })
         return feed.compactMap { snapshot in
             guard let id = snapshot.accountID else { return nil }
             let cached = cachedAccounts[snapshot.id]
+            let feedKey = snapshot.claudeSwapReading?.accountKey
+            if let cached, let rosterKey = cached.claudeStatusLineAccountKey, let feedKey, rosterKey != feedKey {
+                return self.withStatusLine(cached, now: now, read: statusLineUsage)
+            }
             let measuredAt = snapshot.claudeSwapReading?.measuredAt
             let difference = measuredAt.flatMap { date in cached?.measuredAt?.timeIntervalSince(date) }
             // The JSON feed rounds its timestamp to seconds.
@@ -123,8 +137,70 @@ public enum UsagePoolClaudeCache {
                 isCurrentLogin: cached?.isCurrentLogin ?? snapshot.isActiveCLI)
             account.claudeReadFailure = failure
             account.claudeLimitResets = cached?.claudeLimitResets
-            return account
+            account.claudeAddedAt = cached?.claudeAddedAt
+            account.claudeStatusLineAccountKey = cached?.claudeStatusLineAccountKey ?? feedKey
+            let latest = [cached?.measuredAt, measuredAt].compactMap { $0 }.max()
+            return self.withStatusLine(account, now: now, newerThan: latest, read: statusLineUsage)
         }
+    }
+
+    private static func withStatusLine(
+        _ account: UsagePoolForecast.Account, now: Date, newerThan: Date? = nil, read: (String) -> Data?)
+        -> UsagePoolForecast.Account
+    {
+        switch account.claudeReadFailure {
+        case .noSeat, .signInNeeded, .disabled: return account
+        case .rateLimited, nil: break
+        }
+        guard let key = account.claudeStatusLineAccountKey, let data = read(key), data.count <= 4096,
+              let record = try? JSONDecoder().decode(StatusLineRecord.self, from: data),
+              record.account_key == key, record.measured_at.isFinite else { return account }
+        let measured = Date(timeIntervalSince1970: record.measured_at)
+        guard (0...self.liveReadingAge).contains(now.timeIntervalSince(measured)),
+              measured > (newerThan ?? account.measuredAt ?? .distantPast) else { return account }
+        let limits = record.rate_limits
+        guard [limits.five_hour, limits.seven_day].compactMap({ $0 }).allSatisfy(\.isValid) else { return account }
+        let session = limits.five_hour?.rate(minutes: 300, now: now)
+        let weekly = limits.seven_day?.rate(minutes: 10080, now: now)
+        guard session != nil || weekly != nil else { return account }
+
+        var live = UsagePoolForecast.Account(
+            id: account.id, displayName: account.displayName, weekly: weekly, session: session,
+            measuredAt: measured, isActive: account.isActive, isPersonal: account.isPersonal,
+            calibratedCapacity: account.sizeEstimated ? nil : account.capacity, isCurrentLogin: account.isCurrentLogin)
+        live.claudeAddedAt = account.claudeAddedAt
+        live.claudeLimitResets = account.claudeLimitResets
+        live.claudeStatusLineExpiresAt = min(
+            measured.addingTimeInterval(self.liveReadingAge),
+            [session?.resetsAt, weekly?.resetsAt].compactMap { $0 }.min() ?? .distantFuture)
+        return live
+    }
+
+    private struct StatusLineRecord: Decodable {
+        struct Limits: Decodable {
+            struct Window: Decodable {
+                let used_percentage: Double
+                let resets_at: Double
+
+                var isValid: Bool {
+                    self.used_percentage.isFinite && (0...100).contains(self.used_percentage) && self.resets_at.isFinite
+                }
+
+                func rate(minutes: Int, now: Date) -> RateWindow? {
+                    let reset = Date(timeIntervalSince1970: self.resets_at)
+                    guard reset > now else { return nil }
+                    return RateWindow(
+                        usedPercent: self.used_percentage, windowMinutes: minutes, resetsAt: reset, resetDescription: nil)
+                }
+            }
+
+            let five_hour: Window?
+            let seven_day: Window?
+        }
+
+        let account_key: String
+        let measured_at: Double
+        let rate_limits: Limits
     }
 
     private struct Cache: Decodable {
@@ -181,6 +257,7 @@ public enum UsagePoolClaudeCache {
         let email: String?
         let organizationUuid: String?
         let alias: String?
+        let added: String?
     }
     private struct Umbrella: Decodable {
         let enabled: Bool?

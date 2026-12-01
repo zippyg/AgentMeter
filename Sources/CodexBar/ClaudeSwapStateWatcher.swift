@@ -8,6 +8,7 @@ import Foundation
 final class ClaudeSwapStateWatcher: @unchecked Sendable {
     private let directory: URL
     private let retryInterval: TimeInterval
+    private let filename: String?
     private let queue = DispatchQueue(label: "com.zain.agentmeter.claude-swap-watch")
     private let onChange: @Sendable () -> Void
     private var directorySource: DispatchSourceFileSystemObject?
@@ -17,8 +18,12 @@ final class ClaudeSwapStateWatcher: @unchecked Sendable {
     private var stopped = false
     static let debounce: TimeInterval = 0.25
 
-    init(directory: URL, retryInterval: TimeInterval = 5, onChange: @escaping @Sendable () -> Void) {
+    init(
+        directory: URL, filename: String? = "sequence.json", retryInterval: TimeInterval = 5,
+        onChange: @escaping @Sendable () -> Void)
+    {
         self.directory = directory
+        self.filename = filename
         self.retryInterval = retryInterval
         self.onChange = onChange
         self.queue.async { [self] in self.attach(notify: false) }
@@ -56,9 +61,10 @@ final class ClaudeSwapStateWatcher: @unchecked Sendable {
     }
 
     private func openFileSource() {
+        guard let filename = self.filename else { return }
         self.fileSource?.cancel()
         self.fileSource = self.makeSource(
-            self.directory.appendingPathComponent("sequence.json").path, mask: [.write, .extend, .rename, .delete]
+            self.directory.appendingPathComponent(filename).path, mask: [.write, .extend, .rename, .delete]
         ) { [weak self] _ in self?.changed() }
     }
 

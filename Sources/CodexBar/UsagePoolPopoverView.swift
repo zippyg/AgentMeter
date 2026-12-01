@@ -121,7 +121,7 @@ struct UsagePoolPopoverView: View {
     @ViewBuilder private var overview: some View {
         VStack(alignment: .leading, spacing: 10) {
             if self.readLiveAgents != nil || self.state.liveAgentCount != nil {
-                self.liveAgentsLine.task {
+                self.liveAgentsBlock.task {
                     guard let readLiveAgents = self.readLiveAgents else { return }
                     while !Task.isCancelled {
                         let latest = await Task.detached(priority: .utility, operation: readLiveAgents).value
@@ -195,23 +195,41 @@ struct UsagePoolPopoverView: View {
         }
     }
 
-    private var liveAgentsLine: some View {
+    private var liveAgentsBlock: some View {
         let count = self.state.liveAgentCount
-        let title = count?.partial == true ? "Observed agents" : "Live agents"
-        let value = count.map { $0.total.formatted() } ?? (self.didReadLiveAgents ? "Unavailable" : "Counting…")
-        return HStack {
-            Text(title).font(.system(size: 13, weight: .semibold))
-            Spacer()
-            Text(value).font(.system(size: 12, weight: .medium))
-                .foregroundStyle(count == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("Agents").font(.system(size: 13, weight: .semibold))
+                if count?.partial == true {
+                    Text("Observed").font(.system(size: 11)).foregroundStyle(self.secondaryText)
+                        .help("Some local sessions are only partially visible.")
+                }
+                Spacer()
+                Text(count.map { $0.total.formatted() } ?? (self.didReadLiveAgents ? "Unavailable" : "Counting…"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(count == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
+                    .monospacedDigit()
+            }
+            .accessibilityElement(children: .combine)
+            if let count {
+                self.liveAgentsRow("Claude", count: count.claude, color: self.claudeColor)
+                self.liveAgentsRow("Codex", count: count.codex, color: self.codexColor)
+            }
         }
-        .contentShape(Rectangle())
-        .help(count.map {
-            "Claude: \($0.claude.sessions) sessions, \($0.claude.subagents) subagents\n"
-                + "Codex: \($0.codex.sessions) sessions, \($0.codex.subagents) subagents"
-                + ($0.partial ? "\nSome local sessions are only partially visible." : "")
-        } ?? "")
-        .accessibilityElement(children: .combine)
+    }
+
+    private func liveAgentsRow(_ engine: String, count: LiveAgentCount.Breakdown, color: Color) -> some View {
+        HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+            Text(engine)
+            Text(count.summary).monospacedDigit()
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(self.secondaryText)
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(engine) \(count.total), \(count.sessions) top-level sessions, \(count.subagents) subagents")
     }
 
     private func overviewCard(_ account: UsagePoolForecast.Account, provider: UsageProvider) -> some View {

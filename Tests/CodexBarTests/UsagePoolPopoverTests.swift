@@ -1213,6 +1213,8 @@ struct UsagePoolPopoverTests {
             measuredAt: Self.date("2026-11-30T18:00:00Z"),
             refusedSince: now)
         noSeat.claudeReadFailure = .noSeat
+        var unread = UsagePoolForecast.Account(id: "claude:cswap:5", displayName: "Invented work 4", weekly: nil)
+        unread.claudeAddedAt = Self.date("2026-12-01T09:00:00Z")
         let accounts: [UsagePoolForecast.Account] = [
             noSeat,
             .init(
@@ -1221,7 +1223,7 @@ struct UsagePoolPopoverTests {
                 weekly: Self.window(95, "2026-12-02T05:00:00Z"),
                 measuredAt: Self.date("2026-12-01T12:30:00Z"),
                 isPersonal: true,
-                isCurrentLogin: true),
+                isCurrentLogin: false),
             .init(
                 id: "claude:cswap:3",
                 displayName: "Maribel Thornwick",
@@ -1229,19 +1231,20 @@ struct UsagePoolPopoverTests {
                 session: Self.window(100, "2026-12-01T13:30:00Z", minutes: 300),
                 measuredAt: now,
                 isActive: true,
-                isCurrentLogin: false),
+                isCurrentLogin: true),
             .init(
                 id: "claude:cswap:4",
                 displayName: "Finnian Alderbrook",
                 weekly: Self.window(28, "2026-12-04T18:00:00Z"),
                 measuredAt: now,
                 isCurrentLogin: false),
-            .init(id: "claude:cswap:5", displayName: "Invented work 4", weekly: nil),
+            unread,
             .init(id: "claude:cswap:6", displayName: "Invented work 5", weekly: nil),
         ]
         let state = UsagePoolPresentation(overflowConfiguration: { nil }, creditCapConfiguration: { nil })
         state.update(accounts: accounts, codex: nil, sources: [], now: now)
-        state.liveAgentCount = LiveAgentCount(claude: .init(sessions: 2, subagents: 1), codex: .init(sessions: 1))
+        state.liveAgentCount = LiveAgentCount(
+            claude: .init(sessions: 5), codex: .init(sessions: 1, subagents: 9), partial: true)
         let size = NSSize(width: 380, height: 680)
         let warmup = output.appendingPathComponent(".warmup.png")
         try Self.capture(

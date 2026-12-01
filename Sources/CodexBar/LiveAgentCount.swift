@@ -6,6 +6,12 @@ struct LiveAgentCount: Equatable, Sendable {
     struct Breakdown: Equatable, Sendable {
         var sessions = 0
         var subagents = 0
+
+        var total: Int { self.sessions + self.subagents }
+
+        var summary: String {
+            "\(self.total.formatted()) · \(self.sessions.formatted()) top · \(self.subagents.formatted()) sub"
+        }
     }
 
     var claude = Breakdown()
@@ -13,7 +19,7 @@ struct LiveAgentCount: Equatable, Sendable {
     var partial = false
 
     var total: Int {
-        self.claude.sessions + self.claude.subagents + self.codex.sessions + self.codex.subagents
+        self.claude.total + self.codex.total
     }
 
     private enum Engine {

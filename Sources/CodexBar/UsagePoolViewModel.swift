@@ -346,8 +346,8 @@ struct UsagePoolViewModel {
         }
     }
 
-    /// Whether this login is signed in right now. The active dot and Overview follow this, not the
-    /// forecast's planning login, so Personal shows as active while it absorbs overflow.
+    /// Whether this login is signed in right now. The Active tag and Overview follow
+    /// the signed-in login, including Personal during overflow.
     static func isInUse(_ account: UsagePoolForecast.Account) -> Bool {
         account.isCurrentLogin ?? account.isActive
     }
