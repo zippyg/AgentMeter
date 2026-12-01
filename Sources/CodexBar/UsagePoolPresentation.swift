@@ -6,6 +6,7 @@ import Observation
 @MainActor
 @Observable
 final class UsagePoolPresentation {
+    private let claudeMode: () -> ClaudeMode?
     private let overflowConfiguration: () -> CodexOverflowConfiguration?
     private let creditCapConfiguration: () -> UsagePoolCreditCap?
     private(set) var creditCap: UsagePoolCreditCap?
@@ -14,8 +15,10 @@ final class UsagePoolPresentation {
     init(
         overflowConfiguration: @escaping () -> CodexOverflowConfiguration? = { .load() },
         creditCapConfiguration: @escaping () -> UsagePoolCreditCap? = { .load() },
-        fileExists: @escaping (String) -> Bool = FileManager.default.fileExists(atPath:))
+        fileExists: @escaping (String) -> Bool = FileManager.default.fileExists(atPath:),
+        claudeMode: @escaping () -> ClaudeMode? = { .load() })
     {
+        self.claudeMode = claudeMode
         self.overflowConfiguration = overflowConfiguration
         self.fileExists = fileExists
         self.creditCapConfiguration = creditCapConfiguration
@@ -64,6 +67,70 @@ final class UsagePoolPresentation {
         return selected.compactMap { account in
             guard let index = self.accounts.firstIndex(where: { $0.id == account.id }) else { return nil }
             return UsagePoolFleet.row(account, name: self.name(account, index: index), now: self.model.now)
+        }
+    }
+
+    struct OverviewLogin {
+        let account: UsagePoolForecast.Account
+        let name: String
+        let session: RateWindow?
+    }
+
+    func overviewLogin(_ provider: UsageProvider) -> OverviewLogin? {
+        let accounts = provider == .claude ? self.accounts : self.codexAccounts
+        guard let index = accounts.firstIndex(where: UsagePoolViewModel.isInUse) else { return nil }
+        let account = accounts[index]
+        let session = account.session.flatMap { window in
+            window.windowMinutes == 300 && window.resetsAt.map { $0 > self.model.now } == true ? window : nil
+        }
+        return .init(account: account, name: self.name(account, index: index), session: session)
+    }
+
+    struct OverviewOverflow {
+        let name: String
+        let window: String?
+        let reset: Date?
+    }
+
+    var overviewClaudeOverflow: OverviewOverflow? {
+        guard let personal = self.activeClaudeAccount, personal.isPersonal else { return nil }
+        let now = self.model.now
+        let mode = self.claudeMode().flatMap { mode in
+            let age = now.timeIntervalSince1970 - mode.updatedAt
+            return (0...900).contains(age) && personal.id == "claude:cswap:\(mode.activeAccount)" ? mode : nil
+        }
+        if mode?.mode == "work" { return nil }
+
+        let publishedWorkID = mode?.workAccount.map { "claude:cswap:\($0)" }
+        guard let index = self.accounts.firstIndex(where: { !$0.isPersonal && $0.id == publishedWorkID })
+            ?? self.accounts.firstIndex(where: UsagePoolFleet.isCurrentWork) else { return nil }
+        let work = self.accounts[index]
+        let exhausted = [("5h", work.session), ("7d", work.weekly)].compactMap { label, window in
+            window.flatMap { window -> (String, Date)? in
+                guard window.usedPercent >= 100, let reset = window.resetsAt, reset > now else { return nil }
+                return (label, reset)
+            }
+        }.max { $0.1 < $1.1 }
+        let publishedReset = mode?.nextResetAt.map(Date.init(timeIntervalSince1970:)).flatMap { $0 > now ? $0 : nil }
+        // The both-dry deadline may be the personal reset, so it cannot tell us when work is back.
+        let workReset = mode?.mode == "both_dry" ? exhausted?.1 : publishedReset ?? exhausted?.1
+        guard exhausted != nil || publishedReset != nil || mode?.mode == "both_dry" else { return nil }
+        return .init(name: self.name(work, index: index), window: exhausted?.0, reset: workReset)
+    }
+
+    struct ClaudeMode: Decodable {
+        let mode: String
+        let activeAccount: Int
+        let workAccount: Int?
+        let nextResetAt: TimeInterval?
+        let updatedAt: TimeInterval
+
+        static func load(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Self? {
+            let path = home.appendingPathComponent(".claude-swap-backup/umbrella-mode.json")
+            guard let data = try? Data(contentsOf: path) else { return nil }
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            return try? decoder.decode(Self.self, from: data)
         }
     }
 

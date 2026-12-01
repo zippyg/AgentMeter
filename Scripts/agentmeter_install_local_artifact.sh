@@ -3,7 +3,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="${1:-}"
-latest_app="$(find "${ROOT_DIR}/.agentmeter-artifacts" -maxdepth 1 -type d -name 'AgentMeter-release-*.app' -print | sort | tail -1)"
+latest_app=""
+if [[ -d "${ROOT_DIR}/.agentmeter-artifacts" ]]; then
+  latest_app="$(find "${ROOT_DIR}/.agentmeter-artifacts" -maxdepth 1 -type d -name 'AgentMeter-release-*.app' -print | sort | tail -1)"
+fi
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 if [[ -z "${APP}" ]]; then
@@ -21,6 +24,16 @@ if [[ -n "${latest_app}" && "${APP}" != "${latest_app}" && "${AGENTMETER_ALLOW_S
   echo "Newest artifact: ${latest_app}" >&2
   echo "Set AGENTMETER_ALLOW_STALE_ARTIFACT=1 only if you intentionally want a rollback." >&2
   exit 1
+fi
+
+if [[ "${AGENTMETER_ALLOW_STALE_ARTIFACT:-0}" != "1" ]]; then
+  head_commit="$(git -C "${ROOT_DIR}" rev-parse --short HEAD)"
+  artifact_commit="$(/usr/bin/plutil -extract AgentMeterGitCommit raw "${APP}/Contents/Info.plist" 2>/dev/null || true)"
+  if [[ "${artifact_commit}" != "${head_commit}" ]]; then
+    echo "ERROR: Artifact AgentMeterGitCommit (${artifact_commit:-missing}) differs from repo HEAD (${head_commit})." >&2
+    echo "Set AGENTMETER_ALLOW_STALE_ARTIFACT=1 only if you intentionally want a rollback." >&2
+    exit 1
+  fi
 fi
 
 if [[ ! -x "${APP}/Contents/MacOS/AgentMeter" ]]; then

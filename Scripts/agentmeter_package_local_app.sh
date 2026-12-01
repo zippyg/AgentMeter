@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD_CONFIGURATION="${AGENTMETER_BUILD_CONFIGURATION:-release}"
+BUILD_CONFIGURATION=release
 BUILD_DIR="${ROOT_DIR}/.build/${BUILD_CONFIGURATION}"
 ARTIFACT_DIR="${ROOT_DIR}/.agentmeter-artifacts"
 VERSION_FILE="${ROOT_DIR}/version.env"
@@ -27,8 +27,29 @@ detect_codesigning_identity() {
   awk -F '"' '/Apple Development:/ { print $2; exit }' <<<"${identities}"
 }
 
+require_clean_tree() {
+  local status
+  status="$(git -C "${ROOT_DIR}" status --porcelain --untracked-files=all)" || exit 1
+  if [[ -n "${status}" ]]; then
+    echo "ERROR: Refusing to package from a dirty working tree. Commit changes before packaging." >&2
+    exit 1
+  fi
+}
+
+require_clean_tree
+build_head="$(git -C "${ROOT_DIR}" rev-parse HEAD)"
+if [[ "${AGENTMETER_SKIP_RELEASE_BUILD:-0}" != "1" ]]; then
+  (cd "${ROOT_DIR}" && swift build --build-system native -c release --product AgentMeter) >&2
+fi
+require_clean_tree
+git_commit="$(git -C "${ROOT_DIR}" rev-parse --short HEAD)"
+if [[ "$(git -C "${ROOT_DIR}" rev-parse HEAD)" != "${build_head}" ]]; then
+  echo "ERROR: HEAD changed during packaging. Run the package script again." >&2
+  exit 1
+fi
+
 if [[ ! -x "${binary}" ]]; then
-  echo "ERROR: ${BUILD_CONFIGURATION} binary missing at ${binary}. Run: swift build -c ${BUILD_CONFIGURATION} --product AgentMeter" >&2
+  echo "ERROR: ${BUILD_CONFIGURATION} binary missing at ${binary}. Run the package script with its release build enabled." >&2
   exit 1
 fi
 if [[ ! -d "${sparkle}" ]]; then
@@ -37,6 +58,12 @@ if [[ ! -d "${sparkle}" ]]; then
 fi
 if [[ ! -d "${resources}" ]]; then
   echo "ERROR: resources directory missing at ${resources}" >&2
+  exit 1
+fi
+
+newer_sources="$(find "${ROOT_DIR}/Sources" -type f -newer "${binary}" -print)"
+if [[ -n "${newer_sources}" ]]; then
+  echo "ERROR: Release binary is older than files under Sources/. Rebuild before packaging." >&2
   exit 1
 fi
 
@@ -81,7 +108,6 @@ if ! /usr/bin/xattr -cr "${app}"; then
 fi
 
 build_timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-git_commit="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
 
 cat > "${contents}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

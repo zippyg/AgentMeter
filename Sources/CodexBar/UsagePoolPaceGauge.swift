@@ -32,6 +32,8 @@ struct UsagePoolPaceGauge: View {
     var rows: [Row] = []
     var detail: String?
     var logins: [Login] = []
+    var legendTrailing: AnyView?
+    var legendTrailingAccessibility: String?
 
     private static let markerSize: CGFloat = 20
 
@@ -57,8 +59,8 @@ struct UsagePoolPaceGauge: View {
                 Text("Fast")
             }
             .font(.system(size: 11)).foregroundStyle(.tertiary)
-            if !self.rows.isEmpty {
-                HStack(spacing: 14) {
+            if !self.rows.isEmpty || self.legendTrailing != nil {
+                HStack(spacing: 8) {
                     ForEach(self.rows) { row in
                         HStack(spacing: 5) {
                             Circle().fill(UsageMenuCardView.Model.progressColor(for: row.provider))
@@ -70,8 +72,9 @@ struct UsagePoolPaceGauge: View {
                         .lineLimit(1).minimumScaleFactor(0.85)
                     }
                     Spacer(minLength: 0)
+                    self.legendTrailing
                 }
-                .font(.subheadline)
+                .font(.system(size: 12))
             }
             if let detail, !detail.isEmpty {
                 Text(detail).font(.subheadline).foregroundStyle(.secondary)
@@ -106,7 +109,7 @@ struct UsagePoolPaceGauge: View {
             "\($0.provider == .claude ? "Claude" : "Codex") \($0.text)"
         } + [self.detail].compactMap { $0 }.filter { !$0.isEmpty } + self.logins.map {
             "\($0.name) \(Self.signed($0.points))\($0.estimated ? ", estimated" : "")"
-        }).joined(separator: ", "))
+        } + [self.legendTrailingAccessibility].compactMap { $0 }).joined(separator: ", "))
     }
 
     private var track: some View {
