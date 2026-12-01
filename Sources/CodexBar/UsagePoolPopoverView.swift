@@ -11,6 +11,8 @@ struct UsagePoolPopoverView: View {
     var refresh: () -> Void = {}
     var settings: () -> Void = {}
     var privacyChanged: (Bool) -> Void = { _ in }
+    var readLiveAgents: (@Sendable () -> LiveAgentCount?)?
+    @State private var didReadLiveAgents = false
     @Environment(\.colorScheme) private var colorScheme
     // Hierarchical styles keep text vibrant on the glass surface and follow Increase Contrast.
     private var secondaryText: HierarchicalShapeStyle { .secondary }
@@ -117,15 +119,27 @@ struct UsagePoolPopoverView: View {
     }
 
     @ViewBuilder private var overview: some View {
-        self.overallPaceGauge.poolCard()
-        if let account = self.state.activeClaudeAccount {
-            let index = self.state.accounts.firstIndex { $0.id == account.id } ?? 0
+        VStack(alignment: .leading, spacing: 10) {
+            if self.readLiveAgents != nil || self.state.liveAgentCount != nil {
+                self.liveAgentsLine.task {
+                    guard let readLiveAgents = self.readLiveAgents else { return }
+                    while !Task.isCancelled {
+                        let latest = await Task.detached(priority: .utility, operation: readLiveAgents).value
+                        guard !Task.isCancelled else { return }
+                        self.state.liveAgentCount = latest
+                        self.didReadLiveAgents = true
+                        try? await Task.sleep(for: .seconds(2))
+                    }
+                }
+                Divider()
+            }
+            self.overallPaceGauge
+        }.poolCard()
+        let rows = self.state.claudeOverviewRows
+        if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 self.brand(.claude, showsPlan: false)
-                UsagePoolAccountRowView(
-                    row: UsagePoolFleet.row(account, name: self.state.name(account, index: index), now: self.model.now),
-                    tint: self.claudeColor,
-                    now: self.model.now)
+                self.claudeAccountRows(rows)
             }.poolCard()
         } else if !self.state.accounts.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
@@ -151,10 +165,9 @@ struct UsagePoolPopoverView: View {
             let fleet = self.state.claudeFleet
             self.fleetHeader(.claude)
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(Array(fleet.rows.enumerated()), id: \.element.id) { index, row in
-                    if index > 0 { Divider() }
-                    UsagePoolAccountRowView(row: row, tint: self.claudeColor, now: self.model.now)
-                }
+                let selected = self.state.claudeOverviewRows
+                let otherRows = fleet.rows.filter { row in !selected.contains { $0.id == row.id } }
+                self.claudeAccountRows(selected + otherRows)
             }.poolCard()
             VStack(alignment: .leading, spacing: 10) {
                 self.bankedResetsTitle(self.model.claudeBankedResetTotal,
@@ -173,6 +186,32 @@ struct UsagePoolPopoverView: View {
             }.poolCard()
             self.comingUp.poolCard()
         } else { self.empty("Claude").poolCard() }
+    }
+
+    private func claudeAccountRows(_ rows: [UsagePoolAccountRow]) -> some View {
+        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+            if index > 0 { Divider() }
+            ClaudeAccountCard(row: row, tint: self.claudeColor, now: self.model.now)
+        }
+    }
+
+    private var liveAgentsLine: some View {
+        let count = self.state.liveAgentCount
+        let title = count?.partial == true ? "Observed agents" : "Live agents"
+        let value = count.map { $0.total.formatted() } ?? (self.didReadLiveAgents ? "Unavailable" : "Counting…")
+        return HStack {
+            Text(title).font(.system(size: 13, weight: .semibold))
+            Spacer()
+            Text(value).font(.system(size: 12, weight: .medium))
+                .foregroundStyle(count == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
+        }
+        .contentShape(Rectangle())
+        .help(count.map {
+            "Claude: \($0.claude.sessions) sessions, \($0.claude.subagents) subagents\n"
+                + "Codex: \($0.codex.sessions) sessions, \($0.codex.subagents) subagents"
+                + ($0.partial ? "\nSome local sessions are only partially visible." : "")
+        } ?? "")
+        .accessibilityElement(children: .combine)
     }
 
     private func overviewCard(_ account: UsagePoolForecast.Account, provider: UsageProvider) -> some View {

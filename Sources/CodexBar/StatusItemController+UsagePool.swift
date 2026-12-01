@@ -45,7 +45,8 @@ extension StatusItemController {
                 self?.usagePoolPanel?.performClose(nil)
                 self?.showSettingsGeneral()
             },
-            privacyChanged: { [weak self] in self?.settings.hidePersonalInfo = $0 })
+            privacyChanged: { [weak self] in self?.settings.hidePersonalInfo = $0 },
+            readLiveAgents: SettingsStore.isRunningTests ? nil : LiveAgentCount.read)
         let host = UsagePoolKeyView(rootView: root)
         host.handleKey = { [weak self] event in self?.handleUsagePoolKey(event) ?? false }
         host.sizingOptions = [.intrinsicContentSize]

@@ -83,14 +83,16 @@ struct UsagePoolPopoverTests {
         #expect(host.fittingSize.height <= 680 && host.fittingSize.height > 300, "\(host.fittingSize.height)")
     }
 
-    @Test func overviewShowsOnlyTheActiveLoginAndCompactLabelsStayAccurate() throws {
+    @Test func overviewDeduplicatesActiveWorkLoginAndKeepsCompactLabels() throws {
         let state = try Self.captureFixture()
         #expect(state.accounts.first?.isActive == false)
         #expect(state.activeClaudeAccount?.isActive == true)
         #expect(state.accounts.filter { !$0.isActive }.count == 3)
         let active = try #require(state.activeClaudeAccount)
         #expect(state.accounts.filter(\.isActive).map(\.id) == [active.id])
+        #expect(state.claudeOverviewRows.map(\.id) == [active.id])
         state.hideNames = true
+        #expect(state.claudeOverviewRows.first?.name.hasPrefix("Login ") == true)
         #expect(state.name(active, index: state.accounts.firstIndex { $0.isActive }!).hasPrefix("Login "))
         // With no chosen login (personal overflow only), Overview never stands in a saved login.
         let idle = UsagePoolPresentation()
@@ -101,6 +103,7 @@ struct UsagePoolPopoverTests {
         }, codex: nil, sources: [], now: state.model.now)
         #expect(idle.accounts.count == 4)
         #expect(idle.activeClaudeAccount == nil)
+        #expect(idle.claudeOverviewRows.isEmpty)
     }
 
     /// During personal overflow, the active dot and Overview follow the signed-in login, not the
@@ -129,11 +132,15 @@ struct UsagePoolPopoverTests {
         let presentation = UsagePoolPresentation()
         presentation.update(accounts: overflow, codex: nil, sources: [], now: Self.now)
         #expect(presentation.activeClaudeAccount?.displayName == "Personal")
+        #expect(presentation.claudeOverviewRows.map(\.name) == ["Personal", "invented-work-1"])
+        #expect(presentation.claudeOverviewRows.map(\.isActiveLogin) == [true, false])
+        #expect(presentation.claudeOverviewRows.map(\.isCurrentWork) == [false, true])
         #expect(presentation.model.claude != nil)
         let back = try UsagePoolClaudeCache.accounts(
             usage: usage, sequence: sequence(active: 2), umbrella: umbrella, umbrellaState: state, now: Self.now)
         presentation.update(accounts: back, codex: nil, sources: [], now: Self.now)
         #expect(presentation.activeClaudeAccount?.displayName == "invented-work-1")
+        #expect(presentation.claudeOverviewRows.map(\.name) == ["invented-work-1"])
         #expect(UsagePoolViewModel.role(back[0]) == "Automatic overflow")
     }
 
@@ -725,7 +732,8 @@ struct UsagePoolPopoverTests {
         #expect(UsagePoolViewModel.Tab.overview.moved(-1) == .spend)
         #expect(UsagePoolViewModel.Tab.spend.moved(1) == .overview)
         #expect(UsagePoolViewModel.Tab.allCases.count == 4)
-        for (used, expected) in [(40.0, "On pace −10"), (61.0, "Fast +11"), (39.0, "Slow −11")] {
+        for (used, expected) in [(50.0, "On pace"), (50.4, "On pace"), (40.0, "On pace −10"),
+                                 (61.0, "Fast +11"), (39.0, "Slow −11")] {
             let account = UsagePoolForecast.Account(
                 id: "invented-boundary", displayName: "Invented boundary",
                 weekly: .init(usedPercent: used, windowMinutes: 10080,
@@ -748,7 +756,7 @@ struct UsagePoolPopoverTests {
                                                   pace: .init(unitsPerDay: 0, assumption: "Invented idle fixture"))
         }
         for (claudeDelta, codexDelta, title) in [
-            (0.20, -0.31, "Mixed"), (0.20, 0.05, "Fast +20"),
+            (0.0, 0.0, "On pace"), (0.20, -0.31, "Mixed"), (0.20, 0.05, "Fast +20"),
             (-0.20, -0.31, "Slow −31"), (0.10, -0.10, "On pace +10"),
         ] {
             let model = try UsagePoolViewModel(now: Self.now, claude: result(.claude, delta: claudeDelta),
@@ -1190,6 +1198,67 @@ struct UsagePoolPopoverTests {
             let view = UsagePoolPopoverView(state: state, maxHeight: 1600).environment(\.colorScheme, .light)
             try Self.capture(view, size: NSSize(width: 380, height: 1600), dark: false,
                 to: output.appendingPathComponent("claude-resets-invented-\(hidden ? "hidden" : "named").png"))
+        }
+    }
+
+    @Test func renderClaudeAccountCards() throws {
+        guard let directory = ProcessInfo.processInfo.environment["AGENTMETER_CLAUDE_CARDS_DIR"] else { return }
+        let output = URL(fileURLWithPath: directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let now = Self.date("2026-12-01T12:42:00Z")
+        var noSeat = UsagePoolForecast.Account(
+            id: "claude:cswap:1",
+            displayName: "Elodie Valehurst",
+            weekly: Self.window(76, "2026-11-30T20:59:00Z"),
+            measuredAt: Self.date("2026-11-30T18:00:00Z"),
+            refusedSince: now)
+        noSeat.claudeReadFailure = .noSeat
+        let accounts: [UsagePoolForecast.Account] = [
+            noSeat,
+            .init(
+                id: "claude:cswap:2",
+                displayName: "Tobias Quillmere",
+                weekly: Self.window(95, "2026-12-02T05:00:00Z"),
+                measuredAt: Self.date("2026-12-01T12:30:00Z"),
+                isPersonal: true,
+                isCurrentLogin: true),
+            .init(
+                id: "claude:cswap:3",
+                displayName: "Maribel Thornwick",
+                weekly: Self.window(49, "2026-12-06T15:00:00Z"),
+                session: Self.window(100, "2026-12-01T13:30:00Z", minutes: 300),
+                measuredAt: now,
+                isActive: true,
+                isCurrentLogin: false),
+            .init(
+                id: "claude:cswap:4",
+                displayName: "Finnian Alderbrook",
+                weekly: Self.window(28, "2026-12-04T18:00:00Z"),
+                measuredAt: now,
+                isCurrentLogin: false),
+            .init(id: "claude:cswap:5", displayName: "Invented work 4", weekly: nil),
+            .init(id: "claude:cswap:6", displayName: "Invented work 5", weekly: nil),
+        ]
+        let state = UsagePoolPresentation(overflowConfiguration: { nil }, creditCapConfiguration: { nil })
+        state.update(accounts: accounts, codex: nil, sources: [], now: now)
+        state.liveAgentCount = LiveAgentCount(claude: .init(sessions: 2, subagents: 1), codex: .init(sessions: 1))
+        let size = NSSize(width: 380, height: 680)
+        let warmup = output.appendingPathComponent(".warmup.png")
+        try Self.capture(
+            UsagePoolPopoverView(state: state).environment(\.colorScheme, .light),
+            size: size,
+            dark: false,
+            to: warmup)
+        try FileManager.default.removeItem(at: warmup)
+        for tab in [UsagePoolViewModel.Tab.overview, .claude] {
+            state.tab = tab
+            let tabSize = NSSize(width: size.width, height: tab == .claude ? 840 : size.height)
+            for dark in [false, true] {
+                let view = UsagePoolPopoverView(state: state, maxHeight: tabSize.height)
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                let name = "\(tab.rawValue.lowercased())-\(dark ? "dark" : "light").png"
+                try Self.capture(view, size: tabSize, dark: dark, to: output.appendingPathComponent(name))
+            }
         }
     }
 

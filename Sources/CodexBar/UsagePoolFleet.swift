@@ -13,6 +13,16 @@ struct UsagePoolAccountRow: Equatable, Identifiable {
         case stale
     }
 
+    enum ReadingStatus: String {
+        case live = "Live"
+        case stale = "Stale"
+        case unreadable = "Not read"
+        case rateLimited = "Rate-limited"
+        case noSeat = "No seat (403)"
+        case signInNeeded = "Sign-in needed"
+        case disabled = "Disabled"
+    }
+
     struct Window: Equatable {
         let title: String
         let usedPercent: Double
@@ -42,7 +52,7 @@ struct UsagePoolAccountRow: Equatable, Identifiable {
     let id: String
     let name: String
     let status: Status
-    let statusText: String
+    let readingStatus: ReadingStatus
     let measuredAt: Date?
     let isActiveLogin: Bool
     let isCurrentWork: Bool
@@ -55,6 +65,11 @@ struct UsagePoolAccountRow: Equatable, Identifiable {
     var runway: Runway?
     var mostRoom = false
     var projectionText: String?
+
+    var statusText: String {
+        self.readingStatus.rawValue
+    }
+
     var hasReading: Bool {
         self.measuredAt != nil
     }
@@ -184,6 +199,10 @@ struct UsagePoolFleet: Equatable {
         account.weekly?.resetsAt.map { $0 <= now } == true
     }
 
+    static func isCurrentWork(_ account: UsagePoolForecast.Account) -> Bool {
+        account.id.hasPrefix("claude:cswap:") && !account.isPersonal && account.isActive
+    }
+
     static func row(_ account: UsagePoolForecast.Account, name: String, now: Date) -> UsagePoolAccountRow {
         let stale = Self.isStale(account, now: now)
         let inUse = UsagePoolViewModel.isInUse(account)
@@ -194,10 +213,10 @@ struct UsagePoolFleet: Equatable {
             id: account.id,
             name: name,
             status: status,
-            statusText: Self.statusText(account, stale: stale),
+            readingStatus: Self.readingStatus(account, stale: stale),
             measuredAt: measuredAt,
             isActiveLogin: inUse,
-            isCurrentWork: account.id.hasPrefix("claude:cswap:") && account.isActive,
+            isCurrentWork: Self.isCurrentWork(account),
             session: account.session.map { Self.window("5h", $0, stale: stale, measuredAt: measuredAt, now: now) },
             weekly: weekly,
             scoped: account.scoped.filter(\.usageKnown).map {
@@ -207,17 +226,18 @@ struct UsagePoolFleet: Equatable {
             runway: stale ? nil : account.weekly.flatMap { Self.runway($0, now: now) })
     }
 
-    private static func statusText(_ account: UsagePoolForecast.Account, stale: Bool) -> String {
+    private static func readingStatus(_ account: UsagePoolForecast.Account, stale: Bool) -> UsagePoolAccountRow
+    .ReadingStatus {
         switch account.claudeReadFailure {
-        case .rateLimited: return "Rate-limited"
-        case .noSeat: return "No seat (403)"
-        case .signInNeeded: return "Sign-in needed"
-        case .disabled: return "Disabled"
+        case .rateLimited: return .rateLimited
+        case .noSeat: return .noSeat
+        case .signInNeeded: return .signInNeeded
+        case .disabled: return .disabled
         case nil: break
         }
-        if account.isRateLimited { return "Rate-limited" }
-        if !stale { return "Live" }
-        return account.measuredAt == nil || account.refusedSince != nil ? "Not read" : "Stale"
+        if account.isRateLimited { return .rateLimited }
+        if !stale { return .live }
+        return account.measuredAt == nil || account.refusedSince != nil ? .unreadable : .stale
     }
 
     static func window(

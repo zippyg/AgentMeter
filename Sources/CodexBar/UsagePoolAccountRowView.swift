@@ -148,7 +148,7 @@ struct UsagePoolAccountRowView: View {
         return measuredAt.map { "as of \(UsagePoolFleet.age($0, now: now)) ago" } ?? "Last known reading"
     }
 
-    private static func readingHelp(_ window: UsagePoolAccountRow.Window) -> String {
+    static func readingHelp(_ window: UsagePoolAccountRow.Window) -> String {
         if window.awaitingRead {
             let lastPercent = Int(window.usedPercent.rounded())
             return "Last read \(lastPercent)% before the reset. Usage since then is unknown."
