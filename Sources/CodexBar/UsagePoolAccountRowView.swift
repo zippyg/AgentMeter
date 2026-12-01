@@ -157,12 +157,11 @@ struct UsagePoolAccountRowView: View {
     }
 }
 
-/// The Claude tab's header: how much of the week is left across readable logins, the pool's pace,
-/// when they all run dry, and when the next one tops up. The one place to read Claude pace.
+/// Weekly headroom across readable logins, the pool's pace, and its runway and top-up.
 struct UsagePoolFleetStrip<Pace: View>: View {
     let fleet: UsagePoolFleet
-    let total: Int
     let now: Date
+    let showsNextTopUp: Bool
     @ViewBuilder var pace: Pace
 
     var body: some View {
@@ -171,8 +170,8 @@ struct UsagePoolFleetStrip<Pace: View>: View {
                 Text("\(self.fleet.displayedHeadroomPoints)").font(.system(size: 22, weight: .semibold))
                 Text("of \(Int(self.fleet.capacityPoints)) left").foregroundStyle(.secondary)
                 Spacer(minLength: 4)
-                if self.fleet.readableCount < self.total {
-                    Text("\(self.fleet.readableCount) of \(self.total) logins").font(.system(size: 12))
+                if let loginCount = self.fleet.loginCountText {
+                    Text(loginCount).font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -182,7 +181,7 @@ struct UsagePoolFleetStrip<Pace: View>: View {
                     .foregroundStyle(self.fleet.allExhausted != nil ? AnyShapeStyle(Color.red) : AnyShapeStyle(.secondary))
                     .lineLimit(1).minimumScaleFactor(0.85)
             }
-            if let next = self.fleet.nextTopUp {
+            if self.showsNextTopUp, let next = self.fleet.nextTopUp {
                 HStack(spacing: 4) {
                     Text("Next top-up").foregroundStyle(.secondary)
                     Text(next.name).fontWeight(.medium)

@@ -41,7 +41,7 @@ struct UsagePoolCodexAccountsTests {
                           encoding: .utf8)
     }
 
-    @Test func overviewShowsOnlyTheCodexLoginInUse() throws {
+    @Test func overviewSummarizesTheCodexFleetAndIdentifiesTheLoginInUse() throws {
         let inputs = try [
             self.reading(id: "system", plan: "pro", active: true, weekly: 80, session: 40,
                          resetID: "invented-reset-a", balance: 0),
@@ -56,15 +56,15 @@ struct UsagePoolCodexAccountsTests {
         let inactive = try #require(state.codexAccounts.first { $0.id == "managed" })
         let row = UsagePoolFleet.row(inactive, name: inactive.displayName, now: self.now)
         #expect(UsagePoolAccountDot(status: row.status, hasReading: row.hasReading).color == .secondary)
-        #expect(!UsagePoolViewModel.isInUse(inactive))
+        #expect(!row.isActiveLogin)
         let source = try self.popoverSource()
         let overview = try #require(source.components(separatedBy: "@ViewBuilder private var overview:").last?
             .components(separatedBy: "@ViewBuilder private var claude:").first)
-        // Overview shows only the active login.
-        #expect(overview.contains("if let account = self.state.codexAccount, UsagePoolViewModel.isInUse(account)"))
+        #expect(state.codexFleet.readableCount == 2)
+        #expect(state.codexFleet.displayedHeadroomPoints == 110)
+        #expect(overview.contains("self.fleetHeader(.codex, showsActiveLogin: true)"))
+        #expect(source.contains("accounts.firstIndex(where: UsagePoolViewModel.isInUse)"))
         #expect(!overview.contains("ForEach(Array(self.state.codexAccounts.enumerated())"))
-        #expect(source.contains("UsagePoolViewModel.isInUse(account) ? row.status : .idle"))
-        #expect(source.contains("if UsagePoolViewModel.isInUse(account) {\n                Text(\"Active\")"))
     }
 
     @Test func codexUsageKeepsInactiveLoginsOwnCredits() throws {
@@ -99,7 +99,7 @@ struct UsagePoolCodexAccountsTests {
         #expect(state.codexAccounts.map { state.creditCapForAccount($0) != nil } == state.codexAccounts.map { $0.id == "system" })
         // Balance and cap appear only in per-account details.
         for (start, end) in [("@ViewBuilder private func codexRow(", "static func codexRowName"),
-                             ("@ViewBuilder private func accountUsage(", "private func usageBar(")] {
+                             ("private var codexStatus:", "private func bankedResetsTitle(")] {
             let section = try #require(source.components(separatedBy: start).last?
                 .components(separatedBy: end).first)
             #expect(!section.contains("UsagePoolCreditsView"))

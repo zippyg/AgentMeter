@@ -116,6 +116,10 @@ struct UsagePoolFleet: Equatable {
         Double(self.readableCount) * 100
     }
 
+    var loginCountText: String? {
+        self.readableCount < self.rows.count ? String(localized: "\(self.readableCount) of \(self.rows.count) logins") : nil
+    }
+
     /// A reading older than this is stale. claude-swap reads every few minutes while it can.
     static let staleAfter: TimeInterval = 3600
 
@@ -191,7 +195,7 @@ struct UsagePoolFleet: Equatable {
     /// Stale: unreadable, rate-limited, never read, read over an hour ago, or read before a weekly reset
     /// that has since passed, because usage after a reset is unknown until the next reading.
     static func isStale(_ account: UsagePoolForecast.Account, now: Date) -> Bool {
-        guard account.refusedSince == nil, !account.isRateLimited,
+        guard account.claudeReadFailure == nil, account.refusedSince == nil, !account.isRateLimited,
               let measured = account.measuredAt else { return true }
         return now.timeIntervalSince(measured) > Self.staleAfter || Self.weeklyResetPassed(account, now: now)
     }
