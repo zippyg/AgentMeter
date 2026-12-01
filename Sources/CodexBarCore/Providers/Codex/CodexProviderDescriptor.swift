@@ -166,16 +166,18 @@ struct CodexOAuthFetchStrategy: ProviderFetchStrategy {
     let id: String = "codex.oauth"
     let kind: ProviderFetchKind = .oauth
 
+    #if DEBUG
+    @TaskLocal static var beforeCredentialReadForTesting: (@Sendable () throws -> Void)?
+    #endif
+
     func isAvailable(_ context: ProviderFetchContext) async -> Bool {
-        (try? CodexOAuthCredentialsStore.load(env: context.env)) != nil
+        await (try? Self.loadCredentials(env: context.env, retryStale: false)) != nil
     }
 
     func fetch(_ context: ProviderFetchContext) async throws -> ProviderFetchResult {
-        var credentials = try CodexOAuthCredentialsStore.load(env: context.env)
-
+        var credentials = try await Self.loadCredentials(env: context.env, retryStale: true)
         if !context.codexReadOnly, credentials.needsRefresh, !credentials.refreshToken.isEmpty {
-            credentials = try await CodexTokenRefresher.refresh(credentials)
-            try CodexOAuthCredentialsStore.save(credentials, env: context.env)
+            credentials = try await Self.refreshCredentials(credentials, env: context.env)
         }
 
         let usage = try await CodexOAuthUsageFetcher.fetchUsage(
@@ -188,6 +190,65 @@ struct CodexOAuthFetchStrategy: ProviderFetchStrategy {
             credentials: credentials,
             updatedAt: updatedAt,
             sourceMode: context.sourceMode)
+    }
+
+    private static func loadCredentials(env: [String: String], retryStale: Bool) async throws -> CodexOAuthCredentials {
+        var retriesRemaining = 2
+        while true {
+            try Task.checkCancellation()
+            do {
+                #if DEBUG
+                try self.beforeCredentialReadForTesting?()
+                #endif
+                let credentials = try CodexOAuthCredentialsStore.load(env: env)
+                if !retryStale || !credentials.needsRefresh || credentials.refreshToken.isEmpty || retriesRemaining == 0 {
+                    return credentials
+                }
+            } catch {
+                guard retriesRemaining > 0 else { throw error }
+            }
+            // The CLI may be publishing a replacement auth.json.
+            retriesRemaining -= 1
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    private static func refreshCredentials(
+        _ original: CodexOAuthCredentials,
+        env: [String: String]) async throws -> CodexOAuthCredentials
+    {
+        let refreshed: CodexOAuthCredentials
+        do {
+            refreshed = try await CodexTokenRefresher.refresh(original)
+        } catch let error as CodexTokenRefresher.RefreshError {
+            switch error {
+            case .reused, .expired, .revoked:
+                let current = try? await self.loadCredentials(env: env, retryStale: true)
+                try Task.checkCancellation()
+                if let current, !current.needsRefresh, self.credentialsChanged(current, from: original) {
+                    return current
+                }
+            case .networkError, .invalidResponse:
+                break
+            }
+            throw error
+        }
+        try Task.checkCancellation()
+        if let current = try? CodexOAuthCredentialsStore.load(env: env),
+           self.credentialsChanged(current, from: original)
+        {
+            return current
+        }
+        try CodexOAuthCredentialsStore.save(refreshed, env: env)
+        return refreshed
+    }
+
+    private static func credentialsChanged(_ current: CodexOAuthCredentials, from original: CodexOAuthCredentials) -> Bool {
+        current.accessToken != original.accessToken
+            || current.refreshToken != original.refreshToken
+            || current.idToken != original.idToken
+            || current.accountId != original.accountId
+            || current.lastRefresh != original.lastRefresh
     }
 
     func shouldFallback(on error: Error, context: ProviderFetchContext) -> Bool {

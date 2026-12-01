@@ -59,11 +59,12 @@ public enum CodexOAuthCredentialsStore {
         .environment) throws -> CodexOAuthCredentials
     {
         let url = self.authFilePath(env: env)
-        guard FileManager.default.fileExists(atPath: url.path) else {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             throw CodexOAuthCredentialsError.notFound
         }
-
-        let data = try Data(contentsOf: url)
         return try self.parse(data: data)
     }
 
