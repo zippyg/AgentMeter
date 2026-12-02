@@ -106,6 +106,19 @@ struct UsagePoolPopoverTests {
         #expect(idle.overviewLogin(.codex) == nil)
     }
 
+    @Test func overviewShowsUnstartedWorkSessionAsUnused() throws {
+        let now = Self.date("2026-12-02T08:36:00Z")
+        let fresh = UsagePoolPresentation()
+        fresh.update(accounts: [.init(id: "claude:cswap:6", displayName: "work-5",
+                                      weekly: Self.window(0, "2026-12-06T07:00:00Z"),
+                                      session: Self.window(0, "2026-11-30T14:49:00Z", minutes: 300),
+                                      measuredAt: now, isActive: true, isCurrentLogin: true)],
+                     codex: nil, sources: [], now: now)
+        let session = try #require(fresh.overviewLogin(.claude)?.session)
+        #expect(session.usedPercent == 0)
+        #expect(session.resetsAt == nil)
+    }
+
     @Test func overviewOverflowUsesPublishedWorkReturnOrExhaustedWorkWindow() throws {
         let fallback = Self.overviewFixture(overflow: true)
         let work = try #require(fallback.overviewClaudeOverflow)

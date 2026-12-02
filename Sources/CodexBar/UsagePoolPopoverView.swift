@@ -345,6 +345,8 @@ struct UsagePoolPopoverView: View {
                 Spacer()
                 if let reset = window.resetsAt {
                     Text(reset > self.model.now ? "Resets \(self.overviewReset(reset, short: window.windowMinutes == 300))" : "Awaiting read")
+                } else if window.windowMinutes == 300 {
+                    Text("Not started · starts on first use")
                 }
             }
             .font(.system(size: 12)).foregroundStyle(self.secondaryText)
