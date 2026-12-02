@@ -74,6 +74,23 @@ struct UsagePoolPresentationAcceptanceTests {
         #expect(UsagePoolAccountRowView.readingNote(expired, measuredAt: nil, now: now) == "Estimated")
     }
 
+    @Test func fableCapAloneDoesNotMarkTheLoginUsedUp() {
+        let now = UsagePoolPopoverTests.date("2026-12-01T12:42:00Z")
+        let account = UsagePoolForecast.Account(
+            id: "claude:cswap:3", displayName: "Work-3",
+            weekly: UsagePoolPopoverTests.window(40, "2026-12-03T02:00:00Z"),
+            session: UsagePoolPopoverTests.window(20, "2026-12-01T15:00:00Z", minutes: 300),
+            measuredAt: now, isCurrentLogin: true)
+        var row = UsagePoolFleet.row(account, name: "Work-3", now: now)
+        let fable = UsagePoolAccountRow.Window(title: "Fable", usedPercent: 100, isStale: false, steadyPercent: nil,
+                                               pacePoints: nil, topUp: now.addingTimeInterval(86400), awaitingRead: false)
+        row = UsagePoolAccountRow(id: row.id, name: row.name, status: row.status, readingStatus: row.readingStatus,
+                                  measuredAt: row.measuredAt, isActiveLogin: row.isActiveLogin,
+                                  isCurrentWork: row.isCurrentWork, session: row.session, weekly: row.weekly,
+                                  scoped: [fable], headroom: row.headroom)
+        #expect(ClaudeAccountCard(row: row, tint: .orange, now: now).group == .usable)
+    }
+
     @Test func claudeHeaderDistinguishesFreshnessFromAccountRole() {
         let now = UsagePoolPopoverTests.date("2026-12-01T12:42:00Z")
         func card(_ age: TimeInterval, active: Bool, failure: ClaudeSwapUsage.ReadFailure? = nil) -> ClaudeAccountCard {
@@ -98,6 +115,13 @@ struct UsagePoolPresentationAcceptanceTests {
         #expect(card(601, active: true).freshness.tone == .amber)
         #expect(card(600, active: true).freshness.tone == .green)
         #expect(card(60, active: false, failure: .noSeat).freshness.help == "No seat")
+        let limited = card(120, active: true, failure: .rateLimited)
+        #expect(limited.freshness.tone == .amber)
+        #expect(limited.group == .usable)
+        #expect(!limited.freshnessText.hasPrefix("live"))
+        let signIn = card(3600, active: false, failure: .signInNeeded)
+        #expect(signIn.group == .unreadable)
+        #expect(signIn.lastSeenText?.contains("resets") == true)
         #expect(card(60, active: false, failure: .noSeat).freshness.tone == .grey)
         #expect(card(60, active: false, failure: .signInNeeded).freshness.tone == .grey)
         #expect(card(720, active: false, failure: .rateLimited).freshness.tone == .amber)

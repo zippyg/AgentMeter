@@ -1191,6 +1191,12 @@ struct UsagePoolPopoverTests {
             let view = UsagePoolPopoverView(state: overflow).environment(\.colorScheme, dark ? .dark : .light)
             try Self.capture(view, size: NSSize(width: 380, height: 680), dark: dark,
                 to: output.appendingPathComponent("overview-overflow-\(dark ? "dark" : "light").png"))
+            overflow.tab = .claude
+            let claude = UsagePoolPopoverView(state: overflow, maxHeight: 1400)
+                .environment(\.colorScheme, dark ? .dark : .light)
+            try Self.capture(claude, size: NSSize(width: 380, height: 1400), dark: dark,
+                to: output.appendingPathComponent("claude-overflow-\(dark ? "dark" : "light").png"))
+            overflow.tab = .overview
         }
         state.tab = .spend
         state.hideNames = true
