@@ -83,33 +83,48 @@ struct UsagePoolPopoverTests {
         #expect(host.fittingSize.height <= 680 && host.fittingSize.height > 300, "\(host.fittingSize.height)")
     }
 
-    @Test func overviewUsesActiveLoginsAndKeepsFleetTopUpTimesInPrivacyMode() throws {
-        let state = try Self.captureFixture()
-        #expect(state.accounts.first?.isActive == false)
-        #expect(state.activeClaudeAccount?.isActive == true)
-        #expect(state.accounts.filter { !$0.isActive }.count == 3)
-        let active = try #require(state.activeClaudeAccount)
-        #expect(state.accounts.filter(\.isActive).map(\.id) == [active.id])
-        let activeIndex = try #require(state.accounts.firstIndex { $0.id == active.id })
-        let activeCodex = try #require(state.codexAccounts.first(where: UsagePoolViewModel.isInUse))
-        let claudeTopUp = try #require(state.claudeFleet.nextTopUp)
-        let codexTopUp = try #require(state.codexFleet.nextTopUp)
-        #expect(state.name(active, index: activeIndex) == active.displayName)
-        #expect(state.name(activeCodex, index: 0) == activeCodex.displayName)
+    @Test func overviewUsesOnlyActiveLoginsAndUnexpiredFiveHourWindows() throws {
+        let state = Self.overviewFixture()
+        let claude = try #require(state.overviewLogin(.claude))
+        let codex = try #require(state.overviewLogin(.codex))
+        #expect(claude.name == "work-3")
+        #expect(claude.session?.usedPercent == 78)
+        #expect(claude.account.weekly?.usedPercent == 75)
+        #expect(codex.name == "Pro 20x")
+        #expect(codex.session == nil)
+        #expect(codex.account.weekly?.usedPercent == 71)
+        #expect(state.model.overallPaceTitle == "Fast +44")
+        #expect(state.overviewClaudeOverflow == nil)
         state.hideNames = true
-        #expect(state.name(active, index: activeIndex) == "Login \(activeIndex + 1)")
-        #expect(state.name(activeCodex, index: 0) == "Login 1")
-        #expect(state.claudeFleet.nextTopUp?.at == claudeTopUp.at)
-        #expect(state.codexFleet.nextTopUp?.at == codexTopUp.at)
-        // With no chosen login (personal overflow only), Overview never stands in a saved login.
+        #expect(state.overviewLogin(.claude)?.name == "Login 2")
+        #expect(state.overviewLogin(.codex)?.name == "Login 1")
+
         let idle = UsagePoolPresentation()
-        idle.update(accounts: state.accounts.map { account in
-            .init(id: account.id, displayName: account.displayName, weekly: account.weekly, session: account.session,
-                  scoped: account.scoped, measuredAt: account.measuredAt, refusedSince: account.refusedSince,
-                  isActive: false, isPersonal: account.isPersonal, isRateLimited: account.isRateLimited)
-        }, codex: nil, sources: [], now: state.model.now)
-        #expect(idle.accounts.count == 4)
-        #expect(idle.activeClaudeAccount == nil)
+        idle.update(accounts: [.init(id: "saved", displayName: "Saved", weekly: nil)],
+                    codex: nil, sources: [], now: state.model.now)
+        #expect(idle.overviewLogin(.claude) == nil)
+        #expect(idle.overviewLogin(.codex) == nil)
+    }
+
+    @Test func overviewOverflowUsesPublishedWorkReturnOrExhaustedWorkWindow() throws {
+        let fallback = Self.overviewFixture(overflow: true)
+        let work = try #require(fallback.overviewClaudeOverflow)
+        #expect(fallback.overviewLogin(.claude)?.name == "Personal")
+        #expect(fallback.overviewLogin(.claude)?.session == nil)
+        #expect(work.name == "work-3")
+        #expect(work.window == "5h")
+        #expect(work.reset == Self.date("2026-12-02T01:00:00Z"))
+        fallback.hideNames = true
+        #expect(fallback.overviewClaudeOverflow?.name == "Login 2")
+
+        let published = Self.date("2026-12-02T01:15:00Z")
+        let mode = UsagePoolPresentation.ClaudeMode(mode: "overflow", activeAccount: 1, workAccount: 3,
+            nextResetAt: published.timeIntervalSince1970, updatedAt: fallback.model.now.timeIntervalSince1970)
+        let state = Self.overviewFixture(overflow: true, mode: mode)
+        #expect(state.overviewClaudeOverflow?.reset == published)
+        let bothDry = UsagePoolPresentation.ClaudeMode(mode: "both_dry", activeAccount: 1, workAccount: 3,
+            nextResetAt: published.timeIntervalSince1970, updatedAt: fallback.model.now.timeIntervalSince1970)
+        #expect(Self.overviewFixture(overflow: true, mode: bothDry).overviewClaudeOverflow?.reset == work.reset)
     }
 
     @Test func fleetHeadroomAndPaceExcludeUnusableWeeklyReadings() throws {
@@ -347,6 +362,37 @@ struct UsagePoolPopoverTests {
                         .claude: try .init(unitsPerDay: 51, assumption: "51 points/day fixture"),
                         .codex: try .init(unitsPerDay: 32, assumption: "32 points/day fixture"),
                      ])
+        return state
+    }
+
+    private static func overviewFixture(overflow: Bool = false, mode: UsagePoolPresentation.ClaudeMode? = nil)
+        -> UsagePoolPresentation
+    {
+        let now = self.date(overflow ? "2026-12-01T23:10:00Z" : "2026-12-01T22:39:00Z")
+        let state = UsagePoolPresentation(overflowConfiguration: { nil }, claudeMode: { mode })
+        let accounts: [UsagePoolForecast.Account] = [
+            .init(id: "claude:cswap:1", displayName: "Personal",
+                  weekly: self.window(overflow ? 97 : 19, overflow ? "2026-12-02T05:00:00Z" : "2026-12-07T15:00:00Z"),
+                  session: self.window(20, "2026-12-01T23:00:00Z", minutes: 300),
+                  measuredAt: now, isPersonal: true, isCurrentLogin: overflow),
+            .init(id: "claude:cswap:3", displayName: "work-3",
+                  weekly: self.window(75, "2026-12-07T15:00:00Z"),
+                  session: self.window(overflow ? 100 : 78, "2026-12-02T01:00:00Z", minutes: 300),
+                  measuredAt: now, isActive: true, isCurrentLogin: !overflow),
+        ]
+        let managedID = UUID()
+        let codexAccounts = [true, false].map { active in
+            let account = CodexVisibleAccount(
+                id: active ? "live" : "managed", email: "", storedAccountID: active ? nil : managedID,
+                selectionSource: active ? .liveSystem : .managedAccount(id: managedID),
+                isActive: active, isLive: active, canReauthenticate: false, canRemove: false)
+            let snapshot = UsageSnapshot(primary: nil,
+                secondary: self.window(active ? 71 : 56, "2026-12-07T14:20:00Z"), updatedAt: now,
+                identity: .init(providerID: .codex, accountEmail: nil, accountOrganization: nil, loginMethod: "pro"))
+            return CodexAccountUsageSnapshot(account: account, snapshot: snapshot, error: nil, sourceLabel: nil)
+        }
+        state.update(accounts: accounts, codex: nil, sources: [], now: now, codexAccounts: codexAccounts)
+        state.liveAgentCount = .init(claude: .init(sessions: 4, subagents: 2), codex: .init(sessions: 2, subagents: 8))
         return state
     }
 
@@ -1108,23 +1154,30 @@ struct UsagePoolPopoverTests {
                          size: NSSize(width: 380, height: 680), dark: false, to: warmup)
         try FileManager.default.removeItem(at: warmup)
         for tab in UsagePoolViewModel.Tab.allCases {
-            state.tab = tab
+            let tabState = tab == .overview ? Self.overviewFixture() : state
+            tabState.tab = tab
             for dark in [false, true] {
                 for increasedContrast in [false, true] {
-                    let view = UsagePoolPopoverView(state: state)
+                    let view = UsagePoolPopoverView(state: tabState)
                         .environment(\.colorScheme, dark ? .dark : .light)
                         .environment(\._colorSchemeContrast, increasedContrast ? .increased : .standard)
                     let name = "\(tab.rawValue.lowercased())-\(dark ? "dark" : "light")\(increasedContrast ? "-contrast" : "").png"
                     try Self.capture(view, size: NSSize(width: 380, height: 680), dark: dark,
                                      to: output.appendingPathComponent(name))
                     if !increasedContrast {
-                        let expanded = UsagePoolPopoverView(state: state, maxHeight: 1400)
+                        let expanded = UsagePoolPopoverView(state: tabState, maxHeight: 1400)
                             .environment(\.colorScheme, dark ? .dark : .light)
                         try Self.capture(expanded, size: NSSize(width: 380, height: 1400), dark: dark,
                             to: output.appendingPathComponent(name.replacingOccurrences(of: ".png", with: "-full.png")))
                     }
                 }
             }
+        }
+        let overflow = Self.overviewFixture(overflow: true)
+        for dark in [false, true] {
+            let view = UsagePoolPopoverView(state: overflow).environment(\.colorScheme, dark ? .dark : .light)
+            try Self.capture(view, size: NSSize(width: 380, height: 680), dark: dark,
+                to: output.appendingPathComponent("overview-overflow-\(dark ? "dark" : "light").png"))
         }
         state.tab = .spend
         state.hideNames = true

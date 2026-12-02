@@ -117,4 +117,54 @@ cp /usr/bin/true "${TEMP_DIR}/signing-fixture"
 cp "${TEMP_DIR}/signing-fixture" "${ADHOC_APP}/Contents/MacOS/AgentMeter"
 "${VERIFIER}" "${ADHOC_APP}" >/dev/null
 
+GUARD_REPO="${TEMP_DIR}/guard-repo"
+mkdir -p "${GUARD_REPO}/Scripts" "${GUARD_REPO}/Sources/CodexBar/Resources" \
+  "${GUARD_REPO}/.build/release/Sparkle.framework" "${GUARD_REPO}/.agentmeter-artifacts"
+cp "${ROOT}/Scripts/"{agentmeter_install_local_artifact.sh,agentmeter_package_local_app.sh,sparkle_signing_paths.sh} \
+  "${GUARD_REPO}/Scripts/"
+printf '/.build/\n/.agentmeter-artifacts/\n' > "${GUARD_REPO}/.gitignore"
+printf 'fixture\n' > "${GUARD_REPO}/Sources/CodexBar/Resources/fixture"
+git -C "${GUARD_REPO}" init -q
+git -C "${GUARD_REPO}" add .
+git -C "${GUARD_REPO}" -c user.name=Fixture -c user.email=fixture@example.invalid \
+  -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm fixture
+
+expect_rejection() {
+  local message="$1"
+  shift
+  if "$@" >"${TEMP_DIR}/guard.out" 2>"${TEMP_DIR}/guard.err"; then
+    echo "ERROR: Expected rejection: ${message}" >&2
+    exit 1
+  fi
+  grep -Fq "${message}" "${TEMP_DIR}/guard.err" || { cat "${TEMP_DIR}/guard.err" >&2; exit 1; }
+}
+
+PACKAGE="${GUARD_REPO}/Scripts/agentmeter_package_local_app.sh"
+INSTALL="${GUARD_REPO}/Scripts/agentmeter_install_local_artifact.sh"
+touch "${GUARD_REPO}/dirty"
+expect_rejection "dirty working tree" env AGENTMETER_SKIP_RELEASE_BUILD=1 "${PACKAGE}"
+mv "${GUARD_REPO}/dirty" "${TEMP_DIR}/dirty"
+mkdir -p "${TEMP_DIR}/fake-bin"
+cat > "${TEMP_DIR}/fake-bin/swift" <<'SWIFT'
+#!/usr/bin/env bash
+[[ "$*" == "build --build-system native -c release --product AgentMeter" ]] || exit 2
+echo "fixture release build invoked" >&2
+exit 1
+SWIFT
+chmod +x "${TEMP_DIR}/fake-bin/swift"
+expect_rejection "fixture release build invoked" env PATH="${TEMP_DIR}/fake-bin:${PATH}" \
+  AGENTMETER_SKIP_RELEASE_BUILD=0 "${PACKAGE}"
+touch -t 200001010000 "${GUARD_REPO}/.build/release/AgentMeter"
+chmod +x "${GUARD_REPO}/.build/release/AgentMeter"
+expect_rejection "Release binary is older" env AGENTMETER_SKIP_RELEASE_BUILD=1 "${PACKAGE}"
+
+STALE_APP="${GUARD_REPO}/.agentmeter-artifacts/AgentMeter-release-fixture.app"
+mkdir -p "${STALE_APP}/Contents"
+cp "${GOOD_APP}/Contents/Info.plist" "${STALE_APP}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :AgentMeterGitCommit string stale-fixture" "${STALE_APP}/Contents/Info.plist"
+expect_rejection "AgentMeterGitCommit (stale-fixture) differs from repo HEAD" \
+  env AGENTMETER_ALLOW_STALE_ARTIFACT=0 "${INSTALL}" "${STALE_APP}"
+expect_rejection "missing Contents/MacOS/AgentMeter" \
+  env AGENTMETER_ALLOW_STALE_ARTIFACT=1 "${INSTALL}" "${STALE_APP}"
+
 echo "AgentMeter local app verifier tests passed."
