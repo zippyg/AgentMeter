@@ -80,8 +80,14 @@ final class UsagePoolPresentation {
         let accounts = provider == .claude ? self.accounts : self.codexAccounts
         guard let index = accounts.firstIndex(where: UsagePoolViewModel.isInUse) else { return nil }
         let account = accounts[index]
-        let session = account.session.flatMap { window in
-            window.windowMinutes == 300 && window.resetsAt.map { $0 > self.model.now } == true ? window : nil
+        // A work seat's 5h window that has not started, or whose reset has passed, shows as unused rather than hidden.
+        let session = account.session.flatMap { window -> RateWindow? in
+            guard window.windowMinutes == 300 else { return nil }
+            guard let reset = window.resetsAt, reset > self.model.now else {
+                guard !account.isPersonal else { return nil }
+                return RateWindow(usedPercent: 0, windowMinutes: 300, resetsAt: nil, resetDescription: nil)
+            }
+            return window
         }
         return .init(account: account, name: self.name(account, index: index), session: session)
     }
