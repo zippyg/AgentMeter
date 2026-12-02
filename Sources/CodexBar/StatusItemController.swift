@@ -483,7 +483,10 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
         self.lastMenuAdjunctReadinessBaselineVersion = self.menuContentVersion
         self.wireBindings()
         self.updateVisibility()
-        if !SettingsStore.isRunningTests { self.refreshUsagePoolPresentation() }
+        if !SettingsStore.isRunningTests {
+            self.refreshUsagePoolPresentation()
+            self.poolAlertNotifier.postQASamples()
+        }
         self.updateIcons()
         self.writeStatusItemDiagnostics(reason: "startup-initial")
         self.scheduleCodexAccountMenuProjectionRevalidationIfNeeded(

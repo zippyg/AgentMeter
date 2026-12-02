@@ -97,6 +97,8 @@ struct PoolAlertPlanner {
             logins.first { $0.id == "claude:cswap:\(number)" }?.name ?? "Login \(number)"
         }
 
+        // A switch from long ago (the app was closed) is history, not news.
+        func recent(_ at: TimeInterval) -> Bool { self.now.timeIntervalSince1970 - at <= 1800 }
         if let event = mode.lastSwitch, event.at > (plan.receipts.lastSwitch ?? 0) {
             plan.receipts.lastSwitch = event.at
             let id = "claude-switch-\(Self.timestamp(event.at))"
@@ -109,7 +111,7 @@ struct PoolAlertPlanner {
                 plan.receipts.overflow = nil
             }
             let suppressed = self.recordSwitch(at: event.at, in: &plan)
-            if !self.firstModeEvaluation, !suppressed, self.enabled, self.logins[.claude] != nil {
+            if !self.firstModeEvaluation, recent(event.at), !suppressed, self.enabled, self.logins[.claude] != nil {
                 let to = name(event.to)
                 let from = name(event.from)
                 switch event.decision {
@@ -142,7 +144,7 @@ struct PoolAlertPlanner {
                 let id = "claude-switch-failed-\(Self.timestamp(failure.at))"
                 let detail = failure.errors.last.flatMap { $0.isEmpty ? nil : " (\($0.prefix(60)))" } ?? ""
                 let body = "\(name(failure.from)) is out but the move to \(name(failure.to)) failed\(detail). Switch by hand."
-                if !self.firstModeEvaluation, self.post(
+                if !self.firstModeEvaluation, recent(failure.at), self.post(
                     .init(id: id, provider: .claude, title: "Claude switch failed", body: body, level: .timeSensitive),
                     in: &plan)
                 {

@@ -26,7 +26,10 @@ final class PoolAlertNotifier {
         })
         let planner = PoolAlertPlanner(
             now: presentation.model.now, enabled: enabled, logins: logins,
-            mode: mode, firstModeEvaluation: !self.hasEvaluatedMode)
+            mode: mode,
+            // Only a fresh install has no history to compare with; after that, receipts decide.
+            firstModeEvaluation: !self.hasEvaluatedMode && self.receipts.lastSwitch == nil
+                && self.receipts.lastFailure == nil)
         if mode != nil { self.hasEvaluatedMode = true }
         let plan = planner.evaluate(receipts: self.receipts)
         if self.receipts != plan.receipts {
@@ -37,20 +40,52 @@ final class PoolAlertNotifier {
         AppNotifications.shared.removeDelivered(identifiers: plan.removals)
         for post in plan.posts {
             let tracked = self.tracks(post.id)
-            let delivery: (UNNotificationInterruptionLevel, Double) = switch post.level {
-            case .passive: (.passive, 0.2)
-            case .active: (.active, 0.6)
-            case .timeSensitive: (.timeSensitive, 1.0)
-            }
-            AppNotifications.shared.post(
-                idPrefix: post.provider.rawValue, title: post.title, body: post.body,
-                soundEnabled: post.level == .timeSensitive, identifier: post.id, interruptionLevel: delivery.0,
-                threadIdentifier: post.provider.rawValue, relevanceScore: delivery.1,
-                userInfo: ["provider": post.provider.rawValue], attachmentProvider: post.provider,
-                isCurrent: { [weak self] in
-                    isCurrent(post.provider) && (!tracked || self?.tracks(post.id) == true)
-                })
+            self.deliver(post, isCurrent: { [weak self] in
+                isCurrent(post.provider) && (!tracked || self?.tracks(post.id) == true)
+            })
         }
+    }
+
+    /// QA only: AGENTMETER_QA_ALLOW=1 AGENTMETER_QA_ALERTS=1 posts one sample of each alert at launch,
+    /// to check delivery (icons, logos, banners, sounds, grouping and taps) on a real Mac.
+    func postQASamples(environment: [String: String] = ProcessInfo.processInfo.environment) {
+        guard environment["AGENTMETER_QA_ALLOW"] == "1", environment["AGENTMETER_QA_ALERTS"] == "1" else { return }
+        let samples: [PoolAlertPlanner.Post] = [
+            .init(id: "qa-claude-switch", provider: .claude, title: "Claude moved to Personal",
+                  body: "work-5 about to run out (5h at 98%). Back on work at 13:30.", level: .active),
+            .init(id: "qa-claude-return", provider: .claude, title: "Claude back on work-5",
+                  body: "5h window reset. Personal used 3% while covering.", level: .passive),
+            .init(id: "qa-codex-use-reset", provider: .codex, title: "Codex out: use a banked reset?",
+                  body: "Pro 20x and Pro 10x used up until Mon 15:00 (5d 6h). Pro 20x has 2 resets saved.",
+                  level: .timeSensitive),
+            .init(id: "qa-codex-expiry", provider: .codex, title: "Codex reset expires tomorrow",
+                  body: "Pro 20x: 1 of 2 saved resets expires Sat 22:23. Weekly is 71% used, so using it now gains you 71%.",
+                  level: .active),
+            .init(id: "qa-claude-all-used", provider: .claude, title: "Claude: all logins used up",
+                  body: "work-5 back 13:30. Personal back Wed 05:00. No banked resets.", level: .timeSensitive),
+            .init(id: "qa-claude-failed", provider: .claude, title: "Claude switch failed",
+                  body: "work-5 is out but the move to Personal failed (keychain timed out). Switch by hand.",
+                  level: .timeSensitive),
+        ]
+        for (index, post) in samples.enumerated() {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2 * index))
+                self.deliver(post)
+            }
+        }
+    }
+
+    private func deliver(_ post: PoolAlertPlanner.Post, isCurrent: @escaping @MainActor () -> Bool = { true }) {
+        let delivery: (UNNotificationInterruptionLevel, Double) = switch post.level {
+        case .passive: (.passive, 0.2)
+        case .active: (.active, 0.6)
+        case .timeSensitive: (.timeSensitive, 1.0)
+        }
+        AppNotifications.shared.post(
+            idPrefix: post.provider.rawValue, title: post.title, body: post.body,
+            soundEnabled: post.level == .timeSensitive, identifier: post.id, interruptionLevel: delivery.0,
+            threadIdentifier: post.provider.rawValue, relevanceScore: delivery.1,
+            userInfo: ["provider": post.provider.rawValue], attachmentProvider: post.provider, isCurrent: isCurrent)
     }
 
     private func tracks(_ id: String) -> Bool {

@@ -101,6 +101,18 @@ struct PoolAlertPlannerTests {
     }
 
     @Test
+    func switchJustBeforeRelaunchStillPostsButOldOneDoesNot() {
+        var receipts = Planner.Receipts()
+        receipts.lastSwitch = self.now.timeIntervalSince1970 - 7200
+        let recent = self.evaluate(self.mode(self.switched(at: -120), active: 1), receipts: receipts)
+        #expect(recent.posts.map(\.title) == ["Claude moved to Personal"])
+
+        let old = self.evaluate(self.mode(self.switched(at: -2400), active: 1), receipts: receipts)
+        #expect(old.posts.isEmpty)
+        #expect(old.receipts.lastSwitch == self.now.timeIntervalSince1970 - 2400)
+    }
+
+    @Test
     func returnRemovesOverflowAndUsesPersonalWeeklyDelta() {
         let away = self.evaluate(self.mode(self.switched(window: "sevenDay"), active: 1))
         let event = self.switched("return-to-work", at: 600, from: 1, to: 5)
