@@ -1,3 +1,4 @@
+import AppKit
 import CodexBarCore
 import Foundation
 @preconcurrency import UserNotifications
@@ -19,12 +20,28 @@ final class AppNotifications {
         _ = self.ensureAuthorizationTask()
     }
 
+    func installDelegate(_ delegate: any UNUserNotificationCenterDelegate) {
+        guard !Self.isRunningUnderTests else { return }
+        self.centerProvider().delegate = delegate
+    }
+
+    func removeDelivered(identifiers: [String]) {
+        guard !Self.isRunningUnderTests, !identifiers.isEmpty else { return }
+        self.centerProvider().removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+
     func post(
         idPrefix: String,
         title: String,
         body: String,
         badge: NSNumber? = nil,
         soundEnabled: Bool = true,
+        identifier: String? = nil,
+        interruptionLevel: UNNotificationInterruptionLevel = .active,
+        threadIdentifier: String = "",
+        relevanceScore: Double = 0,
+        userInfo: [String: String] = [:],
+        attachmentProvider: UsageProvider? = nil,
         isCurrent: @escaping @MainActor () -> Bool = { true })
     {
         guard !Self.isRunningUnderTests else { return }
@@ -44,15 +61,31 @@ final class AppNotifications {
             content.body = body
             content.sound = soundEnabled ? .default : nil
             content.badge = badge
+            content.interruptionLevel = interruptionLevel
+            content.threadIdentifier = threadIdentifier
+            content.relevanceScore = relevanceScore
+            content.userInfo = userInfo
+            let attachment = attachmentProvider.flatMap { Self.makeAttachment(for: $0) }
+            if let attachment { content.attachments = [attachment.value] }
+            defer {
+                if let attachment { try? FileManager.default.removeItem(at: attachment.source) }
+            }
 
             let request = UNNotificationRequest(
-                identifier: "codexbar-\(idPrefix)-\(UUID().uuidString)",
+                identifier: identifier ?? "codexbar-\(idPrefix)-\(UUID().uuidString)",
                 content: content,
                 trigger: nil)
 
             logger.info("posting", metadata: ["prefix": idPrefix])
             do {
-                try await center.add(request)
+                do {
+                    try await center.add(request)
+                } catch where attachment != nil {
+                    guard isCurrent() else { return }
+                    content.attachments = []
+                    try await center.add(UNNotificationRequest(identifier: request.identifier, content: content, trigger: nil))
+                }
+                if let identifier, !isCurrent() { self.removeDelivered(identifiers: [identifier]) }
             } catch {
                 let errorText = String(describing: error)
                 logger.error("failed to post", metadata: ["prefix": idPrefix, "error": errorText])
@@ -61,6 +94,33 @@ final class AppNotifications {
     }
 
     // MARK: - Private
+
+    private static func makeAttachment(for provider: UsageProvider) -> (value: UNNotificationAttachment, source: URL)? {
+        guard let image = ProviderBrandIcon.image(for: provider),
+              let bitmap = NSBitmapImageRep(
+                  bitmapDataPlanes: nil, pixelsWide: 128, pixelsHigh: 128, bitsPerSample: 8,
+                  samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                  bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+        let rect = NSRect(x: 0, y: 0, width: 128, height: 128)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        context.cgContext.clear(rect)
+        // A white tile keeps dark logos (Codex is black) readable on dark and light banners.
+        NSColor.white.setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 28, yRadius: 28).fill()
+        image.draw(in: rect.insetBy(dx: 22, dy: 22))
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).png")
+        do {
+            try png.write(to: url, options: .atomic)
+            return (try UNNotificationAttachment(identifier: provider.rawValue, url: url), url)
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+    }
 
     private func ensureAuthorizationTask() -> Task<Bool, Never> {
         if let authorizationTask { return authorizationTask }
@@ -113,5 +173,34 @@ final class AppNotifications {
         if env["TESTING_LIBRARY_VERSION"] != nil { return true }
         if env["SWIFT_TESTING"] != nil { return true }
         return NSClassFromString("XCTestCase") != nil
+    }
+}
+
+@MainActor
+final class PoolNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    private let openProvider: (UsageProvider) -> Void
+
+    init(openProvider: @escaping (UsageProvider) -> Void) {
+        self.openProvider = openProvider
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification) async
+        -> UNNotificationPresentationOptions
+    {
+        [.banner, .list, .sound]
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async
+    {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+              let value = response.notification.request.content.userInfo["provider"] as? String,
+              let provider = UsageProvider(rawValue: value) else { return }
+        await self.open(provider)
+    }
+
+    private func open(_ provider: UsageProvider) {
+        self.openProvider(provider)
     }
 }

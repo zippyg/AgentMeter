@@ -197,9 +197,9 @@ struct GeneralPane: View {
                         subtitle: L("Remind 24 hours and 1 hour before weekly quota resets with quota remaining."),
                         binding: self.$settings.upcomingResetNotificationsEnabled)
                     PreferenceToggleRow(
-                        title: L("Codex reset-credit expiry countdowns"),
-                        subtitle: L("Remind 1 day and 1 hour before an available full reset credit expires."),
-                        binding: self.$settings.codexResetCreditExpiryCountdownEnabled)
+                        title: "Switch and reset alerts",
+                        subtitle: "Notify about account switches, exhausted pools, and saved resets.",
+                        binding: self.$settings.poolAlertsEnabled)
                     if self.settings.quotaWarningNotificationsEnabled {
                         GlobalQuotaWarningSettingsView(settings: self.settings)
                     }

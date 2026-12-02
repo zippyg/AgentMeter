@@ -6,7 +6,7 @@ import Observation
 @MainActor
 @Observable
 final class UsagePoolPresentation {
-    private let claudeMode: () -> ClaudeMode?
+    let claudeMode: () -> ClaudeMode?
     private let overflowConfiguration: () -> CodexOverflowConfiguration?
     private let creditCapConfiguration: () -> UsagePoolCreditCap?
     private(set) var creditCap: UsagePoolCreditCap?
@@ -125,11 +125,34 @@ final class UsagePoolPresentation {
     }
 
     struct ClaudeMode: Decodable {
+        struct Switch: Decodable {
+            let at: TimeInterval
+            let decision: String
+            let from: Int
+            let to: Int
+            let windows: [String]
+            let trigger: String?
+            let workPct: [String: Double?]?
+            let personalWeekly: Double?
+        }
+
+        struct Failure: Decodable {
+            let at: TimeInterval
+            let decision: String
+            let from: Int
+            let to: Int
+            let errors: [String]
+        }
+
         let mode: String
         let activeAccount: Int
         let workAccount: Int?
         let nextResetAt: TimeInterval?
         let updatedAt: TimeInterval
+        var decision: String?
+        var lastSwitch: Switch?
+        var lastFailure: Failure?
+        var resets: [String: [String: TimeInterval?]?]?
 
         static func load(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Self? {
             let path = home.appendingPathComponent(".claude-swap-backup/umbrella-mode.json")

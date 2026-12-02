@@ -70,7 +70,7 @@ struct UsagePoolViewModel {
     /// Available resets: listed ones plus those the summary counts without details.
     var bankedResetCount: Int { self.availableResets.count + (self.codex?.unplannedCreditCount ?? 0) }
 
-    private func claudeResets(_ account: UsagePoolForecast.Account) -> ClaudeLimitResets? {
+    func claudeResets(_ account: UsagePoolForecast.Account) -> ClaudeLimitResets? {
         guard let resets = account.claudeLimitResets else { return nil }
         if let fetchedAt = resets.fetchedAt, self.now.timeIntervalSince(fetchedAt) > 7 * 86400 { return nil }
         return resets

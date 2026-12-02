@@ -11,6 +11,7 @@ struct SettingsDefaultsState {
     var debugKeepCLISessionsAlive: Bool
     var statusChecksEnabled: Bool
     var agentMeterBridgeEnabled: Bool
+    var poolAlertsEnabled: Bool
     var upcomingResetNotificationsEnabled: Bool
     var codexResetCreditExpiryCountdownEnabled: Bool
     var sessionQuotaNotificationsEnabled: Bool

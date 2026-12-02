@@ -13,7 +13,20 @@ extension StatusItemController {
         self.showUsagePool(sender)
     }
 
-    private func showUsagePool(_ sender: Any?, forQA: Bool = false) {
+    func openUsagePool(fromNotificationFor provider: UsageProvider) {
+        guard !self.hasPreparedForAppShutdown, provider == .claude || provider == .codex else { return }
+        self.usagePoolPresentation.tab = provider == .claude ? .claude : .codex
+        if let panel = self.usagePoolPanel, panel.isShown {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            return
+        }
+        let button = self.statusItems[provider]?.button
+            ?? (self.statusItem.isVisible ? self.statusItem.button : self.statusItems.values.first?.button)
+        self.showUsagePool(button, fromNotification: true)
+    }
+
+    private func showUsagePool(_ sender: Any?, forQA: Bool = false, fromNotification: Bool = false) {
         guard !self.hasPreparedForAppShutdown else { return }
         if self.usagePoolPanel?.isShown == true {
             self.usagePoolPanel?.performClose(sender)
@@ -23,7 +36,9 @@ extension StatusItemController {
         // exact click is ignored: a later click, or the keyboard shortcut, opens the panel at once.
         let dismissingClick = self.usagePoolDismissingClick
         self.usagePoolDismissingClick = nil
-        if UsagePoolPanel.isDismissingClick(NSApp.currentEvent, dismissingClick: dismissingClick) { return }
+        if !fromNotification, UsagePoolPanel.isDismissingClick(NSApp.currentEvent, dismissingClick: dismissingClick) {
+            return
+        }
         guard let button = sender as? NSStatusBarButton ?? self.statusItem.button else { return }
         // Opening always reflects claude-swap's current login, even if a change event was missed.
         if !SettingsStore.isRunningTests { self.store.reloadUsagePoolClaudeCache() }
@@ -193,6 +208,16 @@ extension StatusItemController {
             creditsPurchaseURL: self.store.openAIDashboard?.creditsPurchaseURL
                 ?? self.store.metadata(for: .codex).dashboardURL,
             codexAccounts: self.store.isEnabled(.codex) ? self.store.usagePoolCodexSnapshots() : [])
+        if !SettingsStore.isRunningTests {
+            self.poolAlertNotifier.evaluate(
+                presentation: self.usagePoolPresentation, enabled: self.settings.poolAlertsEnabled,
+                providers: [UsageProvider.claude, .codex].filter { self.store.isEnabled($0) },
+                codexReadFailed: self.store.isStale(provider: .codex),
+                isCurrent: { [weak self] provider in
+                    guard let self else { return false }
+                    return self.settings.poolAlertsEnabled && self.store.isEnabled(provider)
+                })
+        }
         if let button = self.statusItem.button { self.applyUsagePoolMenuBarTooltip(to: button) }
         for item in self.statusItems.values {
             if let button = item.button { self.applyUsagePoolMenuBarTooltip(to: button) }
