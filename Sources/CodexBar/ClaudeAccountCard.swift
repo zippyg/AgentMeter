@@ -10,62 +10,206 @@ struct ClaudeAccountCard: View {
     private let labelWidth: CGFloat = 42
     private let columnGap: CGFloat = 8
 
+    enum Group: Equatable {
+        case usable, usedUp, unreadable
+    }
+
+    /// Which section of the tab this login belongs in.
+    var group: Group {
+        switch self.row.readingStatus {
+        case .noSeat, .signInNeeded, .disabled: return .unreadable
+        case .live, .stale, .rateLimited, .unreadable: break
+        }
+        if !self.row.hasReading && self.allWindows.isEmpty { return .unreadable }
+        return self.exhaustedWindow == nil ? .usable : .usedUp
+    }
+
     var body: some View {
-        let availability = self.availability()
         VStack(alignment: .leading, spacing: 6) {
-            self.header
-            Text(availability.text)
-                .font(.system(size: 11))
-                .foregroundStyle(self.color(availability.tone))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .help(availability.text)
-            ForEach(Array(self.windows.enumerated()), id: \.offset) { _, window in
-                self.line(window)
-            }
-            if let projection = self.projection {
-                self.detailLine(projection)
+            switch self.group {
+            case .usable:
+                self.header(trailing: self.freshnessText, tone: .grey)
+                ForEach(Array(self.windows.enumerated()), id: \.offset) { _, window in
+                    self.block(window)
+                }
+                if let projection = self.projection {
+                    Text(projection).font(.system(size: 11)).foregroundStyle(self.amber)
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                }
+            case .usedUp:
+                self.header(trailing: self.backText, tone: .amber)
+                ForEach(Array(self.windows.enumerated()), id: \.offset) { _, window in
+                    self.line(window)
+                }
+                Text(self.usedUpFootnote).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.85)
+            case .unreadable:
+                let state = self.unreadableState
+                self.header(trailing: state.text, tone: state.tone)
+                if let seen = self.lastSeenText {
+                    Text(seen).font(.system(size: 11)).foregroundStyle(.secondary)
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                        .padding(.leading, 13)
+                }
             }
         }
         .accessibilityElement(children: .contain)
     }
 
-    private var header: some View {
+    private var pillText: String? {
+        switch self.row.readingStatus {
+        case .noSeat: return "No seat"
+        case .signInNeeded: return "Sign in"
+        case .disabled: return "Disabled"
+        case .live, .stale, .rateLimited, .unreadable: break
+        }
+        if self.row.isActiveLogin { return "Active" }
+        return self.row.isCurrentWork ? "Work seat" : nil
+    }
+
+    private func header(trailing: String, tone: Tone) -> some View {
         let freshness = self.freshness
-        let active = self.row.isActiveLogin
-        let role = active ? "Active" : self.row.isCurrentWork ? "Work" : nil
-        let spokenRole = role == "Work" ? "Current work seat" : role
+        let active = self.row.isActiveLogin && self.group != .unreadable
+        let dotTone: Tone = self.group == .unreadable ? .grey : self.group == .usedUp ? .amber : freshness.tone
         return HStack(spacing: 6) {
             Circle()
-                .fill(self.color(freshness.tone))
+                .fill(self.color(dotTone))
                 .frame(width: 7, height: 7)
-                .padding(3)
-                .padding(.leading, -3)
-                .contentShape(Rectangle())
                 .help(freshness.help)
                 .accessibilityLabel(freshness.help)
             Text(self.row.name)
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
-            if let role {
-                Text(role)
+            if let pill = self.pillText {
+                Text(pill)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(active ? AnyShapeStyle(self.accentText) : AnyShapeStyle(.secondary))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(active ? self.tint.opacity(0.18) : Color.primary.opacity(0.07), in: Capsule())
                     .fixedSize()
-                    .accessibilityLabel(spokenRole ?? role)
             }
             Spacer(minLength: 4)
-            if let label = freshness.label {
-                Text(label).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
-                    .accessibilityHidden(true)
-            }
+            Text(trailing)
+                .font(.system(size: self.group == .usedUp ? 12 : 11, weight: self.group == .usedUp ? .semibold : .regular))
+                .foregroundStyle(self.color(tone))
+                .lineLimit(1).minimumScaleFactor(0.8)
         }
         .frame(minHeight: 18)
         .accessibilityElement(children: .combine)
+    }
+
+    /// "live · 08:36" for a fresh reading, otherwise how old it is.
+    var freshnessText: String {
+        let freshness = self.freshness
+        guard freshness.tone == .green, let measured = self.row.measuredAt else {
+            return freshness.label ?? freshness.help
+        }
+        return "live · \(UsagePoolViewModel.dateText(measured, now: measured))"
+    }
+
+    private func countdown(_ date: Date) -> String {
+        let text = UsagePoolFleet.relativeText(date, now: self.now)
+        return text.hasPrefix("in ") ? String(text.dropFirst(3)) : text
+    }
+
+    private func resetPhrase(_ date: Date) -> String {
+        "\(UsagePoolViewModel.dateText(date, now: self.now)) · \(self.countdown(date))"
+    }
+
+    var backText: String {
+        guard let reset = self.exhaustedWindow?.topUp, reset > self.now else { return "Back time unknown" }
+        return "Back \(self.resetPhrase(reset))"
+    }
+
+    var usedUpFootnote: String {
+        let exhausted = self.exhaustedWindow
+        let others = self.windows.filter { $0 != exhausted }.compactMap { window -> String? in
+            guard let reset = window.topUp, reset > self.now else { return nil }
+            return "\(window.title) resets \(self.resetPhrase(reset))"
+        }
+        return ([self.freshnessText] + others).joined(separator: " · ")
+    }
+
+    var unreadableState: (text: String, tone: Tone) {
+        guard self.row.hasReading, let week = self.row.weekly else { return ("Never read", .grey) }
+        if let reset = week.topUp, reset <= self.now { return ("Likely full", .green) }
+        if week.usedPercent >= 90 { return ("Nearly out", .amber) }
+        return ("\(Int((100 - week.usedPercent).rounded()))% left when read", .grey)
+    }
+
+    var lastSeenText: String? {
+        guard let measured = self.row.measuredAt else { return nil }
+        let read = "read \(UsagePoolFleet.age(measured, now: self.now)) ago"
+        guard let week = self.row.weekly else { return "Last \(read)" }
+        var seen = "Was \(Int(week.usedPercent.rounded()))% week"
+        if let reset = week.topUp, reset <= self.now {
+            seen += ", reset \(UsagePoolViewModel.dateText(reset, now: self.now))"
+        }
+        return "\(seen) · \(read)"
+    }
+
+    /// The Overview's window block: label, % used and pace, bar with pace tick, duration and reset.
+    private func block(_ window: UsagePoolAccountRow.Window) -> some View {
+        let isSession = window.title == "5h"
+        let title = isSession ? "Session" : window.title == "Week" ? "Weekly" : window.title
+        let duration = isSession ? "5 hour" : window.title == "Week" ? "7 day" : ""
+        let notStarted = window.awaitingRead || (window.topUp.map { $0 <= self.now } ?? isSession)
+        let percent = notStarted ? 0 : window.usedPercent
+        let reset: String = if notStarted {
+            "Not started"
+        } else if let topUp = window.topUp {
+            "Resets \(self.resetPhrase(topUp))"
+        } else {
+            "Reset unknown"
+        }
+        let pace = notStarted ? nil : window.pacePoints
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(title).fontWeight(.medium)
+                Spacer()
+                Text("\(Int(percent.rounded()))% used")
+                self.paceChip(pace)
+            }
+            .font(.system(size: 12))
+            UsageProgressBar(percent: percent,
+                             tint: window.isStale ? self.tint.opacity(0.45) : self.tint,
+                             accessibilityLabel: title,
+                             pacePercent: notStarted ? nil : window.steadyPercent)
+                .accessibilityHidden(true)
+            HStack {
+                Text(duration)
+                Spacer()
+                Text(reset)
+            }
+            .font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+        .padding(.top, 3)
+        .monospacedDigit()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([title, "\(Int(percent.rounded())) percent used", pace.map(Self.paceHelp), reset]
+            .compactMap(\.self).joined(separator: ", "))
+    }
+
+    private func paceChip(_ pace: Int?) -> some View {
+        let style: AnyShapeStyle = if let pace, pace != 0 {
+            AnyShapeStyle(pace > 0 ? self.amber : self.green)
+        } else {
+            AnyShapeStyle(.secondary)
+        }
+        return HStack(spacing: 3) {
+            if let pace {
+                Image(systemName: pace == 0 ? "equal" : pace > 0 ? "arrowtriangle.up.fill" : "arrowtriangle.down.fill")
+                    .font(.system(size: 7, weight: .semibold))
+                Text(abs(pace).formatted())
+            } else {
+                Text("–")
+            }
+        }
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(style)
+        .frame(width: 34, alignment: .trailing)
     }
 
     private func line(_ window: UsagePoolAccountRow.Window) -> some View {
@@ -102,8 +246,8 @@ struct ClaudeAccountCard: View {
                 .frame(width: 38, alignment: .trailing)
             HStack(spacing: 3) {
                 if let pace {
-                    Image(systemName: pace == 0 ? "equal" : pace > 0 ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 8, weight: .semibold))
+                    Image(systemName: pace == 0 ? "equal" : pace > 0 ? "arrowtriangle.up.fill" : "arrowtriangle.down.fill")
+                        .font(.system(size: 7, weight: .semibold))
                     Text(abs(pace).formatted())
                 }
             }
@@ -118,15 +262,6 @@ struct ClaudeAccountCard: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([spokenTitle, spokenPercent, reset, paceHelp, reading.isEmpty ? nil : reading]
             .compactMap(\.self).joined(separator: ", "))
-    }
-
-    private func detailLine(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11))
-            .foregroundStyle(self.amber)
-            .lineLimit(1)
-            .minimumScaleFactor(0.85)
-            .padding(.leading, self.labelWidth + self.columnGap)
     }
 
     private var hatchedTrack: some View {

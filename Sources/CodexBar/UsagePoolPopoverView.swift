@@ -137,11 +137,9 @@ struct UsagePoolPopoverView: View {
         self.fleetHeader(.claude)
         if !self.state.accounts.isEmpty {
             let fleet = self.state.claudeFleet
-            VStack(alignment: .leading, spacing: 10) {
-                let selected = self.state.claudeOverviewRows
-                let otherRows = fleet.rows.filter { row in !selected.contains { $0.id == row.id } }
-                self.claudeAccountRows(selected + otherRows)
-            }.poolCard()
+            let selected = self.state.claudeOverviewRows
+            let otherRows = fleet.rows.filter { row in !selected.contains { $0.id == row.id } }
+            self.loginGroups(selected + otherRows, tint: self.claudeColor)
             VStack(alignment: .leading, spacing: 10) {
                 self.bankedResetsTitle(self.model.claudeBankedResetTotal,
                                        help: "Read-only grants; refill scope varies by reset kind.")
@@ -161,11 +159,38 @@ struct UsagePoolPopoverView: View {
         }
     }
 
-    private func claudeAccountRows(_ rows: [UsagePoolAccountRow]) -> some View {
-        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-            if index > 0 { Divider() }
-            ClaudeAccountCard(row: row, tint: self.claudeColor, now: self.model.now)
+    /// Logins grouped as on the Claude and Codex tabs: usable ones in full, used-up ones with their
+    /// return time, and unreadable ones one line each with what was last seen.
+    @ViewBuilder private func loginGroups(_ rows: [UsagePoolAccountRow], tint: Color) -> some View {
+        let cards = rows.map { ClaudeAccountCard(row: $0, tint: tint, now: self.model.now) }
+        let usable = cards.filter { $0.group == .usable }
+        let usedUp = cards.filter { $0.group == .usedUp }
+        let unreadable = cards.filter { $0.group == .unreadable }
+        if !usable.isEmpty {
+            self.loginSectionTitle("Usable")
+            ForEach(usable, id: \.row.id) { $0.poolCard() }
         }
+        if !usedUp.isEmpty {
+            self.loginSectionTitle("Used up")
+            ForEach(usedUp, id: \.row.id) { $0.poolCard() }
+        }
+        if !unreadable.isEmpty {
+            self.loginSectionTitle("Can't read")
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(unreadable.enumerated()), id: \.element.row.id) { index, card in
+                    if index > 0 { Divider() }
+                    card
+                }
+            }.poolCard()
+        }
+    }
+
+    private func loginSectionTitle(_ title: String) -> some View {
+        Text(title.uppercased())
+            .font(.system(size: 10.5, weight: .medium)).tracking(0.7)
+            .foregroundStyle(self.secondaryText)
+            .padding(.horizontal, 4).padding(.bottom, -6)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private var liveAgentSummary: some View {
@@ -364,10 +389,15 @@ struct UsagePoolPopoverView: View {
     @ViewBuilder private var codex: some View {
         self.fleetHeader(.codex)
         ForEach(self.model.codexSections) { section in
+            if section == .status {
+                self.loginGroups(self.model.orderedCodexAccounts.enumerated().map { index, account in
+                    self.model.codexRow(account, name: self.state.name(account, index: index))
+                }, tint: self.codexColor)
+            } else {
             VStack(alignment: .leading, spacing: 10) {
                 switch section {
                 case .status:
-                    self.codexStatus
+                    EmptyView()
                 case .bankedResets:
                     self.bankedResetsTitle(
                         "\(self.state.codexModels.values.reduce(0) { $0 + $1.bankedResetCount })",
@@ -396,14 +426,6 @@ struct UsagePoolPopoverView: View {
                         .font(.subheadline).foregroundStyle(self.secondaryText)
                 }
             }.poolCard()
-        }
-    }
-
-    private var codexStatus: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(self.model.orderedCodexAccounts.enumerated()), id: \.element.id) { index, account in
-                if index > 0 { Divider() }
-                self.codexRow(account, index: index)
             }
         }
     }
@@ -521,12 +543,6 @@ struct UsagePoolPopoverView: View {
     static let panelMargin: CGFloat = 16
     /// The panel, less its margins and a card's 12pt insets on each side.
     static let analyticsCardWidth: CGFloat = panelWidth - 2 * panelMargin - 2 * 12
-
-    @ViewBuilder private func codexRow(_ account: UsagePoolForecast.Account, index: Int) -> some View {
-        UsagePoolAccountRowView(
-            row: self.model.codexRow(account, name: self.state.name(account, index: index)),
-            tint: self.codexColor, now: self.model.now)
-    }
 
     static func codexRowName(plan: String?) -> String {
         plan.flatMap { $0.isEmpty ? nil : $0 } ?? "Login"
