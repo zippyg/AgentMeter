@@ -21,19 +21,27 @@ struct ClaudeAccountCard: View {
         case .live, .stale, .rateLimited, .unreadable: break
         }
         if !self.row.hasReading && self.allWindows.isEmpty { return .unreadable }
-        return self.exhaustedWindow == nil ? .usable : .usedUp
+        let general = [self.row.session, self.row.weekly].compactMap(\.self)
+        return general.contains { $0.displayedPercent >= UsagePoolFleet.emptyPercent } ? .usedUp : .usable
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             switch self.group {
             case .usable:
-                self.header(trailing: self.freshnessText, tone: .grey)
+                let left = self.row.headroom.map { " · \(Int($0.rounded())) left" } ?? ""
+                self.header(trailing: self.freshnessText + left, tone: .grey)
                 ForEach(Array(self.windows.enumerated()), id: \.offset) { _, window in
                     self.block(window)
                 }
+                if self.row.weekly == nil, self.row.session != nil {
+                    Text("Week · No reading").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
                 if let projection = self.projection {
                     Text(projection).font(.system(size: 11)).foregroundStyle(self.amber)
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                } else if let text = self.row.projectionText {
+                    Text(text).font(.system(size: 11)).foregroundStyle(.secondary)
                         .lineLimit(1).minimumScaleFactor(0.85)
                 }
             case .usedUp:
@@ -119,13 +127,14 @@ struct ClaudeAccountCard: View {
     }
 
     var backText: String {
-        guard let reset = self.exhaustedWindow?.topUp, reset > self.now else { return "Back time unknown" }
+        let general = [self.row.session, self.row.weekly].compactMap(\.self)
+            .filter { $0.displayedPercent >= UsagePoolFleet.emptyPercent }
+        guard let reset = general.compactMap(\.topUp).max(), reset > self.now else { return "Back time unknown" }
         return "Back \(self.resetPhrase(reset))"
     }
 
     var usedUpFootnote: String {
-        let exhausted = self.exhaustedWindow
-        let others = self.windows.filter { $0 != exhausted }.compactMap { window -> String? in
+        let others = self.windows.filter { $0.displayedPercent < UsagePoolFleet.emptyPercent }.compactMap { window -> String? in
             guard let reset = window.topUp, reset > self.now else { return nil }
             return "\(window.title) resets \(self.resetPhrase(reset))"
         }
@@ -144,8 +153,9 @@ struct ClaudeAccountCard: View {
         let read = "read \(UsagePoolFleet.age(measured, now: self.now)) ago"
         guard let week = self.row.weekly else { return "Last \(read)" }
         var seen = "Was \(Int(week.usedPercent.rounded()))% week"
-        if let reset = week.topUp, reset <= self.now {
-            seen += ", reset \(UsagePoolViewModel.dateText(reset, now: self.now))"
+        if let reset = week.topUp {
+            let verb = reset <= self.now ? "reset" : "resets"
+            seen += ", \(verb) \(UsagePoolViewModel.dateText(reset, now: self.now))"
         }
         return "\(seen) · \(read)"
     }
@@ -155,7 +165,8 @@ struct ClaudeAccountCard: View {
         let isSession = window.title == "5h"
         let title = isSession ? "Session" : window.title == "Week" ? "Weekly" : window.title
         let duration = isSession ? "5 hour" : window.title == "Week" ? "7 day" : ""
-        let notStarted = window.awaitingRead || (window.topUp.map { $0 <= self.now } ?? isSession)
+        let notStarted = window.awaitingRead || (window.topUp.map { $0 <= self.now }
+            ?? (isSession && window.usedPercent == 0))
         let percent = notStarted ? 0 : window.usedPercent
         let reset: String = if notStarted {
             "Not started"
@@ -318,7 +329,8 @@ extension ClaudeAccountCard {
         let age = self.now.timeIntervalSince(measured)
         let ago = age < 60 ? "just now" : "\(UsagePoolFleet.age(measured, now: self.now)) ago"
         let recent = (0...UsagePoolClaudeCache.liveReadingAge).contains(age)
-        if recent, self.windows.contains(where: { !$0.awaitingRead }) {
+        let failed = self.row.readingStatus == .rateLimited || self.row.readingStatus == .unreadable
+        if recent, !failed, self.windows.contains(where: { !$0.awaitingRead }) {
             return ("live", "Live reading \(ago)", .green)
         }
         return (age < 60 ? ago : "as of \(ago)", "Last read \(ago), estimated", .amber)
