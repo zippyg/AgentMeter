@@ -147,6 +147,7 @@ final class UsageStore {
     @ObservationIgnored var claudeGrantManualPending = false
     @ObservationIgnored var claudeSwapStateWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeSwapUsageWatcher: ClaudeSwapStateWatcher?
+    @ObservationIgnored var claudeSwapModeWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeStatusLineWatcher: ClaudeSwapStateWatcher?
     var claudeSwapAccounts: [AgentMeterProviderSnapshot]?
     @ObservationIgnored var _test_claudeSwapFetch: (@Sendable () async throws -> [AgentMeterProviderSnapshot]?)?

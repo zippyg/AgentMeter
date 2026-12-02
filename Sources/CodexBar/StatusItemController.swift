@@ -32,6 +32,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
     var usagePoolDismissingClick: Int?
     var makeUsagePoolPanel: () -> UsagePoolPanel = { UsagePoolPanel() }
     let usagePoolPresentation = UsagePoolPresentation()
+    lazy var poolAlertNotifier = PoolAlertNotifier(defaults: self.settings.userDefaults)
 
     static let quotaWarningFlashDuration: TimeInterval = 60
     private nonisolated static let statusItemAccessibilityTitle = AgentMeterProductIdentity.displayName
@@ -482,6 +483,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
         self.lastMenuAdjunctReadinessBaselineVersion = self.menuContentVersion
         self.wireBindings()
         self.updateVisibility()
+        if !SettingsStore.isRunningTests { self.refreshUsagePoolPresentation() }
         self.updateIcons()
         self.writeStatusItemDiagnostics(reason: "startup-initial")
         self.scheduleCodexAccountMenuProjectionRevalidationIfNeeded(

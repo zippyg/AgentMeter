@@ -382,6 +382,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let updaterController: UpdaterProviding = makeUpdaterController()
     private let confettiOverlayController = ScreenConfettiOverlayController()
     private let confettiLogger = CodexBarLog.logger(LogCategories.confetti)
+    private lazy var poolNotificationDelegate = PoolNotificationDelegate { [weak self] provider in
+        guard let self else { return }
+        self.ensureStatusController()
+        (self.statusController as? StatusItemController)?.openUsagePool(fromNotificationFor: provider)
+    }
     private var statusController: StatusItemControlling?
     private var store: UsageStore?
     private var settings: SettingsStore?
@@ -416,6 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        AppNotifications.shared.installDelegate(self.poolNotificationDelegate)
         self.configureAppIconForMacOSVersion()
     }
 

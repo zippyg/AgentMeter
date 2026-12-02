@@ -112,6 +112,14 @@ extension SettingsStore {
         }
     }
 
+    var poolAlertsEnabled: Bool {
+        get { self.defaultsState.poolAlertsEnabled }
+        set {
+            self.defaultsState.poolAlertsEnabled = newValue
+            self.userDefaults.set(newValue, forKey: "poolAlertsEnabled")
+        }
+    }
+
     var codexResetCreditExpiryCountdownEnabled: Bool {
         get { self.defaultsState.codexResetCreditExpiryCountdownEnabled }
         set {

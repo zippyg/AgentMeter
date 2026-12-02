@@ -40,6 +40,8 @@ extension UsageStore {
         }
         self.claudeSwapUsageWatcher = ClaudeSwapStateWatcher(
             directory: root.appendingPathComponent("cache"), filename: "usage.json", onChange: reload)
+        self.claudeSwapModeWatcher = ClaudeSwapStateWatcher(
+            directory: root, filename: "umbrella-mode.json", onChange: reload)
         self.claudeStatusLineWatcher = ClaudeSwapStateWatcher(
             directory: home.appendingPathComponent(".claude/usage-by-account"), filename: nil, onChange: reload)
     }

@@ -429,6 +429,7 @@ extension SettingsStore {
             debugKeepCLISessionsAlive: debugKeepCLISessionsAlive,
             statusChecksEnabled: statusChecksEnabled,
             agentMeterBridgeEnabled: agentMeterBridgeEnabled,
+            poolAlertsEnabled: userDefaults.object(forKey: "poolAlertsEnabled") as? Bool ?? true,
             upcomingResetNotificationsEnabled: userDefaults.bool(forKey: "upcomingResetNotificationsEnabled"),
             codexResetCreditExpiryCountdownEnabled: userDefaults.bool(forKey: "codexResetCreditExpiryCountdownEnabled"),
             sessionQuotaNotificationsEnabled: sessionQuotaNotificationsEnabled,
