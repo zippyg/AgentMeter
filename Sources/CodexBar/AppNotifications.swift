@@ -106,7 +106,10 @@ final class AppNotifications {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = context
         context.cgContext.clear(rect)
-        image.draw(in: rect)
+        // A white tile keeps dark logos (Codex is black) readable on dark and light banners.
+        NSColor.white.setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 28, yRadius: 28).fill()
+        image.draw(in: rect.insetBy(dx: 22, dy: 22))
         NSGraphicsContext.restoreGraphicsState()
         guard let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).png")
