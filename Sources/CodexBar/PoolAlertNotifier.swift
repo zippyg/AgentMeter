@@ -51,19 +51,19 @@ final class PoolAlertNotifier {
     func postQASamples(environment: [String: String] = ProcessInfo.processInfo.environment) {
         guard environment["AGENTMETER_QA_ALLOW"] == "1", environment["AGENTMETER_QA_ALERTS"] == "1" else { return }
         let samples: [PoolAlertPlanner.Post] = [
-            .init(id: "qa-claude-switch", provider: .claude, title: "Claude moved to Personal",
+            .init(id: "qa-claude-switch", kind: "qa-claude-switch", provider: .claude, title: "Claude moved to Personal",
                   body: "work-5 about to run out (5h at 98%). Back on work at 13:30.", level: .active),
-            .init(id: "qa-claude-return", provider: .claude, title: "Claude back on work-5",
+            .init(id: "qa-claude-return", kind: "qa-claude-return", provider: .claude, title: "Claude back on work-5",
                   body: "5h window reset. Personal used 3% while covering.", level: .passive),
-            .init(id: "qa-codex-use-reset", provider: .codex, title: "Codex out: use a banked reset?",
+            .init(id: "qa-codex-use-reset", kind: "qa-codex-use-reset", provider: .codex, title: "Codex out: use a banked reset?",
                   body: "Pro 20x and Pro 10x used up until Mon 15:00 (5d 6h). Pro 20x has 2 resets saved.",
                   level: .timeSensitive),
-            .init(id: "qa-codex-expiry", provider: .codex, title: "Codex reset expires tomorrow",
+            .init(id: "qa-codex-expiry", kind: "qa-codex-expiry", provider: .codex, title: "Codex reset expires tomorrow",
                   body: "Pro 20x: 1 of 2 saved resets expires Sat 22:23. Weekly is 71% used, so using it now gains you 71%.",
                   level: .active),
-            .init(id: "qa-claude-all-used", provider: .claude, title: "Claude: all logins used up",
+            .init(id: "qa-claude-all-used", kind: "qa-claude-all-used", provider: .claude, title: "Claude: all logins used up",
                   body: "work-5 back 13:30. Personal back Wed 05:00. No banked resets.", level: .timeSensitive),
-            .init(id: "qa-claude-failed", provider: .claude, title: "Claude switch failed",
+            .init(id: "qa-claude-failed", kind: "qa-claude-failed", provider: .claude, title: "Claude switch failed",
                   body: "work-5 is out but the move to Personal failed (keychain timed out). Switch by hand.",
                   level: .timeSensitive),
         ]
@@ -85,7 +85,8 @@ final class PoolAlertNotifier {
             idPrefix: post.provider.rawValue, title: post.title, body: post.body,
             soundEnabled: post.level == .timeSensitive, identifier: post.id, interruptionLevel: delivery.0,
             threadIdentifier: post.provider.rawValue, relevanceScore: delivery.1,
-            userInfo: ["provider": post.provider.rawValue], attachmentProvider: post.provider, isCurrent: isCurrent)
+            userInfo: ["provider": post.provider.rawValue], attachmentProvider: post.provider,
+            pushKind: post.kind, isCurrent: isCurrent)
     }
 
     private func tracks(_ id: String) -> Bool {

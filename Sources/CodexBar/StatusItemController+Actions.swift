@@ -426,7 +426,10 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
     }
 
     @objc func resetPhonePairings(_: NSMenuItem) {
-        let count = AgentMeterBridgeTokenStore.revokeAllDevices()
+        let count = AgentMeterBridgeRuntimeStore.updatePushDevices { devices in
+            devices.removeAll()
+            return AgentMeterBridgeTokenStore.revokeAllDevices()
+        }
         self.presentLoginAlert(
             title: "Paired phones reset",
             message: count == 0

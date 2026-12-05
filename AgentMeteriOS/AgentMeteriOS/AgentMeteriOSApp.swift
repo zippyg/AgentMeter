@@ -20,6 +20,10 @@ final class AgentMeterAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifi
         return true
     }
 
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        AgentMeterPhonePushRegistration.received(deviceToken)
+    }
+
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {

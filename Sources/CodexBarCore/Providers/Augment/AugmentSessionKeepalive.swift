@@ -31,6 +31,7 @@ public final class AugmentSessionKeepalive {
     private var lastSuccessfulRefresh: Date?
     private var isRefreshing = false
     private let logger: ((String) -> Void)?
+    private let onLoginNotification: ((String, String) -> Void)?
     private var onSessionRecovered: (() async -> Void)?
 
     /// Track consecutive failures to stop retrying after too many failures
@@ -40,9 +41,14 @@ public final class AugmentSessionKeepalive {
 
     // MARK: - Initialization
 
-    public init(logger: ((String) -> Void)? = nil, onSessionRecovered: (() async -> Void)? = nil) {
+    public init(
+        logger: ((String) -> Void)? = nil,
+        onSessionRecovered: (() async -> Void)? = nil,
+        onLoginNotification: ((String, String) -> Void)? = nil)
+    {
         self.logger = logger
         self.onSessionRecovered = onSessionRecovered
+        self.onLoginNotification = onLoginNotification
     }
 
     deinit {
@@ -347,6 +353,7 @@ public final class AugmentSessionKeepalive {
             // Deliver notification
             do {
                 try await center.add(request)
+                self.onLoginNotification?(content.title, content.body)
                 self.log("✅ Notification delivered successfully")
             } catch {
                 self.log("✗ Failed to deliver notification: \(error)")

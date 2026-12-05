@@ -12,11 +12,15 @@ enum AgentMeterBridgeRequestAuth {
         path: String,
         timestamp: String,
         nonce: String,
-        token: String)
+        token: String,
+        body: Data? = nil)
         -> String
     {
         let key = SymmetricKey(data: Data(token.utf8))
-        let message = "\(method.uppercased())\n\(path)\n\(timestamp)\n\(nonce)"
+        var message = "\(method.uppercased())\n\(path)\n\(timestamp)\n\(nonce)"
+        if let body {
+            message += "\n" + Data(SHA256.hash(data: body)).base64EncodedString()
+        }
         let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: key)
         return Data(mac).base64EncodedString()
     }
@@ -71,7 +75,8 @@ final class AgentMeterBridgeRequestAuthorizer: @unchecked Sendable {
         path: String,
         headers: [String: String],
         token: String,
-        now: Date = Date())
+        now: Date = Date(),
+        body: Data? = nil)
         -> Bool
     {
         self.authorizationResult(
@@ -79,7 +84,8 @@ final class AgentMeterBridgeRequestAuthorizer: @unchecked Sendable {
             path: path,
             headers: headers,
             token: token,
-            now: now) == .allowed
+            now: now,
+            body: body) == .allowed
     }
 
     func authorizationResult(
@@ -87,7 +93,8 @@ final class AgentMeterBridgeRequestAuthorizer: @unchecked Sendable {
         path: String,
         headers: [String: String],
         token: String,
-        now: Date = Date())
+        now: Date = Date(),
+        body: Data? = nil)
         -> AgentMeterBridgeAuthorizationResult
     {
         guard let timestamp = headers[AgentMeterBridgeRequestAuth.timestampHeader] else {
@@ -120,7 +127,8 @@ final class AgentMeterBridgeRequestAuthorizer: @unchecked Sendable {
             path: path,
             timestamp: timestamp,
             nonce: nonce,
-            token: token)
+            token: token,
+            body: body)
         guard AgentMeterBridgeRequestAuth.constantTimeEquals(provided, expected) else {
             self.lock.unlock()
             return .denied(.badSignature)

@@ -559,14 +559,14 @@ final class AgentMeterPhoneSnapshotTests: XCTestCase {
         ]))
         XCTAssertEqual(
             AgentMeterPhoneSnapshotStore.configuredAppGroupIdentifier(infoDictionary: [
-                AgentMeterPhoneSnapshotStore.appGroupIdentifierInfoKey: " group.com.zain.agentmeter.dev ",
+                AgentMeterPhoneSnapshotStore.appGroupIdentifierInfoKey: " group.com.saintyhird.agentmeter ",
             ]),
-            "group.com.zain.agentmeter.dev")
+            "group.com.saintyhird.agentmeter")
         XCTAssertEqual(
             AgentMeterPhoneSettings.configuredAppGroupIdentifier(infoDictionary: [
-                AgentMeterPhoneSnapshotStore.appGroupIdentifierInfoKey: " group.com.zain.agentmeter.dev ",
+                AgentMeterPhoneSnapshotStore.appGroupIdentifierInfoKey: " group.com.saintyhird.agentmeter ",
             ]),
-            "group.com.zain.agentmeter.dev")
+            "group.com.saintyhird.agentmeter")
     }
 
     func test_activitySnapshotIsSmallAndCombined() throws {
@@ -847,25 +847,6 @@ extension AgentMeterPhoneSnapshotTests {
         status.received(at: now.addingTimeInterval(80))
         XCTAssertEqual(status.pollDelay, .seconds(5))
         XCTAssertFalse(status.isStale(at: now.addingTimeInterval(81)))
-    }
-
-    func testSwitchDeduplicationUsesTimestampAcrossReads() throws {
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        func event(_ time: TimeInterval) -> AgentMeterPhoneSwitch {
-            .init(at: time, from: "Work-1", to: "Work-2", reason: "Work seat reached its allowance")
-        }
-        XCTAssertFalse(AgentMeterPhoneSwitch.markSeen(event(100.25), in: defaults))
-        XCTAssertFalse(AgentMeterPhoneSwitch.markSeen(event(100.25), in: defaults))
-        XCTAssertFalse(AgentMeterPhoneSwitch.markSeen(event(99.75), in: defaults))
-        XCTAssertTrue(AgentMeterPhoneSwitch.markSeen(event(100.5), in: defaults))
-        XCTAssertFalse(AgentMeterPhoneSwitch.markSeen(nil, in: defaults))
-        XCTAssertFalse(AgentMeterPhoneSwitch.markSeen(event(100.5), in: defaults))
-
-        defaults.removePersistentDomain(forName: suite)
-        XCTAssertFalse(AgentMeterPhoneSwitch.markSeen(nil, in: defaults))
-        XCTAssertTrue(AgentMeterPhoneSwitch.markSeen(event(100.25), in: defaults))
     }
 
     func testQuotaResetAndSeatLabelsUseMacClockWording() {

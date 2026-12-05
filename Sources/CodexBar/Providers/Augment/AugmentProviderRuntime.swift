@@ -81,7 +81,14 @@ final class AugmentProviderRuntime: ProviderRuntime {
             await store.refreshProvider(.augment)
         }
 
-        self.keepalive = AugmentSessionKeepalive(logger: logger, onSessionRecovered: onSessionRecovered)
+        self.keepalive = AugmentSessionKeepalive(
+            logger: logger, onSessionRecovered: onSessionRecovered, onLoginNotification: { title, body in
+                #if canImport(CryptoKit)
+                Task {
+                    await AgentMeterPushSender.shared.send(kind: "augment-session-expired", title: title, body: body)
+                }
+                #endif
+            })
         self.keepalive?.start()
         context.store.augmentLogger.info("Augment keepalive started")
         #endif

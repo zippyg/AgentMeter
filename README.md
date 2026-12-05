@@ -154,7 +154,7 @@ directly, add the flag yourself.
 ## Pair the iPhone app
 
 1. Open `AgentMeteriOS/AgentMeteriOS.xcodeproj` in Xcode.
-2. Set your own signing team and bundle identifiers.
+2. Sign with the configured Sainty Hird team, or use your own team and identifiers for a fork.
 3. Build the `AgentMeteriOS` scheme to your iPhone.
 4. On the Mac, open AgentMeter and choose the iPhone snapshot/pairing action.
 5. Open the pairing link or QR on the phone.
@@ -162,6 +162,18 @@ directly, add the flag yourself.
 The phone stores a per-device token in the iOS Keychain and tries Bonjour and the Mac's LAN address first. macOS may ask for Local Network access on first use.
 
 For access away from home, connect the Mac and iPhone to the same Tailscale tailnet before pairing. Pair again if your existing pairing predates Tailscale support or the Mac's Tailscale address changes. The app shows which connection it is using.
+
+## Phone alerts and TestFlight
+
+On the Mac, open Settings > Advanced > Phone alerts and add the Apple APNs `.p8` key with access
+to `com.saintyhird.agentmeter` in the environments you use. AgentMeter saves it in Keychain. Open
+the paired iPhone app and allow notifications. Once the Mac shows a registered phone, use
+**Send test alert**. Registration needs the bridge once. After that, the Mac sends alerts
+directly to Apple while the app is running on the Mac, even if the iPhone app is closed.
+
+`./Scripts/agentmeter_testflight.sh --archive-only` creates an archive under
+`.agentmeter-artifacts/testflight` using the configured Apple team and automatic provisioning.
+Running the script without `--archive-only` submits the archive to App Store Connect.
 
 ## Privacy model
 

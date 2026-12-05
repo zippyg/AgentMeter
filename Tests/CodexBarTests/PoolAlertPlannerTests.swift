@@ -70,7 +70,7 @@ struct PoolAlertPlannerTests {
         let event = self.switched(trigger: trigger)
         let plan = self.evaluate(self.mode(event, active: 1, reset: self.hours(3.5)))
         #expect(plan.posts == [
-            .init(id: "claude-switch-1796032800", provider: .claude, title: "Claude moved to Personal",
+            .init(id: "claude-switch-1796032800", kind: "claude-switch", provider: .claude, title: "Claude moved to Personal",
                   body: reasons[trigger]! + " Back on work at 13:30.", level: .active),
         ])
     }
@@ -81,7 +81,7 @@ struct PoolAlertPlannerTests {
         #expect(overflow.posts.first?.body == "work-5 about to run out (weekly at 98%). Back on work time unknown.")
         let recovery = self.evaluate(self.mode(self.switched("recover-work", from: 1, to: 5)))
         #expect(recovery.posts == [
-            .init(id: "claude-switch-1796032800", provider: .claude, title: "Claude moved to work-5",
+            .init(id: "claude-switch-1796032800", kind: "claude-switch", provider: .claude, title: "Claude moved to work-5",
                   body: "Personal lost its seat or needs sign-in.", level: .active),
         ])
     }
@@ -119,7 +119,7 @@ struct PoolAlertPlannerTests {
         let back = self.evaluate(self.mode(event), now: self.now.addingTimeInterval(600), receipts: away.receipts)
         #expect(back.removals == away.posts.map(\.id))
         #expect(back.posts == [
-            .init(id: "claude-switch-1796033400", provider: .claude, title: "Claude back on work-5",
+            .init(id: "claude-switch-1796033400", kind: "claude-switch", provider: .claude, title: "Claude back on work-5",
                   body: "Weekly window reset. Personal used 14% while covering.", level: .passive),
         ])
         #expect(self.evaluate(self.mode(event)).posts.first?.body == "Work window reset.")
@@ -140,7 +140,7 @@ struct PoolAlertPlannerTests {
         let start = self.evaluate(codex: [first, second, unseated], first: true)
         let id = "codex-use-reset-29934090"
         #expect(start.posts == [
-            .init(id: id, provider: .codex, title: "Codex out: use a banked reset?",
+            .init(id: id, kind: "codex-use-reset", provider: .codex, title: "Codex out: use a banked reset?",
                   body: "Pro and Plus used up until 13:30 (3h 30m). Plus has 2 resets saved.", level: .timeSensitive),
         ])
         let stored = try JSONDecoder().decode(Planner.Receipts.self, from: JSONEncoder().encode(start.receipts))
@@ -173,7 +173,7 @@ struct PoolAlertPlannerTests {
         ])
         let start = self.evaluate(mode, claude: [work, personal], first: true)
         #expect(start.posts == [
-            .init(id: "claude-all-used-up-29934060", provider: .claude, title: "Claude: all logins used up",
+            .init(id: "claude-all-used-up-29934060", kind: "claude-all-used-up", provider: .claude, title: "Claude: all logins used up",
                   body: "Personal back 13:00. work-5 back 14:00. No banked resets.", level: .timeSensitive),
         ])
         let recovery = self.evaluate(self.mode(), claude: [work, personal], receipts: start.receipts)
@@ -200,10 +200,10 @@ struct PoolAlertPlannerTests {
         work.resets = [.init(id: "weekly", expiresAt: self.hours(23), count: 2)]
         let plan = self.evaluate(claude: [work], codex: [codex])
         #expect(plan.posts == [
-            .init(id: "claude-reset-expiry-weekly-29935260", provider: .claude, title: "Claude reset expires tomorrow",
+            .init(id: "claude-reset-expiry-weekly-29935260", kind: "claude-reset-expiry", provider: .claude, title: "Claude reset expires tomorrow",
                   body: "work-5: 1 of 2 saved resets expires Tue 09:00. Weekly is 20% used, so using it now gains you 20%.",
                   level: .active),
-            .init(id: "codex-reset-expiry-credit-29934000", provider: .codex, title: "Codex reset expires today",
+            .init(id: "codex-reset-expiry-credit-29934000", kind: "codex-reset-expiry", provider: .codex, title: "Codex reset expires today",
                   body: "Pro: 1 of 1 saved reset expires 12:00. Weekly is 38% used, so using it now gains you 38%.",
                   level: .active),
         ])
@@ -222,10 +222,10 @@ struct PoolAlertPlannerTests {
         let mode = self.mode(failure: failure)
         let start = self.evaluate(mode, claude: [work, self.personal])
         #expect(start.posts == [
-            .init(id: "claude-switch-failed-1796032800", provider: .claude, title: "Claude switch failed",
+            .init(id: "claude-switch-failed-1796032800", kind: "claude-switch-failed", provider: .claude, title: "Claude switch failed",
                   body: "work-5 is out but the move to Personal failed (\(String(repeating: "x", count: 60))). Switch by hand.",
                   level: .timeSensitive),
-            .init(id: "claude-sign-in-5", provider: .claude, title: "Claude needs sign-in",
+            .init(id: "claude-sign-in-5", kind: "claude-sign-in", provider: .claude, title: "Claude needs sign-in",
                   body: "work-5 is the active work login and needs /login.", level: .timeSensitive),
         ])
         #expect(self.evaluate(mode, claude: [work, self.personal], first: true, receipts: start.receipts).posts.isEmpty)
@@ -279,7 +279,7 @@ struct PoolAlertPlannerTests {
         let third = self.evaluate(self.mode(self.switched(at: 600)), now: self.now.addingTimeInterval(600),
                                   receipts: second.receipts)
         #expect(third.posts == [
-            .init(id: "claude-flapping-1796033400", provider: .claude, title: "Claude switcher is flapping",
+            .init(id: "claude-flapping-1796033400", kind: "claude-flapping", provider: .claude, title: "Claude switcher is flapping",
                   body: "3 switches in 30 minutes. Check the Claude tab.", level: .passive),
         ])
         let fourth = self.evaluate(
@@ -374,7 +374,7 @@ struct PoolAlertPlannerTests {
         mode.notices = nil
         let plan = self.evaluate(mode, claude: self.seatLogins)
         #expect(plan.posts == [
-            .init(id: "claude-switch-1796032800", provider: .claude, title: "Claude on work-2",
+            .init(id: "claude-switch-1796032800", kind: "claude-switch", provider: .claude, title: "Claude on work-2",
                   body: "work-1 used its 5 hours. Back at 14:30.", level: .passive),
         ])
         #expect(self.evaluate(mode, claude: self.seatLogins, receipts: plan.receipts).posts.isEmpty)
@@ -391,7 +391,7 @@ struct PoolAlertPlannerTests {
                                      resets: nil, readingAgeSeconds: 60, backAt: reset + 1800)]
         let overflow = self.evaluate(away, claude: self.seatLogins)
         #expect(overflow.posts == [
-            .init(id: "claude-switch-1796032800", provider: .claude, title: "Claude moved to Personal",
+            .init(id: "claude-switch-1796032800", kind: "claude-switch", provider: .claude, title: "Claude moved to Personal",
                   body: "Both work seats used their 5 hours. Back on work at 14:30.", level: .active),
         ])
         #expect(self.evaluate(away, claude: self.seatLogins, receipts: overflow.receipts).posts.isEmpty)
@@ -400,7 +400,7 @@ struct PoolAlertPlannerTests {
                                      receipts: overflow.receipts)
         #expect(returned.removals == overflow.posts.map(\.id))
         #expect(returned.posts == [
-            .init(id: "claude-switch-1796033100", provider: .claude, title: "Claude back on work-1",
+            .init(id: "claude-switch-1796033100", kind: "claude-switch", provider: .claude, title: "Claude back on work-1",
                   body: "5h window reset. Personal used 14% while covering.", level: .passive),
         ])
         #expect(self.evaluate(back, claude: self.seatLogins, receipts: returned.receipts).posts.isEmpty)
@@ -413,7 +413,7 @@ struct PoolAlertPlannerTests {
         mode.notices = [notice, notice]
         let first = self.evaluate(mode, claude: self.seatLogins, first: true)
         #expect(first.posts == [
-            .init(id: "claude-weekly-spent-2-1796205600", provider: .claude, title: "Move a work seat",
+            .init(id: "claude-weekly-spent-2-1796205600", kind: "claude-weekly-spent", provider: .claude, title: "Move a work seat",
                   body: "work-1 used its weekly allowance. Move its seat to work-3 (fresh).", level: .active),
         ])
         let restored = try JSONDecoder().decode(Planner.Receipts.self, from: JSONEncoder().encode(first.receipts))

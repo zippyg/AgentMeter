@@ -39,7 +39,7 @@ Apple-registered bundle id. The package script wraps the existing release binary
 
 `AgentMeteriOS/project.yml`, the per-target `Info.plist`, and `*.entitlements`:
 
-- iOS app + widget bundle ids (currently `com.zain.agentmeter.ios.dev*`).
+- iOS app + widget bundle ids (currently `com.saintyhird.agentmeter*`).
 - App Group (`group.com.zain.agentmeter`) in the entitlements must match
   `AgentMeterIdentity.releaseAppGroupID`.
 - Keychain access group, if you enable one.
@@ -52,7 +52,7 @@ Apple-registered bundle id. The package script wraps the existing release binary
 
 `Sources/CodexBar/AgentMeterLocalAutomationCommand.swift`:
 
-- `defaultSimulatorBundleID` (`com.zain.agentmeter.ios.dev`): only used by the optional,
+- `defaultSimulatorBundleID` (`com.saintyhird.agentmeter`): only used by the optional,
   off-by-default simulator pairing helper.
 
 ## 4. Release configuration

@@ -101,6 +101,11 @@ struct AdvancedPane: View {
 
                 Divider()
 
+                #if canImport(CryptoKit)
+                AgentMeterPhoneAlertsSettings()
+                Divider()
+                #endif
+
                 SettingsSection(
                     title: L("section_keychain_access"),
                     caption: L("keychain_access_caption"))

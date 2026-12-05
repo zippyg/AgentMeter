@@ -301,17 +301,6 @@ struct AgentMeterBridgeStatus: Equatable {
 }
 
 extension AgentMeterPhoneSwitch {
-    static func markSeen(_ event: Self?, in defaults: UserDefaults) -> Bool {
-        let key = "agentmeter.bridge.lastSeenSwitch"
-        guard defaults.object(forKey: key) != nil else {
-            defaults.set(event?.at ?? 0, forKey: key)
-            return false
-        }
-        guard let event, event.at > defaults.double(forKey: key) else { return false }
-        defaults.set(event.at, forKey: key)
-        return true
-    }
-
     var summary: String { "\(self.from) to \(self.to)" }
 }
 

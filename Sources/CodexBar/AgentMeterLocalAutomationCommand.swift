@@ -6,7 +6,7 @@ enum AgentMeterLocalAutomationCommand {
     static let openSimulatorPairingFlag = "--agentmeter-open-simulator-pairing"
     static let launchSimulatorPairingFlag = "--agentmeter-launch-simulator-pairing"
     static let checkBridgeAuthFlag = "--agentmeter-check-bridge-auth"
-    static let defaultSimulatorBundleID = "com.zain.agentmeter.ios.dev"
+    static let defaultSimulatorBundleID = "com.saintyhird.agentmeter"
 
     struct Request: Equatable {
         enum Action: Equatable {
