@@ -42,6 +42,8 @@ final class AppNotifications {
         relevanceScore: Double = 0,
         userInfo: [String: String] = [:],
         attachmentProvider: UsageProvider? = nil,
+        pushKind: String? = nil,
+        pushBody: String? = nil,
         isCurrent: @escaping @MainActor () -> Bool = { true })
     {
         guard !Self.isRunningUnderTests else { return }
@@ -85,13 +87,32 @@ final class AppNotifications {
                     content.attachments = []
                     try await center.add(UNNotificationRequest(identifier: request.identifier, content: content, trigger: nil))
                 }
-                if let identifier, !isCurrent() { self.removeDelivered(identifiers: [identifier]) }
+                if isCurrent() {
+                    #if canImport(CryptoKit)
+                    Task {
+                        await Self.sendPush(
+                            kind: pushKind, title: title, body: body, pushBody: pushBody, sound: soundEnabled)
+                    }
+                    #endif
+                } else if let identifier {
+                    self.removeDelivered(identifiers: [identifier])
+                }
             } catch {
                 let errorText = String(describing: error)
                 logger.error("failed to post", metadata: ["prefix": idPrefix, "error": errorText])
             }
         }
     }
+
+    #if canImport(CryptoKit)
+    static func sendPush(
+        kind: String?, title: String, body: String, pushBody: String? = nil, sound: Bool,
+        sender: AgentMeterPushSender = .shared, defaultsSuite: String? = nil) async
+    {
+        guard let kind else { return }
+        await sender.send(kind: kind, title: title, body: pushBody ?? body, sound: sound, defaultsSuite: defaultsSuite)
+    }
+    #endif
 
     // MARK: - Private
 

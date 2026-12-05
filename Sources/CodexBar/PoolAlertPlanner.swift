@@ -8,10 +8,25 @@ struct PoolAlertPlanner {
 
     struct Post: Equatable {
         let id: String
+        let kind: String
         let provider: UsageProvider
         let title: String
         let body: String
         let level: Level
+
+        var pushKind: String? {
+            switch self.kind {
+            case "claude-switch", "claude-weekly-spent", "claude-switch-failed",
+                 "claude-use-reset", "codex-use-reset", "claude-all-used-up", "codex-all-used-up":
+                self.kind
+            default:
+                nil
+            }
+        }
+
+        var pushBody: String? {
+            self.kind == "claude-switch-failed" ? "Switch accounts manually on your Mac." : nil
+        }
     }
 
     struct Reset {
@@ -121,7 +136,7 @@ struct PoolAlertPlanner {
                     let bothSpent = seats.filter { $0.role == .spent }.count >= 2
                         && !seats.contains { $0.role == .active || $0.role == .next }
                     self.post(
-                        .init(id: id, provider: .claude, title: "Claude moved to \(to)",
+                        .init(id: id, kind: "claude-switch", provider: .claude, title: "Claude moved to \(to)",
                               body: self.overflowBody(event, from: from, time: time, bothSpent: bothSpent),
                               level: .active), in: &plan)
                 case "work-handoff":
@@ -132,18 +147,18 @@ struct PoolAlertPlanner {
                     let allowance = weekly ? "weekly allowance" : "5 hours"
                     let back = time.map { " Back at \($0)." } ?? ""
                     self.post(
-                        .init(id: id, provider: .claude, title: "Claude on \(to)",
+                        .init(id: id, kind: "claude-switch", provider: .claude, title: "Claude on \(to)",
                               body: "\(from) used its \(allowance)." + back, level: .passive), in: &plan)
                 case "recover-work":
                     self.post(
-                        .init(id: id, provider: .claude, title: "Claude moved to \(to)",
+                        .init(id: id, kind: "claude-switch", provider: .claude, title: "Claude moved to \(to)",
                               body: "\(from) lost its seat or needs sign-in.", level: .active), in: &plan)
                 case "return-to-work":
                     let personal = logins.first { $0.id == "claude:cswap:\(event.from)" }
                     let weekly = personal.flatMap { self.weeklyPercent($0) }
                     let body = self.returnBody(previous, personalWeekly: weekly)
                     self.post(
-                        .init(id: id, provider: .claude, title: "Claude back on \(to)", body: body, level: .passive),
+                        .init(id: id, kind: "claude-switch", provider: .claude, title: "Claude back on \(to)", body: body, level: .passive),
                         in: &plan)
                 default: break
                 }
@@ -159,7 +174,7 @@ struct PoolAlertPlanner {
                 let detail = failure.errors.last.flatMap { $0.isEmpty ? nil : " (\($0.prefix(60)))" } ?? ""
                 let body = "\(name(failure.from)) is out but the move to \(name(failure.to)) failed\(detail). Switch by hand."
                 if !self.firstModeEvaluation, recent(failure.at), self.post(
-                    .init(id: id, provider: .claude, title: "Claude switch failed", body: body, level: .timeSensitive),
+                    .init(id: id, kind: "claude-switch-failed", provider: .claude, title: "Claude switch failed", body: body, level: .timeSensitive),
                     in: &plan)
                 {
                     plan.receipts.failureID = id
@@ -181,7 +196,7 @@ struct PoolAlertPlanner {
             guard !plan.receipts.seen.contains(id) else { continue }
             let move = notice.suggestedAccount.map { " Move its seat to \(name($0)) (fresh)." } ?? " No spare login to move its seat to."
             let body = "\(name(slot)) used its weekly allowance." + move
-            if self.post(.init(id: id, provider: .claude, title: "Move a work seat", body: body,
+            if self.post(.init(id: id, kind: "claude-weekly-spent", provider: .claude, title: "Move a work seat", body: body,
                                level: .active), in: &plan)
             {
                 plan.receipts.seen.append(id)
@@ -198,7 +213,7 @@ struct PoolAlertPlanner {
         if let active, active.reading == .signInNeeded, plan.receipts.signInAccount == nil {
             let id = "claude-sign-in-\(mode.activeAccount)"
             let body = "\(active.name) is the active work login and needs /login."
-            if self.post(.init(id: id, provider: .claude, title: "Claude needs sign-in", body: body,
+            if self.post(.init(id: id, kind: "claude-sign-in", provider: .claude, title: "Claude needs sign-in", body: body,
                                level: .timeSensitive), in: &plan)
             {
                 plan.receipts.signInAccount = activeID
@@ -217,7 +232,7 @@ struct PoolAlertPlanner {
               plan.receipts.switches.count >= 3 else { return false }
         let count = plan.receipts.switches.count
         let body = "\(count) switches in 30 minutes. Check the Claude tab."
-        self.post(.init(id: "claude-flapping-\(Self.timestamp(timestamp))", provider: .claude,
+        self.post(.init(id: "claude-flapping-\(Self.timestamp(timestamp))", kind: "claude-flapping", provider: .claude,
                         title: "Claude switcher is flapping", body: body, level: .passive), in: &plan)
         plan.receipts.suppressSwitchesUntil = self.now.addingTimeInterval(1800)
         return true
@@ -328,12 +343,14 @@ struct PoolAlertPlanner {
             let countdown = UsagePoolViewModel.countdown(to: end, now: self.now)
             let body = "\(names) used up until \(self.time(end)) (\(countdown)). \(login) has \(count) "
                 + (count == 1 ? "reset saved." : "resets saved.")
-            post = .init(id: "\(providerKey)-use-reset-\(minute)", provider: provider,
+            post = .init(id: "\(providerKey)-use-reset-\(minute)", kind: "\(providerKey)-use-reset",
+                         provider: provider,
                          title: "\(name) out: use a banked reset?", body: body, level: .timeSensitive)
         } else {
             let lines = ordered.prefix(3).map { "\($0.name) back \(self.time($0.end))." }
             guard !lines.isEmpty else { return }
-            post = .init(id: "\(providerKey)-all-used-up-\(minute)", provider: provider,
+            post = .init(id: "\(providerKey)-all-used-up-\(minute)", kind: "\(providerKey)-all-used-up",
+                         provider: provider,
                          title: "\(name): all logins used up", body: (lines + ["No banked resets."]).joined(separator: " "),
                          level: .timeSensitive)
         }
@@ -359,7 +376,8 @@ struct PoolAlertPlanner {
                 let noun = total == 1 ? "reset" : "resets"
                 let body = "\(login.name): \(index) of \(total) saved \(noun) expires \(self.time(expiry)). "
                     + "Weekly is \(percent)% used, so using it now gains you \(percent)%."
-                if self.post(.init(id: id, provider: provider, title: "\(name) reset expires \(day)", body: body,
+                if self.post(.init(id: id, kind: "\(provider.rawValue)-reset-expiry", provider: provider,
+                                   title: "\(name) reset expires \(day)", body: body,
                                    level: .active), in: &plan)
                 {
                     plan.receipts.seen.append(id)
@@ -376,7 +394,7 @@ struct PoolAlertPlanner {
         if plan.receipts.dailyCount == 8 {
             let day = plan.receipts.day ?? self.now
             plan.posts.append(.init(
-                id: "pool-alerts-paused-\(Self.minute(day))", provider: post.provider,
+                id: "pool-alerts-paused-\(Self.minute(day))", kind: "pool-alerts-paused", provider: post.provider,
                 title: "AgentMeter paused alerts for today",
                 body: "Too many changes today. Open AgentMeter to see the latest.", level: .passive))
         }

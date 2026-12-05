@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>AgentMeterAppGroupIdentifier</key>
-	<string>group.com.zain.agentmeter.dev</string>
+	<string>group.com.saintyhird.agentmeter</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -21,7 +21,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.1</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionPointIdentifier</key>

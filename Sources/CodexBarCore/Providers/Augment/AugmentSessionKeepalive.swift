@@ -40,7 +40,10 @@ public final class AugmentSessionKeepalive {
 
     // MARK: - Initialization
 
-    public init(logger: ((String) -> Void)? = nil, onSessionRecovered: (() async -> Void)? = nil) {
+    public init(
+        logger: ((String) -> Void)? = nil,
+        onSessionRecovered: (() async -> Void)? = nil)
+    {
         self.logger = logger
         self.onSessionRecovered = onSessionRecovered
     }

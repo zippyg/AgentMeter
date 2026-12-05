@@ -326,10 +326,10 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
         pairing: AgentMeterBridgePairing,
         lastRoute: AgentMeterBridgeRoute?,
         timeout: TimeInterval = 8)
-        async throws -> (snapshot: AgentMeterPhoneSnapshot, route: AgentMeterBridgeRoute)
+        async throws -> (snapshot: AgentMeterPhoneSnapshot, route: AgentMeterBridgeRoute, endpoint: NWEndpoint)
     {
         let homeTimeout = pairing.tailscaleHost == nil ? timeout : min(timeout, lastRoute == .tailscale ? 1 : 2)
-        return try await Self.withReachableRoute(
+        let ((snapshot, endpoint), route) = try await Self.withReachableRoute(
             lan: Self.endpoint(host: pairing.directHost, port: pairing.directPort),
             tailscale: Self.endpoint(host: pairing.tailscaleHost, port: pairing.directPort),
             lastRoute: lastRoute,
@@ -340,8 +340,22 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
             request: { endpoint, route in
                 let data = try await self.fetchSnapshotData(
                     endpoint: endpoint, pairing: pairing, timeout: route == .home ? homeTimeout : timeout)
-                return try self.decodeSnapshotData(data)
+                return (try self.decodeSnapshotData(data), endpoint)
             })
+        return (snapshot, route, endpoint)
+    }
+
+    func registerPushToken(
+        _ registration: AgentMeterPushRegistration, pairing: AgentMeterBridgePairing, endpoint: NWEndpoint)
+        async throws
+    {
+        let body = try JSONEncoder().encode(registration)
+        let headers = AgentMeterBridgeRequestSigner.headers(
+            method: "POST", path: "/push-token", token: pairing.token, body: body)
+        let request = AgentMeterBridgeHTTPRequestBuilder.authenticatedRequest(
+            method: "POST", path: "/push-token", timestamp: headers.timestamp, nonce: headers.nonce,
+            signature: headers.signature, deviceID: pairing.deviceID, body: body)
+        _ = try await self.fetchData(endpoint: endpoint, request: request, timeout: 5)
     }
 
     func completePairing(
@@ -628,8 +642,17 @@ enum AgentMeterBridgeHTTPRequestBuilder {
         deviceID: String?)
         -> String
     {
+        self.authenticatedRequest(
+            method: "GET", path: "/snapshot", timestamp: timestamp, nonce: nonce, signature: signature, deviceID: deviceID)
+    }
+
+    static func authenticatedRequest(
+        method: String, path: String, timestamp: String, nonce: String, signature: String, deviceID: String?,
+        body: Data? = nil)
+        -> String
+    {
         var lines = [
-            "GET /snapshot HTTP/1.1",
+            "\(method) \(path) HTTP/1.1",
             "Host: agentmeter.local",
             "X-AgentMeter-Bridge-Timestamp: \(timestamp)",
             "X-AgentMeter-Bridge-Nonce: \(nonce)",
@@ -638,9 +661,13 @@ enum AgentMeterBridgeHTTPRequestBuilder {
         if let deviceID {
             lines.append("X-AgentMeter-Bridge-Device: \(deviceID)")
         }
+        if let body {
+            lines.append("Content-Type: application/json")
+            lines.append("Content-Length: \(body.count)")
+        }
         lines.append("Connection: close")
         lines.append("")
-        lines.append("")
+        lines.append(body.map { String(decoding: $0, as: UTF8.self) } ?? "")
         return lines.joined(separator: "\r\n")
     }
 
@@ -793,7 +820,9 @@ private enum AgentMeterBridgePairingCrypto {
 }
 
 private enum AgentMeterBridgeRequestSigner {
-    static func headers(method: String, path: String, token: String) -> (timestamp: String, nonce: String, signature: String) {
+    static func headers(method: String, path: String, token: String, body: Data? = nil)
+        -> (timestamp: String, nonce: String, signature: String)
+    {
         let timestamp = String(Int(Date().timeIntervalSince1970))
         let nonce = self.nonce()
         let signature = self.signature(
@@ -801,7 +830,8 @@ private enum AgentMeterBridgeRequestSigner {
             path: path,
             timestamp: timestamp,
             nonce: nonce,
-            token: token)
+            token: token,
+            body: body)
         return (timestamp, nonce, signature)
     }
 
@@ -810,11 +840,15 @@ private enum AgentMeterBridgeRequestSigner {
         path: String,
         timestamp: String,
         nonce: String,
-        token: String)
+        token: String,
+        body: Data?)
         -> String
     {
         let key = SymmetricKey(data: Data(token.utf8))
-        let message = "\(method.uppercased())\n\(path)\n\(timestamp)\n\(nonce)"
+        var message = "\(method.uppercased())\n\(path)\n\(timestamp)\n\(nonce)"
+        if let body {
+            message += "\n" + Data(SHA256.hash(data: body)).base64EncodedString()
+        }
         let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: key)
         return Data(mac).base64EncodedString()
     }

@@ -29,12 +29,12 @@ struct AgentMeterLocalAutomationCommandTests {
                 "AgentMeter",
                 "--agentmeter-launch-simulator-pairing",
                 "653DB19C-D9A5-4F3A-91D5-DEF98DBC8CAE",
-                "com.zain.agentmeter.ios.dev",
+                "com.saintyhird.agentmeter",
             ],
             environment: ["AGENTMETER_ENABLE_LOCAL_AUTOMATION": "1"]))
 
         #expect(request.simulatorID == "653DB19C-D9A5-4F3A-91D5-DEF98DBC8CAE")
-        #expect(request.action == .launchApp(bundleID: "com.zain.agentmeter.ios.dev"))
+        #expect(request.action == .launchApp(bundleID: "com.saintyhird.agentmeter"))
     }
 
     @Test
@@ -107,7 +107,7 @@ struct AgentMeterLocalAutomationCommandTests {
                 "AgentMeter",
                 "--agentmeter-launch-simulator-pairing",
                 "653DB19C-D9A5-4F3A-91D5-DEF98DBC8CAE",
-                "com.zain.agentmeter.ios.dev",
+                "com.saintyhird.agentmeter",
             ],
             environment: ["AGENTMETER_ENABLE_LOCAL_AUTOMATION": "1"],
             portProvider: { 54042 },
@@ -127,7 +127,7 @@ struct AgentMeterLocalAutomationCommandTests {
 
         #expect(exitCode == 0)
         #expect(launched?.simulatorID == "653DB19C-D9A5-4F3A-91D5-DEF98DBC8CAE")
-        #expect(launched?.bundleID == "com.zain.agentmeter.ios.dev")
+        #expect(launched?.bundleID == "com.saintyhird.agentmeter")
         let encoded = try #require(launched?.encoded)
         let data = try #require(Data(base64Encoded: encoded))
         let decoded = try JSONDecoder().decode(

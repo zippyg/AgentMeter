@@ -179,7 +179,7 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
     }
 }
 
-private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
+final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
     var id: ObjectIdentifier {
         ObjectIdentifier(self)
     }
@@ -237,7 +237,7 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
     }
 
     private func receive() {
-        self.connection.receive(minimumIncompleteLength: 1, maximumLength: 8 * 1024) { [weak self] data, _, _, error in
+        self.connection.receive(minimumIncompleteLength: 1, maximumLength: 8 * 1024) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
                 self.buffer.append(data)
@@ -246,11 +246,20 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
                 self.send(.badRequest("Request too large"))
                 return
             }
-            if self.bufferContainsHeaderEnd {
-                self.handleRequest()
-                return
+            if let header = self.buffer.range(of: Data("\r\n\r\n".utf8)) {
+                do {
+                    let request = try AgentMeterLiveSyncHTTPRequest(data: self.buffer[..<header.lowerBound])
+                    let body = self.buffer[header.upperBound...]
+                    if body.count >= request.contentLength {
+                        self.handleRequest(request, body: Data(body.prefix(request.contentLength)))
+                        return
+                    }
+                } catch {
+                    self.send(.badRequest("Invalid HTTP request"))
+                    return
+                }
             }
-            if error != nil {
+            if isComplete || error != nil {
                 self.send(.badRequest("Incomplete request"))
                 return
             }
@@ -258,33 +267,60 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
         }
     }
 
-    private var bufferContainsHeaderEnd: Bool {
-        self.buffer.range(of: Data("\r\n\r\n".utf8)) != nil
-    }
-
-    private func handleRequest() {
-        do {
-            let request = try AgentMeterLiveSyncHTTPRequest(data: self.buffer)
-            guard request.method == "GET" else {
-                self.send(.methodNotAllowed("Only GET is supported"))
+    private func handleRequest(_ request: AgentMeterLiveSyncHTTPRequest, body: Data) {
+        if let response = self.pushTokenResponse(request: request, body: body) {
+            self.send(response)
+            return
+        }
+        guard request.method == "GET" else {
+            self.send(.methodNotAllowed("Only GET is supported"))
+            return
+        }
+        switch request.path {
+        case "/health":
+            self.send(.json(["status": "ok", "service": "AgentMeter"]))
+        case "/pair/finish":
+            self.sendPairingFinish(request: request)
+        case "/snapshot":
+            guard self.isAuthorized(request: request) else {
+                self.send(.unauthorized("Pair this iPhone from the AgentMeter Mac menu"))
                 return
             }
-            switch request.path {
-            case "/health":
-                self.send(.json(["status": "ok", "service": "AgentMeter"]))
-            case "/pair/finish":
-                self.sendPairingFinish(request: request)
-            case "/snapshot":
-                guard self.isAuthorized(request: request) else {
-                    self.send(.unauthorized("Pair this iPhone from the AgentMeter Mac menu"))
-                    return
-                }
-                self.sendSnapshot()
-            default:
-                self.send(.notFound("Unknown AgentMeter bridge route"))
+            self.sendSnapshot()
+        default:
+            self.send(.notFound("Unknown AgentMeter bridge route"))
+        }
+    }
+
+    func pushTokenResponse(
+        request: AgentMeterLiveSyncHTTPRequest, body: Data, defaults: UserDefaults = .standard)
+        -> AgentMeterLiveSyncHTTPResponse?
+    {
+        guard request.path == "/push-token" else { return nil }
+        guard request.method == "POST" else { return .methodNotAllowed("Use POST to register a push token") }
+        return AgentMeterBridgeRuntimeStore.updatePushDevices(defaults: defaults) { devices in
+            guard self.isAuthorized(request: request, body: body) else {
+                return .unauthorized("Pair this iPhone from the AgentMeter Mac menu")
             }
-        } catch {
-            self.send(.badRequest("Invalid HTTP request"))
+            guard let registration = try? JSONDecoder().decode(AgentMeterPushDevice.self, from: body),
+                  registration.isValid
+            else { return .badRequest("Invalid push registration") }
+            let deviceID = request.headers[AgentMeterBridgeTokenStore.deviceHeader]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let key: String
+            if let deviceID, !deviceID.isEmpty {
+                key = deviceID
+            } else {
+                // Old pairing links authenticate with a shared token. The signed body supplies the phone identity.
+                struct LegacyIdentity: Decodable { let installationID: UUID }
+                guard let identity = try? JSONDecoder().decode(LegacyIdentity.self, from: body) else {
+                    return .badRequest("Missing installation ID")
+                }
+                key = "legacy:\(identity.installationID.uuidString)"
+            }
+            devices = devices.filter { $0.value != registration }
+            devices[key] = registration
+            return .json(["status": "ok"])
         }
     }
 
@@ -307,7 +343,7 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
         }
     }
 
-    private func isAuthorized(request: AgentMeterLiveSyncHTTPRequest) -> Bool {
+    private func isAuthorized(request: AgentMeterLiveSyncHTTPRequest, body: Data? = nil) -> Bool {
         let deviceID = request.headers[AgentMeterBridgeTokenStore.deviceHeader]
         guard let token = self.tokenProvider(deviceID) else {
             if self.shouldWriteAuthorizationDiagnostic(request: request, deviceIDPresent: deviceID != nil) {
@@ -319,11 +355,7 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
             }
             return false
         }
-        let result = self.authorizer.authorizationResult(
-            method: request.method,
-            path: request.path,
-            headers: request.headers,
-            token: token)
+        let result = request.authorizationResult(using: self.authorizer, token: token, body: body)
         switch result {
         case .allowed:
             self.writeAuthorizationDiagnostic(
@@ -434,7 +466,7 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
     }
 }
 
-private final class AgentMeterLiveSnapshotReader: @unchecked Sendable {
+final class AgentMeterLiveSnapshotReader: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.zain.agentmeter.live-sync.snapshot", qos: .utility)
     private let fileURL: URL
     private let clock = ContinuousClock()
@@ -486,19 +518,18 @@ private final class AgentMeterLiveSnapshotReader: @unchecked Sendable {
     }
 }
 
-private struct AgentMeterLiveSyncHTTPRequest {
+struct AgentMeterLiveSyncHTTPRequest {
     let method: String
     let path: String
     let queryItems: [String: String]
     let headers: [String: String]
+    let contentLength: Int
 
     init(data: Data) throws {
-        guard let raw = String(data: data, encoding: .utf8),
-              let headerEnd = raw.range(of: "\r\n\r\n")
+        guard let headerBlock = String(data: data, encoding: .utf8)
         else {
             throw AgentMeterLiveSyncHTTPRequestError.invalid
         }
-        let headerBlock = String(raw[..<headerEnd.lowerBound])
         var lines = headerBlock.components(separatedBy: "\r\n")
         guard let requestLine = lines.first else {
             throw AgentMeterLiveSyncHTTPRequestError.invalid
@@ -524,11 +555,26 @@ private struct AgentMeterLiveSyncHTTPRequest {
             guard let separator = line.firstIndex(of: ":") else { continue }
             let key = line[..<separator].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let value = line[line.index(after: separator)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if key == "content-length", parsedHeaders[key] != nil {
+                throw AgentMeterLiveSyncHTTPRequestError.invalid
+            }
             if !key.isEmpty {
                 parsedHeaders[key] = value
             }
         }
+        guard parsedHeaders["transfer-encoding"] == nil,
+              let length = Int(parsedHeaders["content-length"] ?? "0"), (0...1024).contains(length)
+        else { throw AgentMeterLiveSyncHTTPRequestError.invalid }
         self.headers = parsedHeaders
+        self.contentLength = length
+    }
+
+    func authorizationResult(
+        using authorizer: AgentMeterBridgeRequestAuthorizer, token: String, body: Data?)
+        -> AgentMeterBridgeAuthorizationResult
+    {
+        authorizer.authorizationResult(
+            method: self.method, path: self.path, headers: self.headers, token: token, body: body)
     }
 }
 
@@ -536,7 +582,7 @@ private enum AgentMeterLiveSyncHTTPRequestError: Error {
     case invalid
 }
 
-private struct AgentMeterLiveSyncHTTPResponse: Sendable {
+struct AgentMeterLiveSyncHTTPResponse: Sendable {
     let data: Data
 
     static func ok(_ body: Data, contentType: String) -> AgentMeterLiveSyncHTTPResponse {

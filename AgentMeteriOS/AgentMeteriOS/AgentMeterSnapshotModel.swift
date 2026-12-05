@@ -1,5 +1,4 @@
 import Foundation
-import UserNotifications
 import WidgetKit
 
 @MainActor
@@ -51,9 +50,6 @@ final class AgentMeterSnapshotModel: ObservableObject {
         let result = AgentMeterPhoneSnapshotStore.loadOrSample(fileURL: self.fileURL)
         self.snapshot = result.snapshot
         self.sourceMessage = Self.message(for: result.source)
-        if case .cache = result.source {
-            self.observeSwitch()
-        }
         self.restartBridgeSync()
     }
 
@@ -65,6 +61,7 @@ final class AgentMeterSnapshotModel: ObservableObject {
             self.bridgeMessage = "Mac bridge not paired"
             return
         }
+        AgentMeterPhonePushRegistration.requestPermission()
         self.bridgeTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let delay = await self?.syncFromBridge(pairing: pairing) else { return }
@@ -135,7 +132,6 @@ final class AgentMeterSnapshotModel: ObservableObject {
             self.snapshot = try AgentMeterPhoneSnapshotStore.importSnapshot(from: url, fileURL: self.fileURL)
             self.sourceMessage = "Imported snapshot"
             self.bridgeStatus = .init()
-            self.observeSwitch()
             return true
         } catch {
             self.sourceMessage = "Import failed"
@@ -145,7 +141,7 @@ final class AgentMeterSnapshotModel: ObservableObject {
 
     private func syncFromBridge(pairing: AgentMeterBridgePairing) async -> Duration {
         do {
-            let (snapshot, route) = try await self.bridgeClient.fetchSnapshot(
+            let (snapshot, route, endpoint) = try await self.bridgeClient.fetchSnapshot(
                 pairing: pairing, lastRoute: AgentMeterBridgePairingStore.lastRoute())
             try Task.checkCancellation()
             if snapshot != self.snapshot {
@@ -157,11 +153,23 @@ final class AgentMeterSnapshotModel: ObservableObject {
             self.sourceMessage = "Mac bridge live"
             AgentMeterBridgePairingStore.remember(route)
             self.bridgeMessage = "Live from \(pairing.serviceName) · \(route.title)"
-            self.observeSwitch()
             // The widget reads the latest cached poll on its own timeline.
             if self.lastWidgetReloadAt.map({ now.timeIntervalSince($0) >= 15 * 60 }) ?? true {
                 self.lastWidgetReloadAt = now
                 WidgetCenter.shared.reloadAllTimelines()
+            }
+            if let registration = AgentMeterPhonePushRegistration.current {
+                let receipt = registration.receipt(pairing: pairing)
+                let defaults = UserDefaults.standard
+                if !AgentMeterPushRegistration.isConfirmed(receipt, defaults: defaults, now: now) {
+                    do {
+                        try await self.bridgeClient.registerPushToken(registration, pairing: pairing, endpoint: endpoint)
+                        try Task.checkCancellation()
+                        AgentMeterPushRegistration.confirm(receipt, defaults: defaults)
+                    } catch {
+                        // Retry on the next successful snapshot without disturbing live sync.
+                    }
+                }
             }
         } catch {
             if !Task.isCancelled {
@@ -170,21 +178,6 @@ final class AgentMeterSnapshotModel: ObservableObject {
             }
         }
         return self.bridgeStatus.pollDelay
-    }
-
-    private func observeSwitch() {
-        let event = self.snapshot.lastSwitch
-        guard self.isForeground, AgentMeterPhoneSwitch.markSeen(event, in: .standard), let event else { return }
-        Task {
-            let center = UNUserNotificationCenter.current()
-            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
-            let content = UNMutableNotificationContent()
-            content.title = "Claude switched logins"
-            content.body = "\(event.summary) · \(event.reason)"
-            content.sound = .default
-            try? await center.add(UNNotificationRequest(
-                identifier: "agentmeter.claude-switch.\(event.at)", content: content, trigger: nil))
-        }
     }
 
     private static func message(for source: AgentMeterPhoneSnapshotSource) -> String {

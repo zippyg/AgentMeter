@@ -6,6 +6,35 @@ enum AgentMeterBridgeRuntimeStore {
     private static let preferredPortKey = "agentMeterBridgePreferredPort"
     private static let ownerPIDKey = "agentMeterBridgeOwnerPID"
 
+    private static let pushDevicesKey = "agentmeter.bridge.pushDevices"
+    private static let pushDevicesLock = NSLock()
+
+    static func pushDevices(defaults: UserDefaults = .standard) -> [String: AgentMeterPushDevice] {
+        self.pushDevicesLock.withLock { self.loadPushDevices(defaults: defaults) }
+    }
+
+    static func updatePushDevices<Result>(
+        defaults: UserDefaults = .standard,
+        _ update: (inout [String: AgentMeterPushDevice]) -> Result)
+        -> Result
+    {
+        self.pushDevicesLock.withLock {
+            let previous = self.loadPushDevices(defaults: defaults)
+            var devices = previous
+            let result = update(&devices)
+            if devices != previous {
+                defaults.set(try? JSONEncoder().encode(devices), forKey: self.pushDevicesKey)
+            }
+            return result
+        }
+    }
+
+    private static func loadPushDevices(defaults: UserDefaults) -> [String: AgentMeterPushDevice] {
+        defaults.data(forKey: self.pushDevicesKey).flatMap {
+            try? JSONDecoder().decode([String: AgentMeterPushDevice].self, from: $0)
+        } ?? [:]
+    }
+
     static func save(port: UInt16, processID: pid_t = getpid(), defaults: UserDefaults = .standard) {
         if self.validPort(defaults.integer(forKey: self.preferredPortKey)) == nil {
             defaults.set(Int(self.preferredPort(defaults: defaults) ?? port), forKey: self.preferredPortKey)
