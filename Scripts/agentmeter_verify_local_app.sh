@@ -93,7 +93,16 @@ do
   expect_file "${RESOURCES}/${asset}"
 done
 
-expect_dir "${RESOURCES}/KeyboardShortcuts_KeyboardShortcuts.bundle"
+manifest="${RESOURCES}/AgentMeterResourceBundles.txt"
+expect_file "${manifest}"
+for required in AgentMeter_AgentMeter KeyboardShortcuts_KeyboardShortcuts Vortex_Vortex swift-crypto_Crypto; do
+  /usr/bin/grep -Fxq "${required}.bundle" "${manifest}" || fail "Missing resource lookup for ${required}.bundle"
+done
+while IFS= read -r bundle; do
+  [[ "${bundle}" =~ ^[a-zA-Z0-9_.-]+[.]bundle$ ]] || fail "Invalid resource bundle name: ${bundle}"
+  expect_dir "${RESOURCES}/${bundle}"
+  [[ ! -e "${APP_PATH}/${bundle}" ]] || fail "Resource bundle at app root: ${bundle}"
+done < "${manifest}"
 
 if /usr/bin/xattr -lr "${APP_PATH}" 2>/dev/null | /usr/bin/grep -E 'com\.apple\.(quarantine|metadata:kMDItemWhereFroms|metadata:kMDItemDownloadedDate)' >/dev/null; then
   fail "App bundle contains quarantine/download extended attributes; package must scrub xattrs before signing"

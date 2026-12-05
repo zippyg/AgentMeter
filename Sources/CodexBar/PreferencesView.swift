@@ -6,6 +6,7 @@ enum PreferencesTab: String, CaseIterable, Hashable {
     case general
     case providers
     case display
+    case phone
     case advanced
     case about
     case debug
@@ -19,6 +20,7 @@ enum PreferencesTab: String, CaseIterable, Hashable {
         case .general: L("tab_general")
         case .providers: L("tab_providers")
         case .display: L("tab_display")
+        case .phone: "iPhone"
         case .advanced: L("tab_advanced")
         case .about: L("tab_about")
         case .debug: L("tab_debug")
@@ -43,6 +45,7 @@ struct PreferencesView: View {
     let managedCodexAccountCoordinator: ManagedCodexAccountCoordinator
     let codexAccountPromotionCoordinator: CodexAccountPromotionCoordinator
     let runProviderLoginFlow: @MainActor (UsageProvider) async -> Void
+    let phoneActionController: @MainActor () -> StatusItemController?
     @Environment(\.colorScheme) private var colorScheme
     @State private var contentWidth: CGFloat = PreferencesTab.general.preferredWidth
     @State private var contentHeight: CGFloat = PreferencesTab.general.preferredHeight
@@ -54,7 +57,8 @@ struct PreferencesView: View {
         selection: PreferencesSelection,
         managedCodexAccountCoordinator: ManagedCodexAccountCoordinator = ManagedCodexAccountCoordinator(),
         codexAccountPromotionCoordinator: CodexAccountPromotionCoordinator? = nil,
-        runProviderLoginFlow: @escaping @MainActor (UsageProvider) async -> Void = { _ in })
+        runProviderLoginFlow: @escaping @MainActor (UsageProvider) async -> Void = { _ in },
+        phoneActionController: @escaping @MainActor () -> StatusItemController? = { nil })
     {
         self.settings = settings
         self.store = store
@@ -67,6 +71,7 @@ struct PreferencesView: View {
                 usageStore: store,
                 managedAccountCoordinator: managedCodexAccountCoordinator)
         self.runProviderLoginFlow = runProviderLoginFlow
+        self.phoneActionController = phoneActionController
     }
 
     var body: some View {
@@ -87,6 +92,10 @@ struct PreferencesView: View {
             DisplayPane(settings: self.settings, store: self.store)
                 .tabItem { Label(L("tab_display"), systemImage: "eye") }
                 .tag(PreferencesTab.display)
+
+            AgentMeterPhonePane(phoneActionController: self.phoneActionController)
+                .tabItem { Label("iPhone", systemImage: "iphone") }
+                .tag(PreferencesTab.phone)
 
             AdvancedPane(settings: self.settings)
                 .tabItem { Label(L("tab_advanced"), systemImage: "slider.horizontal.3") }
@@ -109,6 +118,12 @@ struct PreferencesView: View {
         .background {
             SettingsWindowAppearanceBridge(colorScheme: self.colorScheme)
                 .allowsHitTesting(false)
+        }
+        .sheet(item: self.$selection.phonePairingInvitation) { invitation in
+            AgentMeterPhonePairingSheet(invitation: invitation)
+                .onDisappear {
+                    AgentMeterBridgePairingCoordinator.shared.invalidateCode(sessionID: invitation.sessionID)
+                }
         }
         .onAppear {
             self.updateLayout(for: self.selection.tab, animate: false)

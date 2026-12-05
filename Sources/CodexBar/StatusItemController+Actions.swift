@@ -384,13 +384,14 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
         }
     }
 
-    @objc func copyPhoneSnapshotPath(_: NSMenuItem) {
+    @objc func copyPhoneSnapshotPath() {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(AgentMeterPhoneSnapshotStore.defaultURL().path, forType: .string)
     }
 
-    @objc func copyPhonePairingURL(_: NSMenuItem) {
+    @objc func startPhonePairing() {
+        guard self.preferencesSelection.phonePairingInvitation == nil else { return }
         guard let activePort = AgentMeterBridgeRuntimeStore.activePort() else {
             self.presentLoginAlert(
                 title: "iPhone bridge is not running",
@@ -409,23 +410,11 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
                 message: "AgentMeter could not create a secure pairing session.")
             return
         }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(invitation.url.absoluteString, forType: .string)
-        self.presentLoginAlert(
-            title: "Pair iPhone with AgentMeter",
-            message: """
-            The secure pairing link has been copied.
-
-            Open it on your iPhone, then enter this one-time code:
-
-            \(invitation.displayCode)
-
-            The code expires in 10 minutes. The link does not contain your bridge token.
-            """)
+        self.preferencesSelection.phonePairingInvitation = invitation
+        self.openSettings(tab: .phone)
     }
 
-    @objc func resetPhonePairings(_: NSMenuItem) {
+    @objc func resetPhonePairings() {
         let count = AgentMeterBridgeRuntimeStore.updatePushDevices { devices in
             devices.removeAll()
             return AgentMeterBridgeTokenStore.revokeAllDevices()
@@ -437,7 +426,7 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
                 : "Removed \(count) paired phone token\(count == 1 ? "" : "s").")
     }
 
-    @objc func exportPhoneSnapshot(_: NSMenuItem) {
+    @objc func exportPhoneSnapshot() {
         let sourceURL = AgentMeterPhoneSnapshotStore.defaultURL()
         guard FileManager.default.fileExists(atPath: sourceURL.path) else {
             self.presentLoginAlert(

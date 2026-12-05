@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VERIFIER="${ROOT}/Scripts/agentmeter_verify_local_app.sh"
-TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agentmeter-local-app-verifier.XXXXXX")
+TEMP_DIR=$(mktemp -d "${TMPDIR:?}/agentmeter-local-app-verifier.XXXXXX")
 
 make_fixture() {
   local app="$1"
@@ -11,7 +11,11 @@ make_fixture() {
   local macos="${contents}/MacOS"
   local resources="${contents}/Resources"
   local frameworks="${contents}/Frameworks"
-  mkdir -p "${macos}" "${frameworks}/Sparkle.framework" "${resources}/KeyboardShortcuts_KeyboardShortcuts.bundle"
+  mkdir -p "${macos}" "${frameworks}/Sparkle.framework" "${resources}"
+  for bundle in AgentMeter_AgentMeter KeyboardShortcuts_KeyboardShortcuts Vortex_Vortex swift-crypto_Crypto; do
+    mkdir "${resources}/${bundle}.bundle"
+    echo "${bundle}.bundle" >> "${resources}/AgentMeterResourceBundles.txt"
+  done
   touch "${macos}/AgentMeter"
   chmod +x "${macos}/AgentMeter"
   for asset in \
@@ -63,6 +67,15 @@ fi
 grep -Fq "codesign strict verification failed" "${TEMP_DIR}/unsigned.err"
 export AGENTMETER_SKIP_CODESIGN_VERIFY=1
 "${VERIFIER}" "${GOOD_APP}" >/dev/null
+
+WRONG_PATH_APP="${TEMP_DIR}/WrongResourcePath.app"
+make_fixture "${WRONG_PATH_APP}"
+mv "${WRONG_PATH_APP}/Contents/Resources/Vortex_Vortex.bundle" "${WRONG_PATH_APP}/"
+if "${VERIFIER}" "${WRONG_PATH_APP}" >"${TEMP_DIR}/wrong-path.out" 2>"${TEMP_DIR}/wrong-path.err"; then
+  echo "ERROR: Verifier accepted a resource bundle at the app root." >&2
+  exit 1
+fi
+grep -Fq "Contents/Resources/Vortex_Vortex.bundle" "${TEMP_DIR}/wrong-path.err"
 
 BAD_ID_APP="${TEMP_DIR}/BadIdentifier.app"
 make_fixture "${BAD_ID_APP}"
@@ -147,7 +160,7 @@ mv "${GUARD_REPO}/dirty" "${TEMP_DIR}/dirty"
 mkdir -p "${TEMP_DIR}/fake-bin"
 cat > "${TEMP_DIR}/fake-bin/swift" <<'SWIFT'
 #!/usr/bin/env bash
-[[ "$*" == "build --build-system native -c release --product AgentMeter" ]] || exit 2
+[[ "$*" == "build --build-system native -j 4 -c release --product AgentMeter" ]] || exit 2
 echo "fixture release build invoked" >&2
 exit 1
 SWIFT

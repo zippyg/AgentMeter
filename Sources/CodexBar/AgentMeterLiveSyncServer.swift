@@ -11,6 +11,10 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
     private let stateLock = NSLock()
     private let authorizer = AgentMeterBridgeRequestAuthorizer()
     private let pairingCoordinator: AgentMeterBridgePairingCoordinator
+    private let defaults: UserDefaults
+    private let credentials: any AgentMeterCredentialStoring
+    private let advertise: Bool
+    private let routeOverride: (lan: String?, tailscale: String?)?
     private var listener: NWListener?
     private var connections: [ObjectIdentifier: AgentMeterLiveSyncHTTPConnection] = [:]
     private var legacyToken: String?
@@ -19,12 +23,21 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
     init(
         fileURL: URL = AgentMeterPhoneSnapshotStore.defaultURL(),
         serviceName: String = AgentMeterBridgeTokenStore.serviceName(),
-        pairingCoordinator: AgentMeterBridgePairingCoordinator = .shared)
+        pairingCoordinator: AgentMeterBridgePairingCoordinator = .shared,
+        defaults: UserDefaults = .standard,
+        credentials: any AgentMeterCredentialStoring = AgentMeterKeychainCredentialStore(),
+        advertise: Bool = true,
+        routeOverride: (lan: String?, tailscale: String?)? = nil,
+        includeLiveDetails: Bool = true)
     {
         self.fileURL = fileURL
-        self.snapshotReader = AgentMeterLiveSnapshotReader(fileURL: fileURL)
+        self.snapshotReader = AgentMeterLiveSnapshotReader(fileURL: fileURL, includeLiveDetails: includeLiveDetails)
         self.serviceName = serviceName
         self.pairingCoordinator = pairingCoordinator
+        self.defaults = defaults
+        self.credentials = credentials
+        self.advertise = advertise
+        self.routeOverride = routeOverride
     }
 
     var pairingURL: URL? {
@@ -35,7 +48,8 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         self.stateLock.lock()
         let port = self.publishedPort
         self.stateLock.unlock()
-        let hosts = AgentMeterBridgeRuntimeStore.hosts()
+        guard let port else { return nil }
+        let hosts = self.routeOverride ?? AgentMeterBridgeRuntimeStore.hosts()
         return self.pairingCoordinator.createInvitation(
             serviceName: self.serviceName,
             directHost: hosts.lan,
@@ -74,7 +88,7 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         }
         self.legacyToken = token
 
-        let preferred = AgentMeterBridgeRuntimeStore.preferredPort()
+        let preferred = AgentMeterBridgeRuntimeStore.preferredPort(defaults: self.defaults)
         self.startListener(on: preferred.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any)
     }
 
@@ -83,7 +97,9 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
             let parameters = NWParameters.tcp
             parameters.allowLocalEndpointReuse = true
             let listener = try NWListener(using: parameters, on: port)
-            listener.service = NWListener.Service(name: self.serviceName, type: AgentMeterBridgeTokenStore.serviceType)
+            if self.advertise {
+                listener.service = NWListener.Service(name: self.serviceName, type: AgentMeterBridgeTokenStore.serviceType)
+            }
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self, let listener, self.listener === listener else { return }
                 self.handleListenerState(state, requestedPort: port)
@@ -106,16 +122,17 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         if let legacyToken {
             return legacyToken
         }
-        return AgentMeterBridgeTokenStore.loadOrCreate()
+        return AgentMeterBridgeTokenStore.loadOrCreate(store: self.credentials)
     }
 
     private func tokenForRequest(deviceID: String?) -> String? {
         if let deviceID,
            !deviceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
-            return AgentMeterBridgeTokenStore.tokenForRequest(deviceID: deviceID)
+            return AgentMeterBridgeTokenStore.tokenForRequest(
+                deviceID: deviceID, defaults: self.defaults, store: self.credentials)
         }
-        return AgentMeterBridgeTokenStore.loadOrCreate() ?? self.legacyToken
+        return AgentMeterBridgeTokenStore.loadOrCreate(store: self.credentials) ?? self.legacyToken
     }
 
     private func handleListenerState(_ state: NWListener.State, requestedPort: NWEndpoint.Port) {
@@ -126,7 +143,7 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
                 self.stateLock.lock()
                 self.publishedPort = port
                 self.stateLock.unlock()
-                AgentMeterBridgeRuntimeStore.save(port: port)
+                AgentMeterBridgeRuntimeStore.save(port: port, defaults: self.defaults)
             }
             self.logger.info(
                 "AgentMeter live bridge ready",
@@ -156,7 +173,7 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         self.publishedPort = nil
         self.stateLock.unlock()
         if let port {
-            AgentMeterBridgeRuntimeStore.clearOwned(port: port)
+            AgentMeterBridgeRuntimeStore.clearOwned(port: port, defaults: self.defaults)
         }
         self.listener?.cancel()
         self.listener = nil
@@ -171,6 +188,8 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
             tokenProvider: { [weak self] deviceID in self?.tokenForRequest(deviceID: deviceID) },
             authorizer: self.authorizer,
             pairingCoordinator: self.pairingCoordinator,
+            defaults: self.defaults,
+            credentials: self.credentials,
             onComplete: { [weak self] id in
                 self?.connections.removeValue(forKey: id)
             })
@@ -191,6 +210,8 @@ final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
     private let tokenProvider: @Sendable (String?) -> String?
     private let authorizer: AgentMeterBridgeRequestAuthorizer
     private let pairingCoordinator: AgentMeterBridgePairingCoordinator
+    private let defaults: UserDefaults
+    private let credentials: any AgentMeterCredentialStoring
     private let onComplete: @Sendable (ObjectIdentifier) -> Void
     private var buffer = Data()
     private var finished = false
@@ -203,6 +224,8 @@ final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
         tokenProvider: @escaping @Sendable (String?) -> String?,
         authorizer: AgentMeterBridgeRequestAuthorizer,
         pairingCoordinator: AgentMeterBridgePairingCoordinator,
+        defaults: UserDefaults = .standard,
+        credentials: any AgentMeterCredentialStoring = AgentMeterKeychainCredentialStore(),
         onComplete: @escaping @Sendable (ObjectIdentifier) -> Void)
     {
         self.connection = connection
@@ -212,6 +235,8 @@ final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
         self.tokenProvider = tokenProvider
         self.authorizer = authorizer
         self.pairingCoordinator = pairingCoordinator
+        self.defaults = defaults
+        self.credentials = credentials
         self.onComplete = onComplete
     }
 
@@ -268,7 +293,7 @@ final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
     }
 
     private func handleRequest(_ request: AgentMeterLiveSyncHTTPRequest, body: Data) {
-        if let response = self.pushTokenResponse(request: request, body: body) {
+        if let response = self.pushTokenResponse(request: request, body: body, defaults: self.defaults) {
             self.send(response)
             return
         }
@@ -279,6 +304,26 @@ final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
         switch request.path {
         case "/health":
             self.send(.json(["status": "ok", "service": "AgentMeter"]))
+        case "/pair/start":
+            guard let url = self.pairingCoordinator.startCodePairing() else {
+                self.send(.notFound("Start a new pairing code on the Mac"))
+                return
+            }
+            self.send(.json(["invitation": url.absoluteString]))
+        case "/pair/exchange":
+            guard let session = request.queryItems["session"],
+                  let share = request.queryItems["share"].flatMap(Data.init(agentMeterBase64URL:)),
+                  let remoteAddress = self.remoteAddress
+            else {
+                self.send(.badRequest("Invalid pairing exchange"))
+                return
+            }
+            switch self.pairingCoordinator.exchangeCodeShare(
+                sessionID: session, phoneShare: share, remoteAddress: remoteAddress)
+            {
+            case let .success(response): self.send(.json(response))
+            case let .failure(error): self.sendPairingResult(.failure(error))
+            }
         case "/pair/finish":
             self.sendPairingFinish(request: request)
         case "/snapshot":
@@ -324,19 +369,43 @@ final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
         }
     }
 
+    private var remoteAddress: Data? {
+        guard case let .hostPort(host, _) = self.connection.endpoint else { return nil }
+        switch host {
+        case let .ipv4(address):
+            return address.rawValue
+        case let .ipv6(address):
+            let bytes = address.rawValue
+            // IPv4-mapped IPv6 addresses share the same limit as native IPv4.
+            let mappedPrefix = Data(repeating: 0, count: 10) + Data([0xff, 0xff])
+            return bytes.starts(with: mappedPrefix) ? Data(bytes.suffix(4)) : bytes
+        default:
+            return nil
+        }
+    }
+
     private func sendPairingFinish(request: AgentMeterLiveSyncHTTPRequest) {
-        let result = self.pairingCoordinator.complete(
-            sessionID: request.queryItems["session"],
-            clientPublicKey: request.queryItems["clientKey"],
-            proof: request.queryItems["proof"])
+        guard let attempt = request.queryItems["attempt"],
+              let session = request.queryItems["session"], let proof = request.queryItems["proof"]
+        else {
+            self.send(.badRequest("Invalid pairing request"))
+            return
+        }
+        self.sendPairingResult(self.pairingCoordinator.finishCodePairing(
+            sessionID: session, attempt: attempt, proof: proof, defaults: self.defaults, store: self.credentials))
+    }
+
+    private func sendPairingResult(_ result: Result<Data, AgentMeterBridgePairingError>) {
         switch result {
         case let .success(data):
             self.send(.ok(data, contentType: "application/json; charset=utf-8"))
         case .failure(.invalidRequest):
             self.send(.badRequest("Invalid pairing request"))
         case .failure(.sessionNotFound), .failure(.sessionExpired):
-            self.send(.unauthorized("Pairing session expired"))
-        case .failure(.tooManyAttempts), .failure(.badProof):
+            self.send(.notFound("Start a new pairing code on the Mac"))
+        case .failure(.tooManyAttempts), .failure(.addressLimitReached):
+            self.send(.notFound("Start a new pairing code on the Mac"))
+        case .failure(.badProof):
             self.send(.unauthorized("Pairing code rejected"))
         case .failure(.keychainUnavailable), .failure(.encryptionFailed):
             self.send(.serverError("Pairing failed"))
@@ -469,12 +538,14 @@ final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
 final class AgentMeterLiveSnapshotReader: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.zain.agentmeter.live-sync.snapshot", qos: .utility)
     private let fileURL: URL
+    private let includeLiveDetails: Bool
     private let clock = ContinuousClock()
     private var count: LiveAgentCount?
     private var countExpiresAt: ContinuousClock.Instant?
 
-    init(fileURL: URL) {
+    init(fileURL: URL, includeLiveDetails: Bool = true) {
         self.fileURL = fileURL
+        self.includeLiveDetails = includeLiveDetails
     }
 
     func read(
@@ -494,6 +565,7 @@ final class AgentMeterLiveSnapshotReader: @unchecked Sendable {
                 return .serverError("Snapshot failed the AgentMeter secret scan")
             }
             var snapshot = try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: data)
+            guard self.includeLiveDetails else { return .ok(data, contentType: "application/json; charset=utf-8") }
             if self.countExpiresAt.map({ self.clock.now >= $0 }) ?? true {
                 self.count = LiveAgentCount.read()
                 self.countExpiresAt = self.clock.now + .seconds(2)

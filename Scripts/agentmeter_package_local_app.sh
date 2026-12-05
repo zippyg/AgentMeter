@@ -39,7 +39,12 @@ require_clean_tree() {
 require_clean_tree
 build_head="$(git -C "${ROOT_DIR}" rev-parse HEAD)"
 if [[ "${AGENTMETER_SKIP_RELEASE_BUILD:-0}" != "1" ]]; then
-  (cd "${ROOT_DIR}" && swift build --build-system native -c release --product AgentMeter) >&2
+  (
+    cd "${ROOT_DIR}"
+    export AGENTMETER_REAL_SWIFTC="$(xcrun --find swiftc)"
+    export SWIFT_EXEC="${ROOT_DIR}/Scripts/agentmeter_resource_swiftc.sh"
+    swift build --build-system native -j 4 -c release --product AgentMeter ${AGENTMETER_SWIFT_BUILD_FLAGS:-}
+  ) >&2
 fi
 require_clean_tree
 git_commit="$(git -C "${ROOT_DIR}" rev-parse --short HEAD)"
@@ -67,6 +72,24 @@ if [[ -n "${newer_sources}" ]]; then
   exit 1
 fi
 
+# Derive the resource list from the actual executable's link inputs.
+accessors=()
+while IFS= read -r object; do
+  [[ "${object}" == */resource_bundle_accessor.swift.o ]] || continue
+  accessor="$(dirname "${object}")/DerivedSources/resource_bundle_accessor.swift"
+  bundle="$(sed -n 's/.*let resourceBundle = .*appendingPathComponent("\([^"]*\.bundle\)").*/\1/p' "${accessor}")"
+  if [[ -z "${bundle}" || ! -d "${BUILD_DIR}/${bundle}" ]] ||
+    ! /usr/bin/grep -Fq 'let preferredBundle = resourceBundle ?? Bundle(path: mainPath)' "${accessor}"; then
+    echo "ERROR: Missing packaged resource lookup or bundle for ${accessor}. Run the package build." >&2
+    exit 1
+  fi
+  accessors+=("${bundle}")
+done < "${BUILD_DIR}/AgentMeter.product/Objects.LinkFileList"
+if [[ "${#accessors[@]}" -eq 0 ]]; then
+  echo "ERROR: The AgentMeter build did not link any resource accessors." >&2
+  exit 1
+fi
+
 mkdir -p "${ARTIFACT_DIR}"
 stamp="$(date -u +"%Y%m%d-%H%M%SZ")"
 app="${ARTIFACT_DIR}/AgentMeter-${BUILD_CONFIGURATION}-${stamp}.app"
@@ -87,16 +110,10 @@ cp -R "${sparkle}" "${frameworks}/Sparkle.framework"
 install_name_tool -add_rpath "@executable_path/../Frameworks" "${macos}/AgentMeter"
 cp -R "${resources}/." "${app_resources}/"
 
-for bundle in \
-  "${BUILD_DIR}/AgentMeter_AgentMeter.bundle" \
-  "${BUILD_DIR}/KeyboardShortcuts_KeyboardShortcuts.bundle" \
-  "${BUILD_DIR}/Vortex_Vortex.bundle" \
-  "${BUILD_DIR}/swift-crypto_Crypto.bundle"
-do
-  if [[ -d "${bundle}" ]]; then
-    cp -R "${bundle}" "${app_resources}/"
-  fi
+for bundle in "${accessors[@]}"; do
+  cp -R "${BUILD_DIR}/${bundle}" "${app_resources}/"
 done
+printf '%s\n' "${accessors[@]}" > "${app_resources}/AgentMeterResourceBundles.txt"
 
 if ! /bin/chmod -R u+rwX "${app}"; then
   echo "ERROR: Failed to normalize permissions in ${app}" >&2
@@ -161,10 +178,6 @@ do
     exit 1
   fi
 done
-if [[ ! -d "${app_resources}/KeyboardShortcuts_KeyboardShortcuts.bundle" ]]; then
-  echo "ERROR: Missing KeyboardShortcuts resource bundle in ${app_resources}" >&2
-  exit 1
-fi
 
 codesign_identity="${AGENTMETER_CODESIGN_IDENTITY:-}"
 if [[ -z "${codesign_identity}" ]]; then

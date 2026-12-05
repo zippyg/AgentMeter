@@ -382,6 +382,10 @@ public enum AgentMeterBridgeTokenStore {
         return token
     }
 
+    package static func pairedDeviceCount(defaults: UserDefaults = .standard) -> Int {
+        self.pairedDeviceIDs(defaults: defaults).count
+    }
+
     @discardableResult
     public static func revokeAllDevices(
         defaults: UserDefaults = .standard,

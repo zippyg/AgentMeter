@@ -1,20 +1,26 @@
 import Foundation
+import Network
+import Observation
 import WidgetKit
 
 @MainActor
-final class AgentMeterSnapshotModel: ObservableObject {
-    @Published private(set) var snapshot: AgentMeterPhoneSnapshot
-    @Published private(set) var sourceMessage: String
-    @Published private(set) var bridgeMessage: String
-    @Published private(set) var pendingPairingInvitation: AgentMeterBridgePairingInvitation?
-    @Published private(set) var isCompletingPairing = false
-    @Published private(set) var bridgeStatus = AgentMeterBridgeStatus()
+@Observable
+final class AgentMeterSnapshotModel {
+    private(set) var snapshot: AgentMeterPhoneSnapshot
+    private(set) var sourceMessage: String
+    private(set) var bridgeMessage: String
+    private(set) var pendingPairingInvitation: AgentMeterBridgePairingInvitation?
+    private(set) var pairingEndpoint: NWEndpoint?
+    private(set) var pairingMacName: String?
+    private(set) var pairingError: String?
+    private(set) var isCompletingPairing = false
+    private(set) var bridgeStatus = AgentMeterBridgeStatus()
 
     private let fileURL: URL
     private let loadPairing: () -> AgentMeterBridgePairing?
     private let bridgeClient = AgentMeterBridgeClient()
     private var bridgeTask: Task<Void, Never>?
-    private var isForeground = false
+    private(set) var isForeground = false
     private var lastWidgetReloadAt: Date?
 
     init(
@@ -48,8 +54,10 @@ final class AgentMeterSnapshotModel: ObservableObject {
     func refreshFromBridgeOrCache() {
         guard self.isForeground else { return }
         let result = AgentMeterPhoneSnapshotStore.loadOrSample(fileURL: self.fileURL)
-        self.snapshot = result.snapshot
-        self.sourceMessage = Self.message(for: result.source)
+        if self.snapshot != result.snapshot {
+            self.snapshot = result.snapshot
+            self.sourceMessage = Self.message(for: result.source)
+        }
         self.restartBridgeSync()
     }
 
@@ -73,8 +81,9 @@ final class AgentMeterSnapshotModel: ObservableObject {
     @discardableResult
     func handlePairingURL(_ url: URL) -> Bool {
         if let invitation = AgentMeterBridgePairingInvitation(url: url) {
+            guard !self.isCompletingPairing else { return true }
+            self.cancelPendingPairing()
             self.pendingPairingInvitation = invitation
-            self.bridgeMessage = "Enter Mac pairing code"
             return true
         }
         guard let pairing = AgentMeterBridgePairing(url: url) else { return false }
@@ -90,32 +99,53 @@ final class AgentMeterSnapshotModel: ObservableObject {
         }
     }
 
+    func nearbyMacs() -> AsyncStream<[AgentMeterBridgeClient.NearbyMac]> {
+        self.bridgeClient.nearbyMacs()
+    }
+
+    func selectMac(name: String, endpoint: NWEndpoint) {
+        guard !self.isCompletingPairing else { return }
+        self.cancelPendingPairing()
+        self.pairingMacName = name
+        self.pairingEndpoint = endpoint
+    }
+
     func cancelPendingPairing() {
+        guard !self.isCompletingPairing else { return }
         self.pendingPairingInvitation = nil
-        if self.loadPairing() == nil {
-            self.bridgeMessage = "Mac bridge not paired"
-        }
+        self.pairingEndpoint = nil
+        self.pairingMacName = nil
+        self.pairingError = nil
     }
 
     func completePendingPairing(code: String) {
-        guard let invitation = self.pendingPairingInvitation,
-              !self.isCompletingPairing
-        else {
-            return
-        }
+        let invitation = self.pendingPairingInvitation
+        let endpoint = self.pairingEndpoint
+        guard invitation != nil || endpoint != nil, !self.isCompletingPairing else { return }
         self.isCompletingPairing = true
-        self.bridgeMessage = "Pairing \(invitation.serviceName)"
+        self.pairingError = nil
         Task { @MainActor in
-            defer { self.isCompletingPairing = false }
             do {
-                let pairing = try await self.bridgeClient.completePairing(invitation: invitation, code: code)
-                try AgentMeterBridgePairingStore.save(pairing)
-                self.pendingPairingInvitation = nil
+                let pairing: AgentMeterBridgePairing
+                if let invitation {
+                    pairing = try await self.bridgeClient.completePairing(invitation: invitation, code: code)
+                } else {
+                    guard let endpoint else { return }
+                    pairing = try await self.bridgeClient.completeCodePairing(endpoint: endpoint, code: code)
+                }
+                do {
+                    try AgentMeterBridgePairingStore.save(pairing)
+                } catch {
+                    throw AgentMeterBridgeError.pairingDidNotFinish
+                }
+                self.isCompletingPairing = false
+                self.cancelPendingPairing()
                 self.bridgeMessage = "Paired to \(pairing.serviceName)"
                 self.bridgeStatus = .init()
                 self.restartBridgeSync()
             } catch {
-                self.bridgeMessage = Self.bridgeMessage(for: error)
+                self.isCompletingPairing = false
+                self.pairingError = error.localizedDescription
             }
         }
     }
@@ -150,9 +180,10 @@ final class AgentMeterSnapshotModel: ObservableObject {
             }
             let now = Date()
             self.bridgeStatus.received(at: now)
-            self.sourceMessage = "Mac bridge live"
-            AgentMeterBridgePairingStore.remember(route)
-            self.bridgeMessage = "Live from \(pairing.serviceName) · \(route.title)"
+            if self.sourceMessage != "Mac bridge live" { self.sourceMessage = "Mac bridge live" }
+            if AgentMeterBridgePairingStore.lastRoute() != route { AgentMeterBridgePairingStore.remember(route) }
+            let liveMessage = "Live from \(pairing.serviceName) · \(route.title)"
+            if self.bridgeMessage != liveMessage { self.bridgeMessage = liveMessage }
             // The widget reads the latest cached poll on its own timeline.
             if self.lastWidgetReloadAt.map({ now.timeIntervalSince($0) >= 15 * 60 }) ?? true {
                 self.lastWidgetReloadAt = now
@@ -212,8 +243,8 @@ final class AgentMeterSnapshotModel: ObservableObject {
             return "Snapshot rejected"
         case .keychainUnavailable:
             return "Keychain unavailable"
-        case .pairingCodeMismatch:
-            return "Pairing code rejected"
+        case .pairingCodeMismatch, .pairingUnavailable, .pairingDidNotFinish:
+            return bridgeError.localizedDescription
         }
     }
 }

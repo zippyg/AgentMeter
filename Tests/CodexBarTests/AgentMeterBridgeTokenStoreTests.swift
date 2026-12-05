@@ -54,11 +54,13 @@ struct AgentMeterBridgeTokenStoreTests {
         let first = try #require(AgentMeterBridgeTokenStore.createDeviceSecret(defaults: defaults, store: store))
         let second = try #require(AgentMeterBridgeTokenStore.createDeviceSecret(defaults: defaults, store: store))
 
+        #expect(AgentMeterBridgeTokenStore.pairedDeviceCount(defaults: defaults) == 2)
         #expect(AgentMeterBridgeTokenStore.tokenForRequest(
             deviceID: first.deviceID,
             defaults: defaults,
             store: store) == first.token)
         #expect(AgentMeterBridgeTokenStore.revokeAllDevices(defaults: defaults, store: store) == 3)
+        #expect(AgentMeterBridgeTokenStore.pairedDeviceCount(defaults: defaults) == 0)
         #expect(AgentMeterBridgeTokenStore.tokenForRequest(
             deviceID: first.deviceID,
             defaults: defaults,

@@ -1,3 +1,6 @@
+import AppKit
+import CodexBarCore
+import CoreImage.CIFilterBuiltins
 import KeyboardShortcuts
 import SwiftUI
 
@@ -101,11 +104,6 @@ struct AdvancedPane: View {
 
                 Divider()
 
-                #if canImport(CryptoKit)
-                AgentMeterPhoneAlertsSettings()
-                Divider()
-                #endif
-
                 SettingsSection(
                     title: L("section_keychain_access"),
                     caption: L("keychain_access_caption"))
@@ -120,6 +118,101 @@ struct AdvancedPane: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
+    }
+}
+
+@MainActor
+struct AgentMeterPhonePane: View {
+    let phoneActionController: @MainActor () -> StatusItemController?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                SettingsSection(title: "iPhone") {
+                    TimelineView(.periodic(from: .now, by: 2)) { _ in
+                        let count = AgentMeterBridgeTokenStore.pairedDeviceCount()
+                        Text("\(count) paired \(count == 1 ? "phone" : "phones")")
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button("Pair iPhone") { self.phoneActionController()?.startPhonePairing() }
+                        Button("Reset Paired Phones") { self.phoneActionController()?.resetPhonePairings() }
+                    }
+                    HStack {
+                        Button(L("Export Snapshot...")) { self.phoneActionController()?.exportPhoneSnapshot() }
+                        Button(L("Copy Snapshot Path")) { self.phoneActionController()?.copyPhoneSnapshotPath() }
+                    }
+                }
+
+                Divider()
+
+                #if canImport(CryptoKit)
+                AgentMeterPhoneAlertsSettings()
+                #endif
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+    }
+}
+
+struct AgentMeterPhonePairingSheet: View {
+    let invitation: AgentMeterBridgePairingInvitation
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Pair iPhone with AgentMeter").font(.headline)
+            Text("On your iPhone, tap Pair with Mac, select this Mac, and enter this code.")
+                .foregroundStyle(.secondary)
+            Text(self.invitation.code)
+                .font(.system(size: 44, weight: .semibold, design: .monospaced))
+                .textSelection(.enabled)
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                if AgentMeterBridgePairingCoordinator.shared.isCodeUsedUp(sessionID: self.invitation.sessionID) {
+                    Text("This code was used up. Make a new one.")
+                } else {
+                    Text("Expires in 5 minutes. Each device gets 2 tries. Close this window to get a new code.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let port = self.invitation.directPort {
+                ForEach([self.invitation.directHost, self.invitation.tailscaleHost].compactMap { $0 }, id: \.self) { host in
+                    Text("\(host):\(port)").font(.footnote.monospaced()).textSelection(.enabled)
+                }
+            }
+            DisclosureGroup("Pair by link or QR code") {
+                if let qrImage = Self.qrImage(for: self.invitation.url) {
+                    Image(decorative: qrImage, scale: 1)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 200, height: 200)
+                        .padding(12)
+                        .background(.white)
+                        .accessibilityLabel("iPhone pairing QR code")
+                }
+            }
+            HStack {
+                Button(self.copied ? "Link Copied" : "Copy Link") {
+                    NSPasteboard.general.clearContents()
+                    self.copied = NSPasteboard.general.setString(self.invitation.url.absoluteString, forType: .string)
+                }
+                Spacer()
+                Button("Done") { self.dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 480)
+    }
+
+    private static func qrImage(for url: URL) -> CGImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(url.absoluteString.utf8)
+        guard let output = filter.outputImage else { return nil }
+        return CIContext().createCGImage(output, from: output.extent)
     }
 }
 

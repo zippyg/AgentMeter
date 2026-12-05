@@ -60,6 +60,10 @@ extension StatusItemController {
                 self?.usagePoolPanel?.performClose(nil)
                 self?.showSettingsGeneral()
             },
+            pairPhone: { [weak self] in
+                self?.usagePoolPanel?.performClose(nil)
+                self?.startPhonePairing()
+            },
             privacyChanged: { [weak self] in self?.settings.hidePersonalInfo = $0 },
             readLiveAgents: SettingsStore.isRunningTests ? nil : LiveAgentCount.read)
         let host = UsagePoolKeyView(rootView: root)

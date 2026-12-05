@@ -156,8 +156,9 @@ directly, add the flag yourself.
 1. Open `AgentMeteriOS/AgentMeteriOS.xcodeproj` in Xcode.
 2. Sign with the configured Sainty Hird team, or use your own team and identifiers for a fork.
 3. Build the `AgentMeteriOS` scheme to your iPhone.
-4. On the Mac, open AgentMeter and choose the iPhone snapshot/pairing action.
-5. Open the pairing link or QR on the phone.
+4. On the Mac, open **Settings > iPhone > Pair iPhone**, or choose **Pair iPhone** from the menu bar panel.
+5. On the iPhone, tap **Pair with Mac**, choose the Mac, and enter the six-digit code. The code expires after five minutes or five attempts.
+6. If the Mac does not appear, use the address and port shown on the Mac. The Mac also offers a link and QR code for opening the pairing form.
 
 The phone stores a per-device token in the iOS Keychain and tries Bonjour and the Mac's LAN address first. macOS may ask for Local Network access on first use.
 
@@ -165,7 +166,7 @@ For access away from home, connect the Mac and iPhone to the same Tailscale tail
 
 ## Phone alerts and TestFlight
 
-On the Mac, open Settings > Advanced > Phone alerts and add the Apple APNs `.p8` key with access
+On the Mac, open Settings > iPhone > Phone alerts and add the Apple APNs `.p8` key with access
 to `com.saintyhird.agentmeter` in the environments you use. AgentMeter saves it in Keychain. Open
 the paired iPhone app and allow notifications. Once the Mac shows a registered phone, use
 **Send test alert**. Registration needs the bridge once. After that, the Mac sends alerts
@@ -201,8 +202,8 @@ make release
 ./Scripts/agentmeter_verify_local_app.sh .agentmeter-artifacts/AgentMeter-*.app
 ```
 
-The package script wraps the existing release binary. If you call it directly after changing
-Swift code, run `swift build --build-system native -c release --product AgentMeter` first.
+The package script builds the release binary with resource lookup configured for a signed app.
+Run `./Scripts/agentmeter_package_local_app.sh` directly to build and package a local copy.
 
 ## Several Claude accounts
 
