@@ -50,6 +50,7 @@ final class UsagePoolPresentation {
     private(set) var accounts: [UsagePoolForecast.Account] = []
     private(set) var currentClaudeMode: ClaudeMode?
     private var claudeCardOrder: [String] = []
+    private var claudeCardSeats: Set<Int> = []
     private var codexSnapshot: UsageSnapshot?
     private var codexInputs: [CodexAccountUsageSnapshot] = []
     private(set) var codexAccounts: [UsagePoolForecast.Account] = []
@@ -228,7 +229,7 @@ final class UsagePoolPresentation {
         struct Notice: Decodable {
             let kind: String
             let account: Int
-            let suggestedAccount: Int
+            let suggestedAccount: Int?
         }
 
         struct Switch: Decodable {
@@ -261,9 +262,9 @@ final class UsagePoolPresentation {
         var resets: [String: [String: TimeInterval?]?]?
 
         var schema: Int?
-        var workSeats: [WorkSeat]?
+        @LossyList var workSeats: [WorkSeat]?
         var nextSeat: Int?
-        var notices: [Notice]?
+        @LossyList var notices: [Notice]?
 
         static func load(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Self? {
             let path = home.appendingPathComponent(".claude-swap-backup/umbrella-mode.json")
@@ -358,6 +359,12 @@ final class UsagePoolPresentation {
             let cards = self.legacyClaudeCardRows.map { ClaudeAccountCard(row: $0, tint: .clear, now: now) }
             let ordered = [ClaudeAccountCard.Group.usable, .usedUp, .unreadable].flatMap { group in
                 cards.filter { $0.group == group }.map(\.row.id)
+            }
+            // Re-seed when the seated logins change, for example after a seat moves in the admin console.
+            let seats = Set(self.currentClaudeMode?.workSeats?.map(\.account) ?? [])
+            if seats != self.claudeCardSeats {
+                self.claudeCardSeats = seats
+                self.claudeCardOrder = []
             }
             self.claudeCardOrder = self.claudeCardOrder.filter(ordered.contains)
             self.claudeCardOrder += ordered.filter { !self.claudeCardOrder.contains($0) }
@@ -519,5 +526,38 @@ final class UsagePoolPresentation {
     func name(_ account: UsagePoolForecast.Account, index: Int) -> String {
         let accounts = self.codexAccounts.contains { $0.id == account.id } ? self.codexAccounts : self.accounts
         return self.hideNames ? "Login \((accounts.firstIndex { $0.id == account.id } ?? index) + 1)" : Self.displayName(account.displayName, index: index)
+    }
+}
+
+/// Decodes an optional array element by element, dropping elements that fail,
+/// so one unexpected value from the switcher cannot empty the whole mode file.
+@propertyWrapper
+struct LossyList<Element: Decodable>: Decodable {
+    var wrappedValue: [Element]?
+
+    init(wrappedValue: [Element]?) { self.wrappedValue = wrappedValue }
+
+    init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if single.decodeNil() { self.wrappedValue = nil; return }
+        var container = try decoder.unkeyedContainer()
+        var elements: [Element] = []
+        while !container.isAtEnd {
+            if let element = try? container.decode(Element.self) {
+                elements.append(element)
+            } else {
+                _ = try? container.decode(Skip.self)
+            }
+        }
+        self.wrappedValue = elements
+    }
+
+    private struct Skip: Decodable {}
+}
+
+extension KeyedDecodingContainer {
+    func decode<Element>(_ type: LossyList<Element>.Type, forKey key: Key) throws -> LossyList<Element> {
+        guard let list = try? self.decodeIfPresent(type, forKey: key) else { return .init(wrappedValue: nil) }
+        return list
     }
 }

@@ -461,4 +461,33 @@ struct PoolAlertPlannerTests {
         #expect(mode.lastSwitch?.personalWeekly == 20)
         #expect(self.evaluate(mode).posts.first?.body == "work-5 about to run out (5h at 98%). Back on work at 13:30.")
     }
+
+    @Test
+    func modeDecodingSurvivesNullSuggestionAndUnknownSeatValues() throws {
+        let json = """
+        {
+          "mode": "work", "active_account": 3, "work_account": 3,
+          "next_reset_at": null, "updated_at": 1796032800, "decision": "stay",
+          "last_switch": null, "last_failure": null, "resets": null, "schema": 2,
+          "work_seats": [
+            {"account": 3, "label": "work-2", "role": "active", "five_hour": 2, "weekly": 0,
+             "resets": {"fiveHour": 1796050000, "sevenDay": 1796600000}, "reading_age_seconds": 30, "back_at": null},
+            {"account": 2, "label": "work-1", "role": "standby", "five_hour": 98, "weekly": 64,
+             "resets": null, "reading_age_seconds": 30, "back_at": null}
+          ],
+          "next_seat": null,
+          "notices": [
+            {"kind": "weekly-spent", "account": 2, "suggested_account": null},
+            {"kind": "something-new", "detail": "x"}
+          ]
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let mode = try decoder.decode(Mode.self, from: Data(json.utf8))
+        #expect(mode.activeAccount == 3)
+        #expect(mode.workSeats?.map(\.account) == [3])
+        #expect(mode.notices?.count == 1)
+        #expect(mode.notices?.first?.suggestedAccount == nil)
+    }
 }

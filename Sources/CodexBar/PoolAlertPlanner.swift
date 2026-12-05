@@ -128,7 +128,8 @@ struct PoolAlertPlanner {
                     let seat = mode.workSeats?.first { $0.account == event.from }
                     let reset = seat?.backAt ?? (window == "sevenDay" ? seat?.resets?.sevenDay : seat?.resets?.fiveHour)
                     let time = reset.map { self.time(Date(timeIntervalSince1970: $0)) }
-                    let allowance = window == "sevenDay" ? "weekly allowance" : "5 hours"
+                    let weekly = window == "sevenDay" || (seat?.weekly ?? 0) >= 95
+                    let allowance = weekly ? "weekly allowance" : "5 hours"
                     let back = time.map { " Back at \($0)." } ?? ""
                     self.post(
                         .init(id: id, provider: .claude, title: "Claude on \(to)",
@@ -178,7 +179,8 @@ struct PoolAlertPlanner {
                   reset > self.now.timeIntervalSince1970 else { continue }
             let id = "claude-weekly-spent-\(slot)-\(Self.timestamp(reset))"
             guard !plan.receipts.seen.contains(id) else { continue }
-            let body = "\(name(slot)) used its weekly allowance. Move its seat to \(name(notice.suggestedAccount)) (fresh)."
+            let move = notice.suggestedAccount.map { " Move its seat to \(name($0)) (fresh)." } ?? " No spare login to move its seat to."
+            let body = "\(name(slot)) used its weekly allowance." + move
             if self.post(.init(id: id, provider: .claude, title: "Move a work seat", body: body,
                                level: .active), in: &plan)
             {
