@@ -63,6 +63,7 @@ targets:
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: C8596ZA4MH
         PRODUCT_BUNDLE_IDENTIFIER: com.saintyhird.agentmeter
+        AGENTMETER_APP_STORE_PROFILE: "AgentMeter App Store"
         PRODUCT_NAME: AgentMeter
         PROVISIONING_PROFILE_SPECIFIER: ""
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -99,6 +100,7 @@ targets:
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: C8596ZA4MH
         PRODUCT_BUNDLE_IDENTIFIER: com.saintyhird.agentmeter.widget
+        AGENTMETER_APP_STORE_PROFILE: "AgentMeter Widget App Store"
         PRODUCT_NAME: AgentMeterWidget
         PROVISIONING_PROFILE_SPECIFIER: ""
         TARGETED_DEVICE_FAMILY: "1,2"

@@ -437,6 +437,7 @@
 		4C58BC4F60BF4651D5A57C9F /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				AGENTMETER_APP_STORE_PROFILE = "AgentMeter App Store";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = AgentMeteriOS/AgentMeteriOS.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
@@ -533,6 +534,7 @@
 		9BEF669CC98C4D09C5ED150F /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				AGENTMETER_APP_STORE_PROFILE = "AgentMeter Widget App Store";
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = AgentMeterWidget/AgentMeterWidget.entitlements;
@@ -621,6 +623,7 @@
 		BA1E54455240E036E2B80C20 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				AGENTMETER_APP_STORE_PROFILE = "AgentMeter Widget App Store";
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = AgentMeterWidget/AgentMeterWidget.entitlements;
@@ -662,6 +665,7 @@
 		F8BD6EFEE8519E3F2814EB8C /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				AGENTMETER_APP_STORE_PROFILE = "AgentMeter App Store";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = AgentMeteriOS/AgentMeteriOS.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
