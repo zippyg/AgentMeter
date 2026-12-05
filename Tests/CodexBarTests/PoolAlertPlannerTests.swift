@@ -328,6 +328,113 @@ struct PoolAlertPlannerTests {
         #expect(plan.receipts.seen.last == "300")
     }
 
+    private func twoSeatMode() throws -> Mode {
+        let json = """
+        {
+          "schema": 2, "mode": "work", "active_account": 3, "work_account": 3,
+          "updated_at": 1796032800, "next_seat": null,
+          "work_seats": [
+            {"account": 2, "role": "spent", "five_hour": 100, "weekly": 57,
+             "resets": {"fiveHour": 1796049000, "sevenDay": 1796205600},
+             "reading_age_seconds": 120, "back_at": 1796049000},
+            {"account": 3, "role": "active", "five_hour": null, "weekly": 10,
+             "resets": {"fiveHour": null, "sevenDay": 1796551200},
+             "reading_age_seconds": 30, "back_at": null}
+          ],
+          "last_switch": {"at": 1796032800, "decision": "work-handoff", "from": 2, "to": 3,
+                          "windows": ["fiveHour"], "trigger": "limit"},
+          "notices": [{"kind": "weekly-spent", "account": 2, "suggested_account": 4}]
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(Mode.self, from: Data(json.utf8))
+    }
+
+    private var seatLogins: [Planner.Login] {
+        [self.personal, .init(id: "claude:cswap:2", name: "work-1"),
+         .init(id: "claude:cswap:3", name: "work-2"), .init(id: "claude:cswap:4", name: "work-3")]
+    }
+
+    @Test func decodesTwoSeatModeAndPassiveHandoff() throws {
+        var mode = try self.twoSeatMode()
+        #expect(mode.schema == 2)
+        #expect(mode.workAccount == 3)
+        #expect(mode.nextSeat == nil)
+        #expect(mode.workSeats?.map(\.role) == [.spent, .active])
+        #expect(mode.workSeats?.first?.fiveHour == 100)
+        #expect(mode.workSeats?.first?.weekly == 57)
+        #expect(mode.workSeats?.first?.resets?.fiveHour == 1_796_049_000)
+        #expect(mode.workSeats?.first?.resets?.sevenDay == 1_796_205_600)
+        #expect(mode.workSeats?.first?.readingAgeSeconds == 120)
+        #expect(mode.workSeats?.first?.backAt == 1_796_049_000)
+        #expect(mode.workSeats?.last?.resets?.fiveHour == nil)
+        #expect(mode.workSeats?.last?.backAt == nil)
+        #expect(mode.notices?.first?.suggestedAccount == 4)
+        mode.notices = nil
+        let plan = self.evaluate(mode, claude: self.seatLogins)
+        #expect(plan.posts == [
+            .init(id: "claude-switch-1796032800", provider: .claude, title: "Claude on work-2",
+                  body: "work-1 used its 5 hours. Back at 14:30.", level: .passive),
+        ])
+        #expect(self.evaluate(mode, claude: self.seatLogins, receipts: plan.receipts).posts.isEmpty)
+    }
+
+    @Test func bothSpentOverflowAndReturnUseExistingReceipts() throws {
+        let first = try self.twoSeatMode()
+        let seat = try #require(first.workSeats?.first)
+        let reset = self.hours(4.5).timeIntervalSince1970
+        var away = Mode(mode: "overflow", activeAccount: 1, workAccount: 2, nextResetAt: reset,
+                        updatedAt: self.now.timeIntervalSince1970,
+                        lastSwitch: self.switched(from: 3, to: 1))
+        away.workSeats = [seat, .init(account: 3, role: .spent, fiveHour: 100, weekly: 10,
+                                     resets: nil, readingAgeSeconds: 60, backAt: reset + 1800)]
+        let overflow = self.evaluate(away, claude: self.seatLogins)
+        #expect(overflow.posts == [
+            .init(id: "claude-switch-1796032800", provider: .claude, title: "Claude moved to Personal",
+                  body: "Both work seats used their 5 hours. Back on work at 14:30.", level: .active),
+        ])
+        #expect(self.evaluate(away, claude: self.seatLogins, receipts: overflow.receipts).posts.isEmpty)
+        let back = self.mode(self.switched("return-to-work", at: 300, from: 1, to: 2), active: 2)
+        let returned = self.evaluate(back, claude: self.seatLogins, now: self.now.addingTimeInterval(300),
+                                     receipts: overflow.receipts)
+        #expect(returned.removals == overflow.posts.map(\.id))
+        #expect(returned.posts == [
+            .init(id: "claude-switch-1796033100", provider: .claude, title: "Claude back on work-1",
+                  body: "5h window reset. Personal used 14% while covering.", level: .passive),
+        ])
+        #expect(self.evaluate(back, claude: self.seatLogins, receipts: returned.receipts).posts.isEmpty)
+    }
+
+    @Test func weeklySpentIsOncePerSeatAndWeeklyWindowAndRespectsDailyCap() throws {
+        var mode = try self.twoSeatMode()
+        mode.lastSwitch = nil
+        let notice = try #require(mode.notices?.first)
+        mode.notices = [notice, notice]
+        let first = self.evaluate(mode, claude: self.seatLogins, first: true)
+        #expect(first.posts == [
+            .init(id: "claude-weekly-spent-2-1796205600", provider: .claude, title: "Move a work seat",
+                  body: "work-1 used its weekly allowance. Move its seat to work-3 (fresh).", level: .active),
+        ])
+        let restored = try JSONDecoder().decode(Planner.Receipts.self, from: JSONEncoder().encode(first.receipts))
+        mode.notices = [.init(kind: "weekly-spent", account: 2, suggestedAccount: 3)]
+        #expect(self.evaluate(mode, claude: self.seatLogins, receipts: restored).posts.isEmpty)
+        mode.notices?.append(.init(kind: "weekly-spent", account: 3, suggestedAccount: 4))
+        let other = self.evaluate(mode, claude: self.seatLogins, receipts: restored)
+        #expect(other.posts.map(\.id) == ["claude-weekly-spent-3-1796551200"])
+
+        var capped = restored
+        capped.dailyCount = 8
+        #expect(self.evaluate(mode, claude: self.seatLogins, receipts: capped).posts.isEmpty)
+        #expect(self.evaluate(mode, claude: self.seatLogins, enabled: false).posts.isEmpty)
+
+        let next = self.hours(9 * 24).timeIntervalSince1970
+        mode.workSeats = [.init(account: 2, role: .spent, fiveHour: nil, weekly: 100,
+                                resets: .init(fiveHour: nil, sevenDay: next), readingAgeSeconds: 30, backAt: next)]
+        #expect(self.evaluate(mode, claude: self.seatLogins, now: self.hours(7 * 24),
+                              receipts: other.receipts).posts.map(\.title) == ["Move a work seat"])
+    }
+
     @Test
     func modeDecodingPreservesSnakeCaseNullsAndWindowKeys() throws {
         let json = """
@@ -345,6 +452,10 @@ struct PoolAlertPlannerTests {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let mode = try decoder.decode(Mode.self, from: Data(json.utf8))
+        #expect(mode.schema == nil)
+        #expect(mode.workSeats == nil)
+        #expect(mode.nextSeat == nil)
+        #expect(mode.notices == nil)
         #expect(mode.decision == "stay")
         #expect(mode.lastFailure == nil)
         #expect(mode.lastSwitch?.personalWeekly == 20)
