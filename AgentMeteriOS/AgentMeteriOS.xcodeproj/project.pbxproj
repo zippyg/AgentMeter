@@ -7,6 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		7BF9D724F6614AED9B844004 /* AgentMeterSnapshotModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5401A380E7D4BF26EA5C60FD /* AgentMeterSnapshotModel.swift */; };
+		7BF9D724F6614AED9B844003 /* AgentMeterPhoneLiveDetails.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BF9D724F6614AED9B844000 /* AgentMeterPhoneLiveDetails.swift */; };
+		7BF9D724F6614AED9B844002 /* AgentMeterPhoneLiveDetails.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BF9D724F6614AED9B844000 /* AgentMeterPhoneLiveDetails.swift */; };
+		7BF9D724F6614AED9B844001 /* AgentMeterPhoneLiveDetails.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BF9D724F6614AED9B844000 /* AgentMeterPhoneLiveDetails.swift */; };
 		08E3367EB3249A6881D19A2F /* AgentMeterDailyUsageChart.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DE63405BEB2CA502E148DC5 /* AgentMeterDailyUsageChart.swift */; };
 		0B2AA46A30021734052ED2E8 /* AgentMeterActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBE6B38C48FF9AC9F442B415 /* AgentMeterActivityAttributes.swift */; };
 		0D1D70ACEE170F1EA4864F23 /* AgentMeterProviderAssets.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDA1C1AA40355FBC5C41C747 /* AgentMeterProviderAssets.swift */; };
@@ -75,6 +79,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		7BF9D724F6614AED9B844000 /* AgentMeterPhoneLiveDetails.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../Sources/CodexBarCore/AgentMeterPhoneLiveDetails.swift; sourceTree = SOURCE_ROOT; };
 		07B7E9EC47FC9A9B3D9954DA /* AgentMeterPhoneSnapshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentMeterPhoneSnapshotTests.swift; sourceTree = "<group>"; };
 		0BE53E310E06F970304174DE /* AgentMeterDashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentMeterDashboardView.swift; sourceTree = "<group>"; };
 		128B653A3D18F2C5ACF5619D /* AgentMeterBridgeClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentMeterBridgeClient.swift; sourceTree = "<group>"; };
@@ -136,6 +141,7 @@
 				6A3AB2E86274EA6641248D41 /* AgentMeterFormat.swift */,
 				E0B9C3281226014B8DE2D38D /* AgentMeterPhoneInsights.swift */,
 				5074FAF105C34A69D10BFC19 /* AgentMeterPhoneSnapshot.swift */,
+				7BF9D724F6614AED9B844000 /* AgentMeterPhoneLiveDetails.swift */,
 				9A97ABFDCDCE5BEA013B7036 /* AgentMeterPhoneSnapshotStore.swift */,
 				FDA1C1AA40355FBC5C41C747 /* AgentMeterProviderAssets.swift */,
 				7CE4CD2CA5D37CEDA5CF9A29 /* AgentMeterSampleData.swift */,
@@ -350,6 +356,7 @@
 				89E6FE21DAB0B891D0596B60 /* AgentMeterLiveActivity.swift in Sources */,
 				D7E292FD99DAD02F6EC49C43 /* AgentMeterPhoneInsights.swift in Sources */,
 				4058AC5CE2204A509042A9E5 /* AgentMeterPhoneSnapshot.swift in Sources */,
+				7BF9D724F6614AED9B844001 /* AgentMeterPhoneLiveDetails.swift in Sources */,
 				640091CEC8075D9D05C95249 /* AgentMeterPhoneSnapshotStore.swift in Sources */,
 				483BA5115219F05E1242C542 /* AgentMeterProviderAssets.swift in Sources */,
 				C479960A026EBCDA3F5877F7 /* AgentMeterSampleData.swift in Sources */,
@@ -364,10 +371,12 @@
 			files = (
 				0B2AA46A30021734052ED2E8 /* AgentMeterActivityAttributes.swift in Sources */,
 				A7B8C9D0E1F2031425364758 /* AgentMeterBridgeClient.swift in Sources */,
+				7BF9D724F6614AED9B844004 /* AgentMeterSnapshotModel.swift in Sources */,
 				E3E9D5A79A94E63B2E0E86FB /* AgentMeterDailyUsageChart.swift in Sources */,
 				F88BDFA0806DB4E1554168F1 /* AgentMeterFormat.swift in Sources */,
 				6630CAE090750BB6BD9891DE /* AgentMeterPhoneInsights.swift in Sources */,
 				3BB62D97FD4A5BB68830F654 /* AgentMeterPhoneSnapshot.swift in Sources */,
+				7BF9D724F6614AED9B844002 /* AgentMeterPhoneLiveDetails.swift in Sources */,
 				4C5A1636326882DB3EFC19FE /* AgentMeterPhoneSnapshotStore.swift in Sources */,
 				C7BD920AF3C176B060C9E990 /* AgentMeterPhoneSnapshotTests.swift in Sources */,
 				0D1D70ACEE170F1EA4864F23 /* AgentMeterProviderAssets.swift in Sources */,
@@ -386,6 +395,7 @@
 				33F5C55F03441B2CD0A1893D /* AgentMeterFormat.swift in Sources */,
 				B51628ABE32A43C1105B062E /* AgentMeterPhoneInsights.swift in Sources */,
 				8095C85471BEA5C30A818C4F /* AgentMeterPhoneSnapshot.swift in Sources */,
+				7BF9D724F6614AED9B844003 /* AgentMeterPhoneLiveDetails.swift in Sources */,
 				8F7F4F1A60222C6A54219A6A /* AgentMeterPhoneSnapshotStore.swift in Sources */,
 				81CA983A8C90D7644841D05D /* AgentMeterProviderAssets.swift in Sources */,
 				7091B14645878F8EA6ED7D2D /* AgentMeterSampleData.swift in Sources */,

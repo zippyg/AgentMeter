@@ -347,6 +347,43 @@ struct AgentMeterSnapshotTests {
     }
 
     @Test
+    func `phone projection masks base Claude account labels and scan rejects emails`() throws {
+        let now = Date(timeIntervalSince1970: 1)
+        let macSnapshot = AgentMeterSnapshot(generatedAt: now, providers: [
+            AgentMeterProviderSnapshot(
+                id: "claude", displayName: "Claude", accountLabel: "login@example.invalid", windows: [],
+                source: .init(confidence: .local, label: "fixture"), status: .ok, updatedAt: now, staleAfter: nil),
+        ])
+        let snapshot = AgentMeterPhoneSnapshot(agentMeterSnapshot: macSnapshot)
+        let encoded = try AgentMeterPhoneSnapshotStore.encoder.encode(snapshot)
+        #expect(snapshot.providers.first?.accountLabel == "Login 1")
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("@"))
+        #expect(AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(Data(#"{"label":"login@example.invalid"}"#.utf8)))
+        #expect(AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(Data(#"{"label":"login\u0040example.invalid"}"#.utf8)))
+    }
+
+    @Test
+    func `phone snapshot preserves usage with future live details`() throws {
+        let json = #"""
+        {"generatedAt":"2027-01-15T08:00:00Z",
+         "providers":[{"id":"claude","displayName":"Claude","updatedAt":"2027-01-15T08:00:00Z",
+                       "status":"future","source":{"confidence":"future","label":"Claude"},
+                       "windows":[{"id":"session","title":"Session","usedPercent":32}]}],
+         "agentCount":"future","nextSeat":"future","lastSwitch":"future",
+         "workSeats":[{"account":2,"name":"Work-1","role":"future","fiveHour":35}]}
+        """#
+        let snapshot = try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: Data(json.utf8))
+        #expect(snapshot.providers.first?.windows.first?.usedPercent == 32)
+        #expect(snapshot.providers.first?.source.confidence == .unknown)
+        #expect(snapshot.providers.first?.status == .unknown)
+        #expect(snapshot.workSeats?.first?.role == .unknown)
+        #expect(snapshot.workSeats?.first?.fiveHour == 35)
+        #expect(snapshot.agents == nil)
+        #expect(snapshot.nextSeat == nil)
+        #expect(snapshot.lastSwitch == nil)
+    }
+
+    @Test
     func `phone snapshot store round trips with private permissions`() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("agentmeter-phone-summary-tests", isDirectory: true)

@@ -1,6 +1,9 @@
 import SwiftUI
 
 enum AgentMeterProviderAsset {
+    static let claudeTint = Color(red: 204 / 255, green: 124 / 255, blue: 94 / 255)
+    static let codexTint = Color(red: 73 / 255, green: 163 / 255, blue: 176 / 255)
+
     static func iconName(for providerID: String) -> String? {
         switch providerID {
         case "claude":

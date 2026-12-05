@@ -11,6 +11,7 @@ struct AgentMeterBridgePairing: Equatable {
     let token: String
     let deviceID: String?
     let directHost: String?
+    let tailscaleHost: String?
     let directPort: UInt16?
 
     init?(
@@ -19,6 +20,7 @@ struct AgentMeterBridgePairing: Equatable {
         token: String,
         deviceID: String? = nil,
         directHost: String? = nil,
+        tailscaleHost: String? = nil,
         directPort: UInt16? = nil)
     {
         let serviceName = serviceName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -38,6 +40,8 @@ struct AgentMeterBridgePairing: Equatable {
         self.token = token
         self.deviceID = deviceID?.isEmpty == false ? deviceID : nil
         self.directHost = directHost?.isEmpty == false ? directHost : nil
+        let tail = tailscaleHost?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.tailscaleHost = tail?.isEmpty == false ? tail : nil
         self.directPort = directPort
     }
 
@@ -59,6 +63,7 @@ struct AgentMeterBridgePairing: Equatable {
             token: token,
             deviceID: value("device"),
             directHost: value("host"),
+            tailscaleHost: value("tailscaleHost"),
             directPort: directPort)
     }
 
@@ -76,6 +81,7 @@ struct AgentMeterBridgePairingInvitation: Equatable {
     let sessionID: String
     let macPublicKey: String
     let directHost: String?
+    let tailscaleHost: String?
     let directPort: UInt16?
 
     init?(
@@ -84,6 +90,7 @@ struct AgentMeterBridgePairingInvitation: Equatable {
         sessionID: String,
         macPublicKey: String,
         directHost: String? = nil,
+        tailscaleHost: String? = nil,
         directPort: UInt16? = nil)
     {
         let serviceName = serviceName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -103,6 +110,8 @@ struct AgentMeterBridgePairingInvitation: Equatable {
         self.sessionID = sessionID
         self.macPublicKey = macPublicKey
         self.directHost = directHost?.isEmpty == false ? directHost : nil
+        let tail = tailscaleHost?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.tailscaleHost = tail?.isEmpty == false ? tail : nil
         self.directPort = directPort
     }
 
@@ -126,6 +135,7 @@ struct AgentMeterBridgePairingInvitation: Equatable {
             sessionID: sessionID,
             macPublicKey: macPublicKey,
             directHost: value("host"),
+            tailscaleHost: value("tailscaleHost"),
             directPort: value("port").flatMap(UInt16.init))
     }
 
@@ -147,6 +157,8 @@ enum AgentMeterBridgePairingStore {
     private static let serviceNameKey = "agentmeter.bridge.serviceName"
     private static let deviceIDKey = "agentmeter.bridge.deviceID"
     private static let directHostKey = "agentmeter.bridge.directHost"
+    private static let tailscaleHostKey = "agentmeter.bridge.tailscaleHost"
+    private static let lastRouteKey = "agentmeter.bridge.lastRoute"
     private static let directPortKey = "agentmeter.bridge.directPort"
 
     static func load(defaults: UserDefaults = .standard) -> AgentMeterBridgePairing? {
@@ -163,6 +175,7 @@ enum AgentMeterBridgePairingStore {
             token: token,
             deviceID: defaults.string(forKey: Self.deviceIDKey),
             directHost: directHost,
+            tailscaleHost: defaults.string(forKey: Self.tailscaleHostKey),
             directPort: directPort)
     }
 
@@ -174,13 +187,18 @@ enum AgentMeterBridgePairingStore {
         } else {
             defaults.removeObject(forKey: Self.deviceIDKey)
         }
-        if let directHost = pairing.directHost, let directPort = pairing.directPort {
-            defaults.set(directHost, forKey: Self.directHostKey)
-            defaults.set(Int(directPort), forKey: Self.directPortKey)
-        } else {
-            defaults.removeObject(forKey: Self.directHostKey)
-            defaults.removeObject(forKey: Self.directPortKey)
-        }
+        defaults.set(pairing.directHost, forKey: Self.directHostKey)
+        defaults.set(pairing.tailscaleHost, forKey: Self.tailscaleHostKey)
+        defaults.set(pairing.directPort.map { Int($0) }, forKey: Self.directPortKey)
+        defaults.removeObject(forKey: Self.lastRouteKey)
+    }
+
+    static func lastRoute(defaults: UserDefaults = .standard) -> AgentMeterBridgeRoute? {
+        defaults.string(forKey: Self.lastRouteKey).flatMap(AgentMeterBridgeRoute.init(rawValue:))
+    }
+
+    static func remember(_ route: AgentMeterBridgeRoute, defaults: UserDefaults = .standard) {
+        defaults.set(route.rawValue, forKey: Self.lastRouteKey)
     }
 
     static func clear(defaults: UserDefaults = .standard) {
@@ -188,6 +206,8 @@ enum AgentMeterBridgePairingStore {
         defaults.removeObject(forKey: Self.deviceIDKey)
         defaults.removeObject(forKey: Self.directHostKey)
         defaults.removeObject(forKey: Self.directPortKey)
+        defaults.removeObject(forKey: Self.tailscaleHostKey)
+        defaults.removeObject(forKey: Self.lastRouteKey)
         Self.deleteToken()
     }
 
@@ -235,9 +255,21 @@ enum AgentMeterBridgePairingStore {
     }
 }
 
+enum AgentMeterBridgeRoute: String, Equatable {
+    case home, tailscale
+
+    var title: String {
+        switch self {
+        case .home: "Home network"
+        case .tailscale: "Tailscale"
+        }
+    }
+}
+
 enum AgentMeterBridgeError: Error, LocalizedError, Equatable {
     case notPaired
     case discoveryTimedOut
+    case unreachable
     case connectionFailed
     case unauthorized
     case badResponse
@@ -249,6 +281,8 @@ enum AgentMeterBridgeError: Error, LocalizedError, Equatable {
         switch self {
         case .notPaired:
             "Not paired"
+        case .unreachable:
+            "Mac unreachable: turn on Tailscale on this phone"
         case .discoveryTimedOut:
             "Mac bridge not found"
         case .connectionFailed:
@@ -284,36 +318,30 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
         let token: String
         let deviceID: String
         let directHost: String?
+        let tailscaleHost: String?
         let directPort: UInt16?
     }
 
-    func fetchSnapshot(pairing: AgentMeterBridgePairing, timeout: TimeInterval = 8) async throws
-        -> AgentMeterPhoneSnapshot
+    func fetchSnapshot(
+        pairing: AgentMeterBridgePairing,
+        lastRoute: AgentMeterBridgeRoute?,
+        timeout: TimeInterval = 8)
+        async throws -> (snapshot: AgentMeterPhoneSnapshot, route: AgentMeterBridgeRoute)
     {
-        var directError: Error?
-        if let endpoint = pairing.directEndpoint {
-            do {
+        let homeTimeout = pairing.tailscaleHost == nil ? timeout : min(timeout, lastRoute == .tailscale ? 1 : 2)
+        return try await Self.withReachableRoute(
+            lan: Self.endpoint(host: pairing.directHost, port: pairing.directPort),
+            tailscale: Self.endpoint(host: pairing.tailscaleHost, port: pairing.directPort),
+            lastRoute: lastRoute,
+            discover: {
+                try await self.discoverEndpoint(
+                    serviceName: pairing.serviceName, serviceType: pairing.serviceType, timeout: homeTimeout)
+            },
+            request: { endpoint, route in
                 let data = try await self.fetchSnapshotData(
-                    endpoint: endpoint,
-                    pairing: pairing,
-                    timeout: timeout)
+                    endpoint: endpoint, pairing: pairing, timeout: route == .home ? homeTimeout : timeout)
                 return try self.decodeSnapshotData(data)
-            } catch AgentMeterBridgeError.unauthorized {
-                throw AgentMeterBridgeError.unauthorized
-            } catch {
-                directError = error
-            }
-        }
-        do {
-            let endpoint = try await self.discoverEndpoint(
-                serviceName: pairing.serviceName,
-                serviceType: pairing.serviceType,
-                timeout: timeout)
-            let data = try await self.fetchSnapshotData(endpoint: endpoint, pairing: pairing, timeout: timeout)
-            return try self.decodeSnapshotData(data)
-        } catch {
-            throw directError ?? error
-        }
+            })
     }
 
     func completePairing(
@@ -326,33 +354,74 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
         guard code.count == AgentMeterBridgePairingCrypto.pairingCodeLength else {
             throw AgentMeterBridgeError.pairingCodeMismatch
         }
-        var directError: Error?
-        if let endpoint = invitation.directEndpoint {
+        let homeTimeout = invitation.tailscaleHost == nil ? timeout : min(timeout, 2)
+        let (pairing, _) = try await Self.withReachableRoute(
+            lan: Self.endpoint(host: invitation.directHost, port: invitation.directPort),
+            tailscale: Self.endpoint(host: invitation.tailscaleHost, port: invitation.directPort),
+            discover: {
+                try await self.discoverEndpoint(
+                    serviceName: invitation.serviceName, serviceType: invitation.serviceType, timeout: homeTimeout)
+            },
+            request: { endpoint, route in
+                try await self.completePairing(
+                    endpoint: endpoint, invitation: invitation, code: code, timeout: route == .home ? homeTimeout : timeout)
+            })
+        return pairing
+    }
+
+    static func withReachableRoute<Value>(
+        lan: NWEndpoint?,
+        tailscale: NWEndpoint?,
+        lastRoute: AgentMeterBridgeRoute? = nil,
+        discover: () async throws -> NWEndpoint,
+        request: (NWEndpoint, AgentMeterBridgeRoute) async throws -> Value)
+        async throws -> (Value, AgentMeterBridgeRoute)
+    {
+        var responseError: Error?
+        func attempt(_ endpoint: NWEndpoint, route: AgentMeterBridgeRoute) async throws -> Value? {
+            try Task.checkCancellation()
             do {
-                return try await self.completePairing(
-                    endpoint: endpoint,
-                    invitation: invitation,
-                    code: code,
-                    timeout: timeout)
-            } catch AgentMeterBridgeError.pairingCodeMismatch {
-                throw AgentMeterBridgeError.pairingCodeMismatch
+                return try await request(endpoint, route)
             } catch {
-                directError = error
+                try Task.checkCancellation()
+                switch error {
+                case AgentMeterBridgeError.connectionFailed:
+                    break
+                case AgentMeterBridgeError.badResponse:
+                    responseError = error
+                default:
+                    throw error
+                }
+                return nil
             }
         }
-        do {
-            let endpoint = try await self.discoverEndpoint(
-                serviceName: invitation.serviceName,
-                serviceType: invitation.serviceType,
-                timeout: timeout)
-            return try await self.completePairing(
-                endpoint: endpoint,
-                invitation: invitation,
-                code: code,
-                timeout: timeout)
-        } catch {
-            throw directError ?? error
+
+        try Task.checkCancellation()
+        if lastRoute == .tailscale, let tailscale, let value = try await attempt(tailscale, route: .tailscale) {
+            return (value, .tailscale)
         }
+        let bonjour: NWEndpoint?
+        do {
+            bonjour = try await discover()
+        } catch {
+            try Task.checkCancellation()
+            bonjour = nil
+        }
+        if let bonjour, let value = try await attempt(bonjour, route: .home) {
+            return (value, .home)
+        }
+        if let lan, lan != bonjour, let value = try await attempt(lan, route: .home) {
+            return (value, .home)
+        }
+        if lastRoute != .tailscale, let tailscale, let value = try await attempt(tailscale, route: .tailscale) {
+            return (value, .tailscale)
+        }
+        throw responseError ?? AgentMeterBridgeError.unreachable
+    }
+
+    private static func endpoint(host: String?, port: UInt16?) -> NWEndpoint? {
+        guard let host, let port, port != 0, let endpointPort = NWEndpoint.Port(rawValue: port) else { return nil }
+        return .hostPort(host: NWEndpoint.Host(host), port: endpointPort)
     }
 
     private func decodeSnapshotData(_ data: Data) throws -> AgentMeterPhoneSnapshot {
@@ -365,33 +434,32 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
     private func discoverEndpoint(serviceName: String, serviceType: String, timeout: TimeInterval) async throws
         -> NWEndpoint
     {
-        try await withCheckedThrowingContinuation { continuation in
-            let box = AgentMeterBridgeDiscoveryBox(
-                serviceName: serviceName,
-                continuation: continuation)
-            let browser = NWBrowser(for: .bonjour(type: serviceType, domain: nil), using: .tcp)
-            box.browser = browser
-            browser.browseResultsChangedHandler = { results, _ in
-                guard let endpoint = results.map(\.endpoint).first(where: {
-                    if case let .service(name, _, _, _) = $0 {
-                        return name == serviceName
+        let browser = NWBrowser(for: .bonjour(type: serviceType, domain: nil), using: .tcp)
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let box = AgentMeterBridgeDiscoveryBox(continuation: continuation)
+                box.browser = browser
+                browser.browseResultsChangedHandler = { results, _ in
+                    guard let endpoint = results.map(\.endpoint).first(where: {
+                        if case let .service(name, _, _, _) = $0 { return name == serviceName }
+                        return false
+                    }) else { return }
+                    box.succeed(endpoint)
+                }
+                browser.stateUpdateHandler = { state in
+                    switch state {
+                    case .failed, .cancelled: box.fail(.connectionFailed)
+                    default: break
                     }
-                    return false
-                }) else {
-                    return
                 }
-                box.succeed(endpoint)
+                let deadline = DispatchWorkItem { box.fail(.discoveryTimedOut) }
+                box.timeout = deadline
+                self.queue.asyncAfter(deadline: .now() + timeout, execute: deadline)
+                browser.start(queue: self.queue)
             }
-            browser.stateUpdateHandler = { state in
-                if case .failed = state {
-                    box.fail(.connectionFailed)
-                }
-            }
-            box.timeout = DispatchWorkItem {
-                box.fail(.discoveryTimedOut)
-            }
-            self.queue.asyncAfter(deadline: .now() + timeout, execute: box.timeout!)
-            browser.start(queue: self.queue)
+        } onCancel: {
+            browser.cancel()
         }
     }
 
@@ -473,6 +541,7 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
             token: payload.token,
             deviceID: payload.deviceID,
             directHost: payload.directHost,
+            tailscaleHost: payload.tailscaleHost,
             directPort: payload.directPort)
         else {
             throw AgentMeterBridgeError.badResponse
@@ -481,46 +550,49 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
     }
 
     private func fetchData(endpoint: NWEndpoint, request: String, timeout: TimeInterval) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            let box = AgentMeterBridgeConnectionBox(continuation: continuation)
-            let connection = NWConnection(to: endpoint, using: .tcp)
-            box.connection = connection
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    connection.send(content: Data(request.utf8), completion: .contentProcessed { error in
-                        if error != nil {
-                            box.fail(.connectionFailed)
-                        } else {
-                            box.receive()
-                        }
-                    })
-                case .failed, .cancelled:
-                    box.fail(.connectionFailed)
-                case .setup, .preparing, .waiting:
-                    break
-                @unknown default:
-                    break
+        let connection = NWConnection(to: endpoint, using: .tcp)
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let box = AgentMeterBridgeConnectionBox(continuation: continuation)
+                box.connection = connection
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        connection.send(content: Data(request.utf8), completion: .contentProcessed { error in
+                            if error != nil {
+                                box.fail(.connectionFailed)
+                            } else {
+                                box.receive()
+                            }
+                        })
+                    case .failed, .cancelled:
+                        box.fail(.connectionFailed)
+                    case .setup, .preparing, .waiting:
+                        break
+                    @unknown default:
+                        break
+                    }
                 }
+                box.timeout = DispatchWorkItem {
+                    box.fail(.connectionFailed)
+                }
+                self.queue.asyncAfter(deadline: .now() + timeout, execute: box.timeout!)
+                connection.start(queue: self.queue)
             }
-            box.timeout = DispatchWorkItem {
-                box.fail(.connectionFailed)
-            }
-            self.queue.asyncAfter(deadline: .now() + timeout, execute: box.timeout!)
-            connection.start(queue: self.queue)
+        } onCancel: {
+            connection.cancel()
         }
     }
 }
 
 private final class AgentMeterBridgeDiscoveryBox: @unchecked Sendable {
-    let serviceName: String
     var browser: NWBrowser?
     var timeout: DispatchWorkItem?
     private let lock = NSLock()
     private var continuation: CheckedContinuation<NWEndpoint, Error>?
 
-    init(serviceName: String, continuation: CheckedContinuation<NWEndpoint, Error>) {
-        self.serviceName = serviceName
+    init(continuation: CheckedContinuation<NWEndpoint, Error>) {
         self.continuation = continuation
     }
 
@@ -681,30 +753,6 @@ private final class AgentMeterBridgeConnectionBox: @unchecked Sendable {
             return .error(.unauthorized)
         }
         return .error(.badResponse)
-    }
-}
-
-private extension AgentMeterBridgePairing {
-    var directEndpoint: NWEndpoint? {
-        guard let directHost,
-              let directPort,
-              let port = NWEndpoint.Port(rawValue: directPort)
-        else {
-            return nil
-        }
-        return .hostPort(host: NWEndpoint.Host(directHost), port: port)
-    }
-}
-
-private extension AgentMeterBridgePairingInvitation {
-    var directEndpoint: NWEndpoint? {
-        guard let directHost,
-              let directPort,
-              let port = NWEndpoint.Port(rawValue: directPort)
-        else {
-            return nil
-        }
-        return .hostPort(host: NWEndpoint.Host(directHost), port: port)
     }
 }
 

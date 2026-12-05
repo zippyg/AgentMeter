@@ -1,3 +1,4 @@
+@testable import CodexBarCore
 import Foundation
 import SQLite3
 import Testing
@@ -51,10 +52,14 @@ struct LiveAgentCountTests {
         #expect(count.claude == .init(sessions: 1, subagents: 1))
         #expect(count.codex == .init(sessions: 1, subagents: 1))
         #expect(count.total == 4)
-        #expect(count.claude.summary == "2 · 1 top · 1 sub")
-        #expect(count.codex.summary == "2 · 1 top · 1 sub")
-        #expect(LiveAgentCount.Breakdown(sessions: 1, subagents: 9).summary == "10 · 1 top · 9 sub")
+        #expect(count.claude.summary == "1 top · 1 sub")
+        #expect(count.codex.summary == "1 top · 1 sub")
+        #expect(LiveAgentCount.Breakdown(sessions: 1, subagents: 9).summary == "1 top · 9 sub")
         #expect(!count.partial)
+        try #require(sqlite3_exec(db, "DROP TABLE orchestration_v2_projection_runs", nil, nil, nil) == SQLITE_OK)
+        let missingRuns = LiveAgentCount.read(processes: processes, t3PID: 10, database: database) { executables[$0] }
+        #expect(missingRuns.partial)
+        #expect(missingRuns.total == 0)
         #expect(LiveAgentCount.read(processes: processes, t3PID: 99, database: database) { executables[$0] }.partial)
     }
 
@@ -76,16 +81,30 @@ struct LiveAgentCountTests {
         17 1 /bin/bash
         18 17 /bin/codex exec
         19 1 /bin/claude
+        20 10 bash /bin/cx rw
+        21 20 /bin/codex exec
+        22 21 /bin/codex exec
+        23 10 bash /bin/cx rw
+        24 23 /bin/codex exec
+        25 1 /Applications/Codex.app/Contents/MacOS/Codex
+        26 25 /Applications/Codex.app/Contents/Resources/codex app-server --listen stdio://
+        27 25 /Applications/Codex.app/Contents/Resources/codex app-server --listen stdio://
+        28 1 /Applications/Codex.app/Contents/Resources/codex app-server --listen stdio://
+        29 10 /bin/claude --print
         """
         let count = LiveAgentCount.read(
             processes: processes,
             t3PID: nil,
             database: URL(fileURLWithPath: "/nonexistent"),
-            cxOwners: [15, 17],
+            cxOwners: [15, 17, 20],
             claudeSessions: sessions,
-            executablePath: { [10, 19].contains($0) ? "/bin/claude" : "/bin/codex" })
-        #expect(count.claude == .init(sessions: 1, subagents: 0))
-        #expect(count.codex == .init(sessions: 1, subagents: 2))
+            executablePath: { pid in
+                if [10, 19, 29].contains(pid) { return "/bin/claude" }
+                if [26, 27, 28].contains(pid) { return "/Applications/Codex.app/Contents/Resources/codex" }
+                return "/bin/codex"
+            })
+        #expect(count.claude == .init(sessions: 1, subagents: 1))
+        #expect(count.codex == .init(sessions: 2, subagents: 5))
         #expect(count.partial)
     }
 
@@ -124,5 +143,102 @@ struct LiveAgentCountTests {
             executablePath: { executables[$0] })
         #expect(count.claude == .init(sessions: 1, subagents: 0))
         #expect(count.codex == .init(sessions: 1, subagents: 0))
+    }
+}
+
+extension LiveAgentCountTests {
+    @Test
+    func auditFileWritesWhileDebugFileLoggingIsDisabled() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("AgentMeter.log")
+        let sink = FileLogSink()
+        sink.setEnabled(false, fileURL: file)
+        sink.write("ordinary debug line\n")
+        sink.write("agent census line\n", audit: true)
+        _ = sink.currentURL()
+        #expect(try String(contentsOf: file, encoding: .utf8) == "agent census line\n")
+    }
+
+    @Test
+    func auditFileResetsAtSizeLimitWhileOpen() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("AgentMeter.log")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data().write(to: file)
+        let handle = try FileHandle(forWritingTo: file)
+        let limit: UInt64 = 10 * 1024 * 1024
+        try handle.truncate(atOffset: limit - 1)
+        try handle.close()
+
+        let sink = FileLogSink()
+        sink.setEnabled(true, fileURL: file)
+        sink.write("x", audit: true)
+        _ = sink.currentURL()
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        #expect((attributes[.size] as? NSNumber)?.uint64Value == limit)
+
+        sink.write("latest\n", audit: true)
+        _ = sink.currentURL()
+        #expect(try String(contentsOf: file, encoding: .utf8) == "latest\n")
+    }
+
+    @Test
+    func phoneSnapshotEncodesLiveDetailsAndExpiresWorkSeats() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let raw = #"""
+        {"mode":"work","active_account":2,"updated_at":1800000000,"next_seat":3,
+         "work_seats":[{"account":2,"role":"active","five_hour":30,"weekly":46,"resets":{"five_hour":1800003600}},
+                       {"account":3,"role":"next","weekly":12}],
+         "last_switch":{"at":1799999999.25,"decision":"work-handoff","from":1,"to":2,"windows":["fiveHour"]}}
+        """#
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let mode = try decoder.decode(UsagePoolPresentation.ClaudeMode.self, from: Data(raw.utf8))
+        func provider(_ slot: Int, label: String, active: Bool = false) -> AgentMeterPhoneProvider {
+            .init(id: "claude:cswap:\(slot)", displayName: "Claude", providerID: "claude", isActiveCLI: active,
+                  accountLabel: label, windows: [], source: .init(confidence: .local, label: "fixture"), status: .ok,
+                  updatedAt: now, staleAfter: nil)
+        }
+        var snapshot = AgentMeterPhoneSnapshot(generatedAt: now, providers: [
+            provider(1, label: "login@example.invalid", active: true), provider(2, label: "Work-1"),
+            provider(3, label: "Work-2"),
+        ])
+        let count = LiveAgentCount(claude: .init(sessions: 1, subagents: 2), partial: true)
+        snapshot.updateLiveDetails(count: count, mode: mode, now: now)
+        #expect(snapshot.workSeats == nil)
+        snapshot.updateLiveDetails(count: count, mode: mode, now: now, activeClaudeID: "claude:cswap:2")
+        #expect(snapshot.providers.first { $0.isActiveCLI == true }?.id == "claude:cswap:2")
+        #expect(snapshot.agents?.claude == .init(sessions: 1, subagents: 2))
+        #expect(snapshot.agents?.total == 3)
+        #expect(snapshot.agents?.partial == true)
+        #expect(snapshot.workSeats?.map(\.name) == ["Work-1", "Work-2"])
+        #expect(snapshot.workSeats?.first?.fiveHourReset == now.addingTimeInterval(3600))
+        #expect(snapshot.nextSeat == 3)
+        #expect(snapshot.lastSwitch?.from == "Login 1")
+        #expect(snapshot.lastSwitch?.to == "Work-1")
+        #expect(snapshot.lastSwitch?.reason == "Work seat reached its 5-hour allowance")
+        let encoded = try AgentMeterPhoneSnapshotStore.encoder.encode(snapshot)
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("@"))
+        #expect(!AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(encoded))
+        #expect(try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: encoded) == snapshot)
+        let json = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let agents = try #require(json["agentCount"] as? [String: Any])
+        let claude = try #require(agents["claude"] as? [String: Int])
+        #expect(claude == ["sessions": 1, "subagents": 2])
+        #expect(json["agents"] == nil)
+        snapshot.updateLiveDetails(count: nil, mode: mode, now: now.addingTimeInterval(900))
+        #expect(snapshot.agents == nil)
+        #expect(snapshot.workSeats == nil)
+        #expect(snapshot.nextSeat == nil)
+        #expect(snapshot.lastSwitch?.at == 1_799_999_999.25)
+
+        let old = #"{"generatedAt":"2027-01-15T08:00:00Z","providers":[]}"#
+        let legacy = try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: Data(old.utf8))
+        #expect(legacy.agents == nil)
+        #expect(legacy.workSeats == nil)
+        #expect(legacy.nextSeat == nil)
+        #expect(legacy.lastSwitch == nil)
     }
 }

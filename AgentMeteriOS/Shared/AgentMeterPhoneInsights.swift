@@ -273,3 +273,56 @@ extension AgentMeterPhoneUsageWindow {
             emptiesBeforeReset: projectedAt < resetsAt)
     }
 }
+
+struct AgentMeterBridgeStatus: Equatable {
+    private(set) var lastReceivedAt: Date?
+    private(set) var failures = 0
+
+    var pollDelay: Duration { .seconds(5 * (1 << self.failures)) }
+
+    mutating func received(at now: Date) {
+        self.lastReceivedAt = now
+        self.failures = 0
+    }
+
+    mutating func failed() {
+        self.failures = min(self.failures + 1, 4)
+    }
+
+    func isStale(at now: Date) -> Bool {
+        self.lastReceivedAt.map { now.timeIntervalSince($0) >= 15 } ?? true
+    }
+
+    func updateLabel(snapshotDate: Date, now: Date) -> String {
+        let age = max(0, now.timeIntervalSince(self.lastReceivedAt ?? snapshotDate))
+        return age < 60 ? "Updated \(Int(age))s ago"
+            : "Updated \(AgentMeterFormat.relative(now.addingTimeInterval(-age), from: now))"
+    }
+}
+
+extension AgentMeterPhoneSwitch {
+    static func markSeen(_ event: Self?, in defaults: UserDefaults) -> Bool {
+        let key = "agentmeter.bridge.lastSeenSwitch"
+        guard defaults.object(forKey: key) != nil else {
+            defaults.set(event?.at ?? 0, forKey: key)
+            return false
+        }
+        guard let event, event.at > defaults.double(forKey: key) else { return false }
+        defaults.set(event.at, forKey: key)
+        return true
+    }
+
+    var summary: String { "\(self.from) to \(self.to)" }
+}
+
+extension AgentMeterPhoneWorkSeat {
+    func roleLabel(now: Date, calendar: Calendar = .current) -> String {
+        switch self.role {
+        case .active: "Active"
+        case .next: "Next"
+        case .spent: self.backAt.map { "Spent · back " + AgentMeterFormat.clock($0, from: now, calendar: calendar) } ?? "Spent"
+        case .noSeat: "No seat"
+        case .unknown: "Unknown"
+        }
+    }
+}

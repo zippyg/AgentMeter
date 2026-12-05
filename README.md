@@ -10,7 +10,7 @@
   ![iPhone companion](https://img.shields.io/badge/iPhone-companion-0a84ff?style=flat-square)
   ![Swift 6](https://img.shields.io/badge/Swift-6-f05138?style=flat-square)
 
-  <sub>AgentMeter runs locally on your Mac and syncs to your iPhone over your LAN.</sub>
+  <sub>AgentMeter runs locally on your Mac and syncs to your iPhone over your LAN or Tailscale.</sub>
 </div>
 
 ## What it is
@@ -24,7 +24,7 @@ It is Claude- and Codex-first, with broader provider coverage inherited from [Co
 AgentMeter is a fork of [CodexBar](https://github.com/steipete/CodexBar) by Peter Steinberger. CodexBar provides the Mac provider engine, menu-bar foundation, broad provider adapters, and much of the packaging base. AgentMeter keeps that foundation and adds:
 
 - iPhone app, home-screen widget, and Live Activity for Claude/Codex windows.
-- Local Mac-to-iPhone sync over Bonjour, with no cloud service.
+- Mac-to-iPhone sync over Bonjour or Tailscale, with no cloud service.
 - HMAC-SHA256 request signing with nonce/timestamp replay protection.
 - Sanitized phone snapshots that reject secret-shaped data before serving.
 - Keychain-backed pairing and provider credential storage.
@@ -159,7 +159,9 @@ directly, add the flag yourself.
 4. On the Mac, open AgentMeter and choose the iPhone snapshot/pairing action.
 5. Open the pairing link or QR on the phone.
 
-The phone stores a per-device token in the iOS Keychain and discovers the Mac over Bonjour. macOS may ask for Local Network access on first use.
+The phone stores a per-device token in the iOS Keychain and tries Bonjour and the Mac's LAN address first. macOS may ask for Local Network access on first use.
+
+For access away from home, connect the Mac and iPhone to the same Tailscale tailnet before pairing. Pair again if your existing pairing predates Tailscale support or the Mac's Tailscale address changes. The app shows which connection it is using.
 
 ## Privacy model
 
@@ -167,7 +169,7 @@ The phone stores a per-device token in the iOS Keychain and discovers the Mac ov
 - No hosted backend.
 - Provider credentials stay on the Mac and belong in Keychain.
 - The iPhone receives a usage-only snapshot, not provider cookies, access tokens, or raw cache files.
-- The local bridge uses an OS-assigned port and advertises `_agentmeter._tcp` over Bonjour.
+- The local bridge remembers its port across restarts and advertises `_agentmeter._tcp` over Bonjour.
 - Authenticated bridge requests are signed and replay-protected.
 
 Provider data quality varies. Official APIs are preferred, local CLI/cache sources are second best, and unofficial/private endpoints are labeled as brittle rather than presented as perfect truth.

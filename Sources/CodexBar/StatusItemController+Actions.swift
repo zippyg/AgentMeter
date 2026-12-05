@@ -397,9 +397,11 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
                 message: "Enable the iPhone live bridge in AgentMeter settings, then try pairing again.")
             return
         }
+        let hosts = AgentMeterBridgeRuntimeStore.hosts()
         guard let invitation = AgentMeterBridgePairingCoordinator.shared.createInvitation(
             serviceName: AgentMeterBridgeTokenStore.serviceName(),
-            directHost: AgentMeterBridgeRuntimeStore.bestHost(),
+            directHost: hosts.lan,
+            tailscaleHost: hosts.tailscale,
             directPort: activePort)
         else {
             self.presentLoginAlert(

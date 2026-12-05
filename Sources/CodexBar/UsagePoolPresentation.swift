@@ -75,7 +75,7 @@ final class UsagePoolPresentation {
 
     private var seatedMode: ClaudeMode? {
         guard let mode = self.currentClaudeMode, mode.workSeats != nil,
-              (0...900).contains(self.model.now.timeIntervalSince1970 - mode.updatedAt),
+              mode.isFresh(at: self.model.now),
               self.activeClaudeAccount?.id == "claude:cswap:\(mode.activeAccount)" else { return nil }
         return mode
     }
@@ -265,6 +265,10 @@ final class UsagePoolPresentation {
         @LossyList var workSeats: [WorkSeat]?
         var nextSeat: Int?
         @LossyList var notices: [Notice]?
+
+        func isFresh(at now: Date) -> Bool {
+            (0..<900).contains(now.timeIntervalSince1970 - self.updatedAt)
+        }
 
         static func load(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Self? {
             let path = home.appendingPathComponent(".claude-swap-backup/umbrella-mode.json")
@@ -519,13 +523,14 @@ final class UsagePoolPresentation {
         }
     }
 
-    static func displayName(_ name: String, index: Int) -> String {
-        name.contains("@") ? "Login \(index + 1)" : name
+    nonisolated static func displayName(_ name: String, index: Int, hideNames: Bool = false) -> String {
+        hideNames || name.contains("@") ? "Login \(index + 1)" : name
     }
 
     func name(_ account: UsagePoolForecast.Account, index: Int) -> String {
         let accounts = self.codexAccounts.contains { $0.id == account.id } ? self.codexAccounts : self.accounts
-        return self.hideNames ? "Login \((accounts.firstIndex { $0.id == account.id } ?? index) + 1)" : Self.displayName(account.displayName, index: index)
+        return Self.displayName(
+            account.displayName, index: accounts.firstIndex { $0.id == account.id } ?? index, hideNames: self.hideNames)
     }
 }
 

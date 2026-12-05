@@ -17,7 +17,7 @@ final class FileLogSink: @unchecked Sendable {
     private var isEnabled = false
     private var fileHandle: FileHandle?
     private var fileURL: URL = FileLogSink.defaultURL
-    private let maxBytes: Int64 = 10 * 1024 * 1024
+    private let maxBytes: UInt64 = 10 * 1024 * 1024
 
     init(fileManager: FileManager = .default) {
         self.fileManager = fileManager
@@ -26,6 +26,9 @@ final class FileLogSink: @unchecked Sendable {
     func setEnabled(_ enabled: Bool, fileURL: URL = FileLogSink.defaultURL) {
         self.queue.async {
             self.isEnabled = enabled
+            if self.fileURL != fileURL {
+                self.closeHandle()
+            }
             self.fileURL = fileURL
             if !enabled {
                 self.closeHandle()
@@ -39,12 +42,22 @@ final class FileLogSink: @unchecked Sendable {
         self.queue.sync { self.fileURL }
     }
 
-    func write(_ text: String) {
+    func write(_ text: String, audit: Bool = false) {
         self.queue.async {
-            guard self.isEnabled else { return }
-            guard let data = text.data(using: .utf8) else { return }
+            guard audit || self.isEnabled else { return }
+            let data = Data(text.utf8)
+            let size = UInt64(data.count)
+            guard size <= self.maxBytes else { return }
             guard let handle = self.openHandleIfNeeded() else { return }
-            handle.write(data)
+            do {
+                if try handle.offset() > self.maxBytes - size {
+                    try handle.truncate(atOffset: 0)
+                    try handle.seek(toOffset: 0)
+                }
+                try handle.write(contentsOf: data)
+            } catch {
+                self.closeHandle()
+            }
         }
     }
 
@@ -53,7 +66,7 @@ final class FileLogSink: @unchecked Sendable {
         do {
             try self.prepareFile(at: self.fileURL)
             let handle = try FileHandle(forWritingTo: self.fileURL)
-            handle.seekToEndOfFile()
+            _ = try handle.seekToEnd()
             self.fileHandle = handle
             return handle
         } catch {
@@ -65,13 +78,6 @@ final class FileLogSink: @unchecked Sendable {
         let directory = url.deletingLastPathComponent()
         if !self.fileManager.fileExists(atPath: directory.path) {
             try self.fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-        }
-        if self.fileManager.fileExists(atPath: url.path) {
-            let attributes = try self.fileManager.attributesOfItem(atPath: url.path)
-            let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
-            if size > self.maxBytes {
-                try self.fileManager.removeItem(at: url)
-            }
         }
         if !self.fileManager.fileExists(atPath: url.path) {
             _ = self.fileManager.createFile(atPath: url.path, contents: nil)

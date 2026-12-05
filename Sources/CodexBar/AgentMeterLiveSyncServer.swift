@@ -5,6 +5,7 @@ import Network
 final class AgentMeterLiveSyncServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.zain.agentmeter.live-sync")
     private let fileURL: URL
+    private let snapshotReader: AgentMeterLiveSnapshotReader
     private let serviceName: String
     private let logger = CodexBarLog.logger(LogCategories.agentMeterBridge)
     private let stateLock = NSLock()
@@ -21,6 +22,7 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         pairingCoordinator: AgentMeterBridgePairingCoordinator = .shared)
     {
         self.fileURL = fileURL
+        self.snapshotReader = AgentMeterLiveSnapshotReader(fileURL: fileURL)
         self.serviceName = serviceName
         self.pairingCoordinator = pairingCoordinator
     }
@@ -33,16 +35,18 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         self.stateLock.lock()
         let port = self.publishedPort
         self.stateLock.unlock()
+        let hosts = AgentMeterBridgeRuntimeStore.hosts()
         return self.pairingCoordinator.createInvitation(
             serviceName: self.serviceName,
-            directHost: AgentMeterBridgeRuntimeStore.bestHost(),
+            directHost: hosts.lan,
+            tailscaleHost: hosts.tailscale,
             directPort: port)
     }
 
     var isRunning: Bool {
         self.stateLock.lock()
         defer { self.stateLock.unlock() }
-        return self.listener != nil
+        return self.publishedPort != nil
     }
 
     func start() {
@@ -52,14 +56,8 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
     }
 
     func stop() {
-        self.stateLock.lock()
-        let port = self.publishedPort
-        self.publishedPort = nil
-        self.stateLock.unlock()
-        AgentMeterBridgeRuntimeStore.clearOwned(port: port)
         self.queue.async {
-            self.listener?.cancel()
-            self.listener = nil
+            self.clearListener()
             for connection in self.connections.values {
                 connection.cancel()
             }
@@ -76,11 +74,19 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         }
         self.legacyToken = token
 
+        let preferred = AgentMeterBridgeRuntimeStore.preferredPort()
+        self.startListener(on: preferred.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any)
+    }
+
+    private func startListener(on port: NWEndpoint.Port) {
         do {
-            let listener = try NWListener(using: .tcp, on: .any)
+            let parameters = NWParameters.tcp
+            parameters.allowLocalEndpointReuse = true
+            let listener = try NWListener(using: parameters, on: port)
             listener.service = NWListener.Service(name: self.serviceName, type: AgentMeterBridgeTokenStore.serviceType)
-            listener.stateUpdateHandler = { [weak self] state in
-                self?.handleListenerState(state)
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let self, let listener, self.listener === listener else { return }
+                self.handleListenerState(state, requestedPort: port)
             }
             listener.newConnectionHandler = { [weak self] connection in
                 self?.accept(connection)
@@ -88,7 +94,11 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
             self.listener = listener
             listener.start(queue: self.queue)
         } catch {
-            self.logger.error("AgentMeter live bridge failed to create listener: \(error.localizedDescription)")
+            if port != .any, (error as? NWError) == .posix(.EADDRINUSE) {
+                self.startListener(on: .any)
+            } else {
+                self.logger.error("AgentMeter live bridge failed to create listener: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -108,7 +118,7 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         return AgentMeterBridgeTokenStore.loadOrCreate() ?? self.legacyToken
     }
 
-    private func handleListenerState(_ state: NWListener.State) {
+    private func handleListenerState(_ state: NWListener.State, requestedPort: NWEndpoint.Port) {
         switch state {
         case .ready:
             let port = self.listener?.port?.rawValue ?? 0
@@ -124,17 +134,15 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
                     "port": "\(port)",
                     "serviceName": self.serviceName,
                 ])
+        case .waiting(.posix(.EADDRINUSE)) where requestedPort != .any,
+             .failed(.posix(.EADDRINUSE)) where requestedPort != .any:
+            self.clearListener()
+            self.startListener(on: .any)
         case let .failed(error):
             self.logger.error("AgentMeter live bridge failed: \(error.localizedDescription)")
-            self.listener?.cancel()
-            self.listener = nil
+            self.clearListener()
         case .cancelled:
-            self.stateLock.lock()
-            let port = self.publishedPort
-            self.publishedPort = nil
-            self.stateLock.unlock()
-            AgentMeterBridgeRuntimeStore.clearOwned(port: port)
-            self.listener = nil
+            self.clearListener()
         case .setup, .waiting:
             break
         @unknown default:
@@ -142,10 +150,24 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         }
     }
 
+    private func clearListener() {
+        self.stateLock.lock()
+        let port = self.publishedPort
+        self.publishedPort = nil
+        self.stateLock.unlock()
+        if let port {
+            AgentMeterBridgeRuntimeStore.clearOwned(port: port)
+        }
+        self.listener?.cancel()
+        self.listener = nil
+    }
+
     private func accept(_ connection: NWConnection) {
         let handler = AgentMeterLiveSyncHTTPConnection(
             connection: connection,
+            queue: self.queue,
             fileURL: self.fileURL,
+            snapshotReader: self.snapshotReader,
             tokenProvider: { [weak self] deviceID in self?.tokenForRequest(deviceID: deviceID) },
             authorizer: self.authorizer,
             pairingCoordinator: self.pairingCoordinator,
@@ -153,7 +175,7 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
                 self?.connections.removeValue(forKey: id)
             })
         self.connections[handler.id] = handler
-        handler.start(queue: self.queue)
+        handler.start()
     }
 }
 
@@ -163,7 +185,9 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
     }
 
     private let connection: NWConnection
+    private let queue: DispatchQueue
     private let fileURL: URL
+    private let snapshotReader: AgentMeterLiveSnapshotReader
     private let tokenProvider: @Sendable (String?) -> String?
     private let authorizer: AgentMeterBridgeRequestAuthorizer
     private let pairingCoordinator: AgentMeterBridgePairingCoordinator
@@ -173,21 +197,25 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
 
     init(
         connection: NWConnection,
+        queue: DispatchQueue,
         fileURL: URL,
+        snapshotReader: AgentMeterLiveSnapshotReader,
         tokenProvider: @escaping @Sendable (String?) -> String?,
         authorizer: AgentMeterBridgeRequestAuthorizer,
         pairingCoordinator: AgentMeterBridgePairingCoordinator,
         onComplete: @escaping @Sendable (ObjectIdentifier) -> Void)
     {
         self.connection = connection
+        self.queue = queue
         self.fileURL = fileURL
+        self.snapshotReader = snapshotReader
         self.tokenProvider = tokenProvider
         self.authorizer = authorizer
         self.pairingCoordinator = pairingCoordinator
         self.onComplete = onComplete
     }
 
-    func start(queue: DispatchQueue) {
+    func start() {
         self.connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
@@ -200,7 +228,7 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
                 break
             }
         }
-        self.connection.start(queue: queue)
+        self.connection.start(queue: self.queue)
     }
 
     func cancel() {
@@ -386,16 +414,8 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
     }
 
     private func sendSnapshot() {
-        do {
-            let data = try Data(contentsOf: self.fileURL)
-            guard !AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(data) else {
-                self.send(.serverError("Snapshot failed the AgentMeter secret scan"))
-                return
-            }
-            _ = try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: data)
-            self.send(.ok(data, contentType: "application/json; charset=utf-8"))
-        } catch {
-            self.send(.serverError("No sanitized AgentMeter snapshot is available yet"))
+        self.snapshotReader.read(on: self.queue) { [weak self] response in
+            self?.send(response)
         }
     }
 
@@ -411,6 +431,58 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
         if self.finished { return }
         self.finished = true
         self.onComplete(self.id)
+    }
+}
+
+private final class AgentMeterLiveSnapshotReader: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.zain.agentmeter.live-sync.snapshot", qos: .utility)
+    private let fileURL: URL
+    private let clock = ContinuousClock()
+    private var count: LiveAgentCount?
+    private var countExpiresAt: ContinuousClock.Instant?
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    func read(
+        on replyQueue: DispatchQueue,
+        completion: @escaping @Sendable (AgentMeterLiveSyncHTTPResponse) -> Void)
+    {
+        self.queue.async {
+            let response = self.response()
+            replyQueue.async { completion(response) }
+        }
+    }
+
+    private func response() -> AgentMeterLiveSyncHTTPResponse {
+        do {
+            let data = try Data(contentsOf: self.fileURL)
+            guard !AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(data) else {
+                return .serverError("Snapshot failed the AgentMeter secret scan")
+            }
+            var snapshot = try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: data)
+            if self.countExpiresAt.map({ self.clock.now >= $0 }) ?? true {
+                self.count = LiveAgentCount.read()
+                self.countExpiresAt = self.clock.now + .seconds(2)
+            }
+            let now = Date()
+            let mode = UsagePoolPresentation.ClaudeMode.load()
+            let activeClaudeID: String? = if mode?.isFresh(at: now) == true {
+                (try? UsagePoolClaudeCache.accounts(home: FileManager.default.homeDirectoryForCurrentUser, now: now))?
+                    .first(where: UsagePoolViewModel.isInUse)?.id
+            } else {
+                nil
+            }
+            snapshot.updateLiveDetails(count: self.count, mode: mode, now: now, activeClaudeID: activeClaudeID)
+            let liveData = try AgentMeterPhoneSnapshotStore.encoder.encode(snapshot)
+            guard !AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(liveData) else {
+                return .serverError("Snapshot failed the AgentMeter secret scan")
+            }
+            return .ok(liveData, contentType: "application/json; charset=utf-8")
+        } catch {
+            return .serverError("No sanitized AgentMeter snapshot is available yet")
+        }
     }
 }
 
@@ -464,7 +536,7 @@ private enum AgentMeterLiveSyncHTTPRequestError: Error {
     case invalid
 }
 
-private struct AgentMeterLiveSyncHTTPResponse {
+private struct AgentMeterLiveSyncHTTPResponse: Sendable {
     let data: Data
 
     static func ok(_ body: Data, contentType: String) -> AgentMeterLiveSyncHTTPResponse {
@@ -517,5 +589,64 @@ private struct AgentMeterLiveSyncHTTPResponse {
         var data = Data(headers.utf8)
         data.append(body)
         return AgentMeterLiveSyncHTTPResponse(data: data)
+    }
+}
+
+extension AgentMeterPhoneSnapshot {
+    mutating func updateLiveDetails(
+        count: LiveAgentCount?, mode: UsagePoolPresentation.ClaudeMode?, now: Date, activeClaudeID: String? = nil)
+    {
+        func engine(_ breakdown: LiveAgentCount.Breakdown) -> AgentMeterPhoneAgents.Engine {
+            .init(sessions: breakdown.sessions, subagents: breakdown.subagents)
+        }
+        self.agents = count.map { .init(claude: engine($0.claude), codex: engine($0.codex), partial: $0.partial) }
+        self.workSeats = nil
+        self.nextSeat = nil
+        self.lastSwitch = nil
+        let claude = self.providers.filter { ($0.providerID ?? $0.id) == "claude" }
+        guard !claude.isEmpty, let mode else { return }
+
+        func name(_ slot: Int) -> String {
+            let label = claude.first { $0.id == "claude:cswap:\(slot)" }?.accountLabel
+            return UsagePoolPresentation.displayName(label ?? "Login \(slot)", index: slot - 1)
+        }
+
+        if let event = mode.lastSwitch {
+            let allowance = event.windows.contains("sevenDay") ? "weekly allowance" : "5-hour allowance"
+            let reason = switch event.decision {
+            case "work-handoff": "Work seat reached its \(allowance)"
+            case "recover-work": "Previous seat unavailable or needs sign-in"
+            case "return-to-work": "Work allowance available again"
+            case "overflow-to-personal":
+                switch event.trigger {
+                case "stuck": "Work usage stopped updating near its limit"
+                case "pace": "Work was on pace to reach its \(allowance)"
+                default: "Work seats were at or near their limit"
+                }
+            default: "Changed Claude login"
+            }
+            self.lastSwitch = .init(at: event.at, from: name(event.from), to: name(event.to), reason: reason)
+        }
+
+        let activeID = activeClaudeID ?? claude.first(where: { $0.isActiveCLI == true })?.id
+        guard mode.isFresh(at: now), activeID == "claude:cswap:\(mode.activeAccount)",
+              let seats = mode.workSeats else { return }
+        for index in self.providers.indices where self.providers[index].id.hasPrefix("claude:cswap:") {
+            self.providers[index].isActiveCLI = self.providers[index].id == activeID
+        }
+        self.workSeats = seats.map { seat in
+            let role: AgentMeterPhoneWorkSeat.Role = switch seat.role {
+            case .active: .active
+            case .next: .next
+            case .spent: .spent
+            case .lost, .unreadable: .noSeat
+            }
+            return .init(
+                account: seat.account, name: name(seat.account), role: role, fiveHour: seat.fiveHour, weekly: seat.weekly,
+                fiveHourReset: seat.resets?.fiveHour.map(Date.init(timeIntervalSince1970:)),
+                weeklyReset: seat.resets?.sevenDay.map(Date.init(timeIntervalSince1970:)),
+                backAt: seat.backAt.map(Date.init(timeIntervalSince1970:)))
+        }
+        self.nextSeat = mode.nextSeat
     }
 }

@@ -1,3 +1,4 @@
+import CodexBarCore
 import Darwin
 import Foundation
 import SQLite3
@@ -10,7 +11,7 @@ struct LiveAgentCount: Equatable, Sendable {
         var total: Int { self.sessions + self.subagents }
 
         var summary: String {
-            "\(self.total.formatted()) · \(self.sessions.formatted()) top · \(self.subagents.formatted()) sub"
+            "\(self.sessions.formatted()) top · \(self.subagents.formatted()) sub"
         }
     }
 
@@ -21,6 +22,30 @@ struct LiveAgentCount: Equatable, Sendable {
     var total: Int {
         self.claude.total + self.codex.total
     }
+
+    private final class Audit: @unchecked Sendable {
+        private let lock = NSLock()
+        private var previous: LiveAgentCount?
+        private var hasRead = false
+
+        func record(_ count: LiveAgentCount?) {
+            self.lock.withLock {
+                guard !self.hasRead || count != self.previous else { return }
+                self.hasRead = true
+                self.previous = count
+                guard let count else {
+                    CodexBarLog.recordAgentCount("Agent count unavailable")
+                    return
+                }
+                CodexBarLog.recordAgentCount(
+                    "Agent count total=\(count.total) Claude sessions=\(count.claude.sessions) " +
+                        "subagents=\(count.claude.subagents) Codex sessions=\(count.codex.sessions) " +
+                        "subagents=\(count.codex.subagents) observed=\(count.partial)")
+            }
+        }
+    }
+
+    private static let audit = Audit()
 
     private enum Engine {
         case claude
@@ -88,6 +113,12 @@ struct LiveAgentCount: Equatable, Sendable {
     }
 
     static func read() -> Self? {
+        let count = self.readHost()
+        self.audit.record(count)
+        return count
+    }
+
+    private static func readHost() -> Self? {
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
@@ -144,6 +175,7 @@ struct LiveAgentCount: Equatable, Sendable {
         // A ready process can be idle or run many agents. T3 owns turn and child lifecycle.
         var count = verifiedServer == nil ? Self() : self.readT3(database: database) ?? Self(partial: true)
         var standalone: [Int: Engine] = [:]
+        var codexApps: Set<Int> = []
         for process in hostProcesses {
             let words = process.words
             // A script can look like an agent in ps while its executable is Python or a shell.
@@ -167,6 +199,14 @@ struct LiveAgentCount: Equatable, Sendable {
 
             if engine == .codex, args.first == "app-server" {
                 count.partial = true
+                // Desktop app servers can multiplex threads. Count the visible app session once.
+                if let bundle = path.range(of: "/Codex.app/Contents/"),
+                   let app = byPID[process.parent],
+                   app.command.hasPrefix(path[..<bundle.upperBound] + "MacOS/"),
+                   codexApps.insert(app.pid).inserted
+                {
+                    count.add(1, engine: .codex, child: false)
+                }
                 continue
             }
             // Standalone engines can host subagents in process. Mark that work as partial.
