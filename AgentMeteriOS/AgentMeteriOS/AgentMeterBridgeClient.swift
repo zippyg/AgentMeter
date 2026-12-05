@@ -75,6 +75,9 @@ struct AgentMeterBridgePairing: Equatable {
 
 struct AgentMeterBridgePairingInvitation: Equatable {
     static let currentVersion = "2"
+    static let codeVersion = "3"
+
+    var usesOneTimeCode: Bool { self.macPublicKey.isEmpty }
 
     let serviceName: String
     let serviceType: String
@@ -89,6 +92,7 @@ struct AgentMeterBridgePairingInvitation: Equatable {
         serviceType: String = AgentMeterBridgePairing.defaultServiceType,
         sessionID: String,
         macPublicKey: String,
+        usesOneTimeCode: Bool = false,
         directHost: String? = nil,
         tailscaleHost: String? = nil,
         directPort: UInt16? = nil)
@@ -101,7 +105,7 @@ struct AgentMeterBridgePairingInvitation: Equatable {
         guard !serviceName.isEmpty,
               serviceType == AgentMeterBridgePairing.defaultServiceType,
               Self.isValidBase64URL(sessionID, minDecodedBytes: 16),
-              Self.isValidBase64URL(macPublicKey, minDecodedBytes: 32)
+              usesOneTimeCode ? macPublicKey.isEmpty : Self.isValidBase64URL(macPublicKey, minDecodedBytes: 32)
         else {
             return nil
         }
@@ -121,11 +125,11 @@ struct AgentMeterBridgePairingInvitation: Equatable {
         func value(_ name: String) -> String? {
             items.first { $0.name == name }?.value
         }
-        guard value("v") == Self.currentVersion,
+        let usesOneTimeCode = value("v") == Self.codeVersion
+        guard usesOneTimeCode || value("v") == Self.currentVersion,
               value("token") == nil,
               let serviceName = value("service"),
-              let sessionID = value("session"),
-              let macPublicKey = value("macKey")
+              let sessionID = value("session")
         else {
             return nil
         }
@@ -133,7 +137,8 @@ struct AgentMeterBridgePairingInvitation: Equatable {
             serviceName: serviceName,
             serviceType: value("type") ?? AgentMeterBridgePairing.defaultServiceType,
             sessionID: sessionID,
-            macPublicKey: macPublicKey,
+            macPublicKey: value("macKey") ?? "",
+            usesOneTimeCode: usesOneTimeCode,
             directHost: value("host"),
             tailscaleHost: value("tailscaleHost"),
             directPort: value("port").flatMap(UInt16.init))
@@ -276,6 +281,7 @@ enum AgentMeterBridgeError: Error, LocalizedError, Equatable {
     case snapshotRejected
     case keychainUnavailable
     case pairingCodeMismatch
+    case pairingUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -297,6 +303,8 @@ enum AgentMeterBridgeError: Error, LocalizedError, Equatable {
             "Keychain unavailable"
         case .pairingCodeMismatch:
             "Pairing code was not accepted"
+        case .pairingUnavailable:
+            "Start a new pairing code on the Mac"
         }
     }
 }
@@ -358,14 +366,98 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
         _ = try await self.fetchData(endpoint: endpoint, request: request, timeout: 5)
     }
 
+    struct NearbyMac: Identifiable, Sendable {
+        let name: String
+        let endpoint: NWEndpoint
+
+        var id: NWEndpoint { self.endpoint }
+    }
+
+    func nearbyMacs() -> AsyncStream<[NearbyMac]> {
+        let browser = NWBrowser(
+            for: .bonjour(type: AgentMeterBridgePairing.defaultServiceType, domain: nil), using: .tcp)
+        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            browser.browseResultsChangedHandler = { results, _ in
+                let devices = results.compactMap { result -> NearbyMac? in
+                    guard case let .service(name, _, _, _) = result.endpoint else { return nil }
+                    return NearbyMac(name: name, endpoint: result.endpoint)
+                }
+                continuation.yield(devices.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+            }
+            browser.stateUpdateHandler = { state in
+                if case .failed = state { continuation.finish() }
+            }
+            continuation.onTermination = { _ in browser.cancel() }
+            browser.start(queue: self.queue)
+        }
+    }
+
+    static func manualPairingEndpoint(_ address: String) -> NWEndpoint? {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: "http://\(trimmed)"),
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil,
+              components.path.isEmpty, components.query == nil, components.fragment == nil,
+              let port = UInt16(exactly: components.port ?? 60975)
+        else { return nil }
+        return Self.endpoint(host: host, port: port)
+    }
+
+    func completeCodePairing(endpoint: NWEndpoint, code: String, timeout: TimeInterval = 8)
+        async throws -> AgentMeterBridgePairing
+    {
+        struct Start: Decodable { let invitation: URL }
+        let data = try await self.fetchData(
+            endpoint: endpoint, request: AgentMeterBridgeHTTPRequestBuilder.pairingRequest("/pair/start"),
+            timeout: timeout)
+        let start = try JSONDecoder().decode(Start.self, from: data)
+        guard let invitation = AgentMeterBridgePairingInvitation(url: start.invitation), invitation.usesOneTimeCode else {
+            throw AgentMeterBridgeError.badResponse
+        }
+        return try await self.exchangeCode(endpoint: endpoint, invitation: invitation, code: code, timeout: timeout)
+    }
+
+    private func exchangeCode(
+        endpoint: NWEndpoint, invitation: AgentMeterBridgePairingInvitation, code: String, timeout: TimeInterval)
+        async throws -> AgentMeterBridgePairing
+    {
+        struct Reply: Decodable {
+            let attempt: String
+            let share: String
+        }
+        guard AgentMeterPairingCodeExchange.isValidCode(code) else {
+            throw AgentMeterBridgeError.pairingCodeMismatch
+        }
+        let session = invitation.sessionID
+        let exchange = try AgentMeterPairingCodeExchange(code: code, session: session, phone: true)
+        let request = AgentMeterBridgeHTTPRequestBuilder.pairingRequest("/pair/exchange", [
+            URLQueryItem(name: "session", value: session),
+            URLQueryItem(name: "share", value: exchange.share.agentMeterBase64URLEncodedString()),
+        ])
+        let reply = try JSONDecoder().decode(Reply.self, from: await self.fetchData(
+            endpoint: endpoint, request: request, timeout: timeout))
+        guard let share = Data(agentMeterBase64URL: reply.share) else { throw AgentMeterBridgeError.badResponse }
+        let key = try exchange.key(peerShare: share)
+        let context = AgentMeterPairingCodeExchange.context(session: session, attempt: reply.attempt)
+        let proof = AgentMeterPairingCodeExchange.proof(key: key, context: context)
+        let finish = AgentMeterBridgeHTTPRequestBuilder.pairingRequest("/pair/finish", [
+            URLQueryItem(name: "session", value: session),
+            URLQueryItem(name: "attempt", value: reply.attempt),
+            URLQueryItem(name: "proof", value: proof.agentMeterBase64URLEncodedString()),
+        ])
+        let data = try await self.finishPairing(endpoint: endpoint, request: finish, timeout: timeout)
+        let payloadKey = AgentMeterPairingCodeExchange.derive(key, purpose: "payload", context: context)
+        return try Self.decodePairing(data, session: session, payloadKey: payloadKey, context: context)
+    }
+
     func completePairing(
         invitation: AgentMeterBridgePairingInvitation,
         code rawCode: String,
         timeout: TimeInterval = 8)
         async throws -> AgentMeterBridgePairing
     {
-        let code = AgentMeterBridgePairingCrypto.normalizedCode(rawCode)
-        guard code.count == AgentMeterBridgePairingCrypto.pairingCodeLength else {
+        let code = invitation.usesOneTimeCode ? rawCode : AgentMeterBridgePairingCrypto.normalizedCode(rawCode)
+        if !invitation.usesOneTimeCode, code.count != AgentMeterBridgePairingCrypto.pairingCodeLength {
             throw AgentMeterBridgeError.pairingCodeMismatch
         }
         let homeTimeout = invitation.tailscaleHost == nil ? timeout : min(timeout, 2)
@@ -377,8 +469,12 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
                     serviceName: invitation.serviceName, serviceType: invitation.serviceType, timeout: homeTimeout)
             },
             request: { endpoint, route in
-                try await self.completePairing(
-                    endpoint: endpoint, invitation: invitation, code: code, timeout: route == .home ? homeTimeout : timeout)
+                let timeout = route == .home ? homeTimeout : timeout
+                if invitation.usesOneTimeCode {
+                    return try await self.exchangeCode(endpoint: endpoint, invitation: invitation, code: code, timeout: timeout)
+                }
+                return try await self.completePairing(
+                    endpoint: endpoint, invitation: invitation, code: code, timeout: timeout)
             })
         return pairing
     }
@@ -524,23 +620,30 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
             sessionID: invitation.sessionID,
             clientPublicKey: clientPublicKey,
             proof: proof)
-        let data: Data
+        let data = try await self.finishPairing(endpoint: endpoint, request: request, timeout: timeout)
+        let payloadKey = AgentMeterBridgePairingCrypto.derivedKey(
+            from: sharedSecret, purpose: "payload", context: context)
+        return try Self.decodePairing(data, session: invitation.sessionID, payloadKey: payloadKey, context: context)
+    }
+
+    private func finishPairing(endpoint: NWEndpoint, request: String, timeout: TimeInterval) async throws -> Data {
         do {
-            data = try await self.fetchData(endpoint: endpoint, request: request, timeout: timeout)
+            return try await self.fetchData(endpoint: endpoint, request: request, timeout: timeout)
         } catch AgentMeterBridgeError.unauthorized {
             throw AgentMeterBridgeError.pairingCodeMismatch
         }
+    }
+
+    private static func decodePairing(_ data: Data, session: String, payloadKey: SymmetricKey, context: Data)
+        throws -> AgentMeterBridgePairing
+    {
         let response = try JSONDecoder().decode(PairingResponse.self, from: data)
         guard response.schemaVersion == 1,
-              response.sessionID == invitation.sessionID,
+              response.sessionID == session,
               let sealedData = Data(agentMeterBase64URL: response.encryptedPayload)
         else {
             throw AgentMeterBridgeError.badResponse
         }
-        let payloadKey = AgentMeterBridgePairingCrypto.derivedKey(
-            from: sharedSecret,
-            purpose: "payload",
-            context: context)
         let sealedBox = try ChaChaPoly.SealedBox(combined: sealedData)
         let payloadData = try ChaChaPoly.open(sealedBox, using: payloadKey, authenticating: context)
         let payload = try JSONDecoder().decode(PairingPayload.self, from: payloadData)
@@ -568,7 +671,8 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                let box = AgentMeterBridgeConnectionBox(continuation: continuation)
+                let box = AgentMeterBridgeConnectionBox(
+                    continuation: continuation, isPairing: request.hasPrefix("GET /pair/"))
                 box.connection = connection
                 connection.stateUpdateHandler = { state in
                     switch state {
@@ -672,14 +776,18 @@ enum AgentMeterBridgeHTTPRequestBuilder {
     }
 
     static func pairingFinishRequest(sessionID: String, clientPublicKey: String, proof: String) -> String {
-        var components = URLComponents()
-        components.path = "/pair/finish"
-        components.queryItems = [
+        self.pairingRequest("/pair/finish", [
             URLQueryItem(name: "session", value: sessionID),
             URLQueryItem(name: "clientKey", value: clientPublicKey),
             URLQueryItem(name: "proof", value: proof),
-        ]
-        let target = components.string ?? "/pair/finish"
+        ])
+    }
+
+    static func pairingRequest(_ path: String, _ query: [URLQueryItem] = []) -> String {
+        var components = URLComponents()
+        components.path = path
+        components.queryItems = query.isEmpty ? nil : query
+        let target = components.string ?? path
         let lines = [
             "GET \(target) HTTP/1.1",
             "Host: agentmeter.local",
@@ -697,9 +805,11 @@ private final class AgentMeterBridgeConnectionBox: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer = Data()
     private var continuation: CheckedContinuation<Data, Error>?
+    private let isPairing: Bool
 
-    init(continuation: CheckedContinuation<Data, Error>) {
+    init(continuation: CheckedContinuation<Data, Error>, isPairing: Bool) {
         self.continuation = continuation
+        self.isPairing = isPairing
     }
 
     func receive() {
@@ -707,7 +817,7 @@ private final class AgentMeterBridgeConnectionBox: @unchecked Sendable {
             if let data, !data.isEmpty {
                 self.buffer.append(data)
             }
-            if let response = Self.responsePayloadIfComplete(self.buffer) {
+            if let response = Self.responsePayloadIfComplete(self.buffer, isPairing: self.isPairing) {
                 switch response {
                 case let .body(body):
                     self.succeed(body)
@@ -747,7 +857,7 @@ private final class AgentMeterBridgeConnectionBox: @unchecked Sendable {
         resume(continuation)
     }
 
-    private static func responsePayloadIfComplete(_ data: Data) -> AgentMeterBridgeHTTPPayload? {
+    private static func responsePayloadIfComplete(_ data: Data, isPairing: Bool) -> AgentMeterBridgeHTTPPayload? {
         let separator = Data("\r\n\r\n".utf8)
         guard let headerRange = data.range(of: separator),
               let headerText = String(
@@ -757,7 +867,9 @@ private final class AgentMeterBridgeConnectionBox: @unchecked Sendable {
             return nil
         }
         let lines = headerText.components(separatedBy: "\r\n")
-        guard let statusLine = lines.first else { return nil }
+        guard let status = lines.first?.split(separator: " ").dropFirst().first.flatMap({ Int($0) }) else {
+            return .error(.badResponse)
+        }
         let bodyStart = headerRange.upperBound
         let contentLength = lines.compactMap { line -> Int? in
             let parts = line.split(separator: ":", maxSplits: 1)
@@ -768,17 +880,18 @@ private final class AgentMeterBridgeConnectionBox: @unchecked Sendable {
             }
             return Int(parts[1].trimmingCharacters(in: .whitespacesAndNewlines))
         }.first
-        guard let contentLength,
+        guard let contentLength, contentLength >= 0,
               data.count - bodyStart >= contentLength
         else {
             return nil
         }
-        if statusLine.contains("200") {
+        if status == 200 {
             return .body(data[bodyStart..<(bodyStart + contentLength)])
         }
-        if statusLine.contains("401") {
+        if status == 401 {
             return .error(.unauthorized)
         }
+        if status == 404, isPairing { return .error(.pairingUnavailable) }
         return .error(.badResponse)
     }
 }
@@ -788,7 +901,7 @@ private enum AgentMeterBridgeHTTPPayload {
     case error(AgentMeterBridgeError)
 }
 
-private enum AgentMeterBridgePairingCrypto {
+enum AgentMeterBridgePairingCrypto {
     static let pairingCodeLength = 12
     private static let pairingCodeAlphabet = Set("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
 

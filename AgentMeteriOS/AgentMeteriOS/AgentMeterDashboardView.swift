@@ -1,3 +1,4 @@
+import Network
 import SwiftUI
 import UniformTypeIdentifiers
 import WidgetKit
@@ -37,19 +38,15 @@ private enum AgentMeterAppearance: String, CaseIterable, Identifiable {
 }
 
 struct AgentMeterDashboardView: View {
-    private static let pairingCodeAlphabet = Set("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
-    private static let pairingCodeLength = 12
-
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage(AgentMeterPhoneSettings.usageRangeKey, store: AgentMeterPhoneSettings.sharedDefaults)
     private var usageRangeRawValue = AgentMeterUsageRange.currentSession.rawValue
     @AppStorage(AgentMeterPhoneSettings.appearanceKey, store: AgentMeterPhoneSettings.sharedDefaults)
     private var appearanceRawValue = AgentMeterAppearance.system.rawValue
-    @StateObject private var model = AgentMeterSnapshotModel()
+    @State private var model = AgentMeterSnapshotModel()
     @State private var activityStatus = "Not running"
     @State private var isImportingSnapshot = false
-    @State private var pairingCode = ""
+    @State private var showingMacPicker = false
     #if DEBUG
     @State private var didHandleLaunchAutomation = false
     private static let autostartLiveActivityEnvironmentKey = "AGENTMETER_AUTOSTART_LIVE_ACTIVITY"
@@ -80,18 +77,20 @@ struct AgentMeterDashboardView: View {
         let insights = AgentMeterPhoneInsights(snapshot: self.snapshot, referenceDate: referenceDate)
         return NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        self.summaryHeader(referenceDate: context.date)
-                    }
-                    pairingPanel
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    AgentMeterSyncHeader(model: self.model)
+                    self.pairingControls
                     self.liveDetails(referenceDate: referenceDate)
                     UsageRangePicker(selection: self.$usageRangeRawValue)
                     InsightsGrid(
                         insights: insights,
                         range: self.selectedRange,
                         referenceDate: referenceDate)
-                    providerGrid(referenceDate: referenceDate)
+                        .equatable()
+                    ForEach(self.snapshot.dashboardProviders) { provider in
+                        ProviderCard(provider: provider, range: self.selectedRange, referenceDate: referenceDate)
+                            .equatable()
+                    }
                     liveActivityControls
                 }
                 .padding(18)
@@ -150,107 +149,19 @@ struct AgentMeterDashboardView: View {
         }
     }
 
-    private func summaryHeader(referenceDate: Date) -> some View {
-        let status = self.statusText(at: referenceDate)
-        let title = HStack(spacing: 10) {
-            AgentMeterIdentityMark(size: 28)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Claude + Codex").font(.headline)
-                if !self.snapshot.isEmpty {
-                    Text(self.model.bridgeStatus.updateLabel(snapshotDate: self.snapshot.generatedAt, now: referenceDate))
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        return VStack(alignment: .leading, spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    title.fixedSize()
-                    Spacer()
-                    self.statusPill(status)
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    title
-                    self.statusPill(status)
-                }
-            }
-            Label(self.model.sourceMessage, systemImage: self.snapshot.isSampleData || self.snapshot.isEmpty ? "exclamationmark.triangle" : "externaldrive")
-                .font(.footnote)
-                .foregroundStyle(self.snapshot.isSampleData || self.snapshot.isEmpty ? .orange : .secondary)
-            Label(self.model.bridgeMessage, systemImage: "antenna.radiowaves.left.and.right")
-                .font(.footnote)
-                .foregroundStyle(self.model.bridgeMessage.hasPrefix("Live") ? .green : .secondary)
-        }
-        .padding(16)
-        .background(.background, in: RoundedRectangle(cornerRadius: 8))
-    }
-
     @ViewBuilder
-    private var pairingPanel: some View {
-        if let invitation = self.model.pendingPairingInvitation {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Pair \(invitation.serviceName)")
-                    .font(.headline)
-                Text("Enter the one-time code shown on your Mac.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    TextField("Code", text: self.$pairingCode)
-                        .textContentType(.oneTimeCode)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                        .keyboardType(.asciiCapable)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Pair") {
-                        self.model.completePendingPairing(code: self.pairingCode)
-                        self.pairingCode = ""
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(self.model.isCompletingPairing || self.normalizedPairingCode.count != Self.pairingCodeLength)
-                    Button("Cancel") {
-                        self.pairingCode = ""
-                        self.model.cancelPendingPairing()
-                    }
-                    .buttonStyle(.bordered)
-                }
+    private var pairingControls: some View {
+        Button("Pair with Mac", systemImage: "desktopcomputer") { self.showingMacPicker = true }
+            .buttonStyle(.bordered)
+            .sheet(isPresented: self.$showingMacPicker) {
+                AgentMeterMacPicker(model: self.model)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
-            .background(.background, in: RoundedRectangle(cornerRadius: 8))
+        if let name = self.model.pendingPairingInvitation?.serviceName ?? self.model.pairingMacName {
+            AgentMeterCodeEntry(
+                model: self.model, name: name,
+                isNumeric: self.model.pendingPairingInvitation?.usesOneTimeCode ?? true)
+                .id(self.model.pendingPairingInvitation?.sessionID ?? name)
         }
-    }
-
-    private var normalizedPairingCode: String {
-        self.pairingCode.uppercased().filter { character in
-            Self.pairingCodeAlphabet.contains(character)
-        }
-    }
-
-    private func statusPill(_ status: String) -> some View {
-        let tint: Color = switch status {
-        case "Live": .green
-        case "Stale", "Sample", "No data": .orange
-        case "Partial": .yellow
-        default: .secondary
-        }
-        return Text(status)
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(tint.opacity(0.18), in: Capsule())
-            .foregroundStyle(tint)
-    }
-
-    private func statusText(at now: Date) -> String {
-        if self.snapshot.isEmpty { return "No data" }
-        if self.snapshot.isSampleData { return "Sample" }
-        let received = self.model.bridgeStatus.lastReceivedAt != nil
-        if self.snapshot.isStale(reference: now) || (received && self.model.bridgeStatus.isStale(at: now)) {
-            return "Stale"
-        }
-        if self.snapshot.hasStaleProvider(reference: now) { return "Partial" }
-        return received ? "Live" : "Cached"
     }
 
     @ViewBuilder
@@ -270,7 +181,7 @@ struct AgentMeterDashboardView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Work seats").font(.headline).accessibilityAddTraits(.isHeader)
                 ForEach(seats) { seat in
-                    WorkSeatCard(seat: seat, referenceDate: referenceDate)
+                    WorkSeatCard(seat: seat, referenceDate: referenceDate).equatable()
                 }
             }
         }
@@ -295,18 +206,6 @@ struct AgentMeterDashboardView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .font(.subheadline)
-    }
-
-    private func providerGrid(referenceDate: Date) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: self.providerCardMinimumWidth), spacing: 12)], spacing: 12) {
-            ForEach(self.snapshot.providers) { provider in
-                ProviderCard(provider: provider, range: self.selectedRange, referenceDate: referenceDate)
-            }
-        }
-    }
-
-    private var providerCardMinimumWidth: CGFloat {
-        self.dynamicTypeSize.isAccessibilitySize ? 260 : 275
     }
 
     @ViewBuilder
@@ -470,6 +369,131 @@ struct AgentMeterDashboardView: View {
     }
 }
 
+private struct AgentMeterSyncHeader: View {
+    let model: AgentMeterSnapshotModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                AgentMeterIdentityMark(size: 28)
+                Text("Claude + Codex").font(.headline)
+            }
+            if self.model.isForeground, self.model.bridgeMessage.hasPrefix("Live from "),
+               let received = self.model.bridgeStatus.lastReceivedAt {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let seconds = max(0, Int(context.date.timeIntervalSince(received)))
+                    Label("\(self.model.bridgeMessage) · updated \(seconds)s ago",
+                          systemImage: "antenna.radiowaves.left.and.right")
+                        .foregroundStyle(.green)
+                }
+            } else if self.model.sourceMessage == "Mac bridge live" {
+                Text("Cached Mac snapshot · not live")
+                    .foregroundStyle(.secondary)
+            } else if self.model.snapshot.isEmpty || self.model.snapshot.isSampleData {
+                Text(self.model.sourceMessage)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Imported snapshot · not live")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.footnote)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(.background, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct AgentMeterMacPicker: View {
+    let model: AgentMeterSnapshotModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var nearby: [AgentMeterBridgeClient.NearbyMac] = []
+    @State private var address = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Nearby Macs") {
+                    if self.nearby.isEmpty {
+                        Text("Looking for Macs on your network…").foregroundStyle(.secondary)
+                    }
+                    ForEach(self.nearby) { mac in
+                        Button(mac.name) { self.select(mac.name, endpoint: mac.endpoint) }
+                    }
+                }
+                Section("Mac address") {
+                    TextField("Host or IP address with port", text: self.$address)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("Use Address") {
+                        guard let endpoint = AgentMeterBridgeClient.manualPairingEndpoint(self.address) else { return }
+                        self.select(self.address, endpoint: endpoint)
+                    }
+                    .disabled(AgentMeterBridgeClient.manualPairingEndpoint(self.address) == nil)
+                }
+            }
+            .navigationTitle("Pair with Mac")
+            .toolbar { Button("Cancel") { self.dismiss() } }
+            .task {
+                for await devices in self.model.nearbyMacs() {
+                    self.nearby = devices
+                }
+            }
+        }
+    }
+
+    private func select(_ name: String, endpoint: NWEndpoint) {
+        self.model.selectMac(name: name, endpoint: endpoint)
+        self.dismiss()
+    }
+}
+
+private struct AgentMeterCodeEntry: View {
+    let model: AgentMeterSnapshotModel
+    let name: String
+    let isNumeric: Bool
+    @State private var code = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Pair \(self.name)").font(.headline)
+            Text("Enter the one-time code shown on your Mac.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            if let error = self.model.pairingError {
+                Text(error).font(.footnote).foregroundStyle(.red)
+            }
+            TextField("Code", text: self.$code)
+                .textContentType(.oneTimeCode)
+                .textInputAutocapitalization(self.isNumeric ? .never : .characters)
+                .autocorrectionDisabled()
+                .keyboardType(self.isNumeric ? .numberPad : .asciiCapable)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Button("Pair") {
+                    self.model.completePendingPairing(code: self.code)
+                    self.code = ""
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(self.model.isCompletingPairing || !self.validCode)
+                Button("Cancel") { self.model.cancelPendingPairing() }
+                    .buttonStyle(.bordered)
+                    .disabled(self.model.isCompletingPairing)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(.background, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var validCode: Bool {
+        if self.isNumeric { return AgentMeterPairingCodeExchange.isValidCode(self.code) }
+        return AgentMeterBridgePairingCrypto.normalizedCode(self.code).count
+            == AgentMeterBridgePairingCrypto.pairingCodeLength
+    }
+}
+
 private struct UsageRangePicker: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Binding var selection: String
@@ -502,11 +526,15 @@ private struct UsageRangePicker: View {
     }
 }
 
-private struct InsightsGrid: View {
+private struct InsightsGrid: View, Equatable {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let insights: AgentMeterPhoneInsights
     let range: AgentMeterUsageRange
     let referenceDate: Date
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.insights == rhs.insights && lhs.range == rhs.range && lhs.referenceDate == rhs.referenceDate
+    }
 
     private var totals: AgentMeterRangeTotals {
         self.insights.totals(for: self.range)
@@ -514,24 +542,22 @@ private struct InsightsGrid: View {
 
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: self.tileMinimumWidth), spacing: 10)], spacing: 10) {
-            InsightTile(
-                title: "\(self.range.shortTitle) tokens",
-                value: AgentMeterFormat.compactNumber(self.totals.tokens),
-                systemImage: "number")
-            InsightTile(
-                title: "\(self.range.shortTitle) cost",
-                value: AgentMeterFormat.money(
-                    self.totals.costUSD,
-                    currencyCode: self.insights.currencyCode),
-                systemImage: "creditcard")
-            InsightTile(
-                title: "Peak",
-                value: self.peakText,
-                systemImage: "gauge.with.dots.needle.67percent")
-            InsightTile(
-                title: "Next reset",
-                value: self.resetText,
-                systemImage: "clock.arrow.circlepath")
+            if let tokens = self.totals.tokens {
+                InsightTile(title: "\(self.range.shortTitle) tokens",
+                            value: AgentMeterFormat.compactNumber(tokens), systemImage: "number")
+            }
+            if let cost = self.totals.costUSD {
+                InsightTile(title: "\(self.range.shortTitle) cost",
+                            value: AgentMeterFormat.money(cost, currencyCode: self.insights.currencyCode),
+                            systemImage: "creditcard")
+            }
+            if let usage = self.totals.peakUsage {
+                InsightTile(title: "Peak", value: "\(usage.displayName) \(AgentMeterFormat.percent(usage.usedPercent))",
+                            systemImage: "gauge.with.dots.needle.67percent")
+            }
+            if let resetText = self.resetText {
+                InsightTile(title: "Next reset", value: resetText, systemImage: "clock.arrow.circlepath")
+            }
         }
     }
 
@@ -539,13 +565,8 @@ private struct InsightsGrid: View {
         self.dynamicTypeSize.isAccessibilitySize ? 220 : 145
     }
 
-    private var peakText: String {
-        guard let usage = self.totals.peakUsage else { return "NA" }
-        return "\(usage.displayName) \(AgentMeterFormat.percent(usage.usedPercent))"
-    }
-
-    private var resetText: String {
-        guard let reset = self.insights.nextReset else { return "NA" }
+    private var resetText: String? {
+        guard let reset = self.insights.nextReset else { return nil }
         let text = AgentMeterFormat.resetMetricText(
             resetsAt: reset.resetsAt,
             resetDescription: reset.resetDescription,
@@ -580,44 +601,40 @@ private struct InsightTile: View {
     }
 }
 
-private struct ProviderCard: View {
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .headline) private var wordmarkHeight: CGFloat = 18
+private struct ProviderCard: View, Equatable {
     let provider: AgentMeterPhoneProvider
     let range: AgentMeterUsageRange
     let referenceDate: Date
 
-    private var rangeUsage: AgentMeterRangeUsage {
-        self.provider.usage(for: self.range, generatedAt: self.provider.updatedAt)
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            let header = AgentMeterProviderLockup(
-                    providerID: self.provider.usageProviderID,
-                    fallbackTitle: self.provider.displayName,
-                    iconSize: 22,
-                    wordmarkHeight: min(self.wordmarkHeight, 30))
-            let status = Text(self.displayStatus.rawValue.capitalized)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(self.displayStatus == .ok ? .green : .orange)
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    header.fixedSize()
-                    Spacer()
-                    status.fixedSize()
-                }
-                VStack(alignment: .leading) {
-                    header
-                    status
-                }
-            }
+        let rangeUsage = self.provider.usage(for: self.range, generatedAt: self.provider.updatedAt)
+        VStack(alignment: .leading, spacing: 8) {
+            AgentMeterProviderLockup(
+                providerID: self.provider.usageProviderID,
+                fallbackTitle: self.provider.displayName,
+                iconSize: 18,
+                wordmarkHeight: 16)
             if let label = self.provider.accountDisplayLabel {
                 Text(label).font(.caption).foregroundStyle(.secondary)
             }
-            if let spend = self.provider.spend, let used = spend.used {
-                Text("Extra usage: \(used.formatted()) \(spend.currencyCode)")
+            ForEach(self.provider.windows) { window in
+                if let percent = window.usedPercent {
+                    let isStale = self.provider.isStale(reference: self.referenceDate)
+                    CompactQuotaRow(
+                        title: window.title, percent: percent,
+                        reset: isStale ? nil : AgentMeterFormat.resetText(for: window, from: self.referenceDate),
+                        tint: self.provider.usageProviderID == "claude" ? AgentMeterProviderAsset.claudeTint : .accentColor)
+                }
+            }
+            if let cost = rangeUsage.costUSD {
+                Text("\(self.range.shortTitle) cost: \(AgentMeterFormat.money(cost, currencyCode: self.provider.tokenUsage?.currencyCode ?? "USD"))")
                     .font(.caption)
+            }
+            if let tokens = rangeUsage.tokens {
+                Text("\(self.range.shortTitle) tokens: \(AgentMeterFormat.compactNumber(tokens))").font(.caption)
+            }
+            if let spend = self.provider.spend, let used = spend.used {
+                Text("Extra usage: \(used.formatted()) \(spend.currencyCode)").font(.caption)
             }
             if let credits = self.provider.creditsRemaining {
                 Text("Credits remaining: \(credits.formatted())").font(.caption)
@@ -625,96 +642,40 @@ private struct ProviderCard: View {
             if let used = self.provider.creditsUsed {
                 Text("Credits used (reported history): \(used.formatted())").font(.caption)
             }
-            ForEach(self.provider.windows) { window in
-                UsageWindowRow(
-                    window: window,
-                    projection: self.provider.paceProjection(for: window, referenceDate: self.referenceDate),
-                    showsTiming: !self.provider.isStale(reference: self.referenceDate),
-                    referenceDate: self.referenceDate)
-            }
-            DailyUsageChart(provider: self.provider)
-            Divider()
-            LazyVGrid(columns: self.valueTileColumns, alignment: .leading, spacing: 10) {
-                ValueTile(title: "\(self.range.shortTitle) cost", value: AgentMeterFormat.money(
-                    self.rangeUsage.costUSD,
-                    currencyCode: self.provider.tokenUsage?.currencyCode ?? "USD"))
-                ValueTile(title: "\(self.range.shortTitle) tokens", value: AgentMeterFormat.compactNumber(self.rangeUsage.tokens))
-                ValueTile(title: "Source", value: self.provider.source.confidence.rawValue)
+            if !self.provider.dailyUsage.isEmpty {
+                DisclosureGroup("Daily usage") { DailyUsageChart(provider: self.provider) }
+                    .font(.caption)
             }
         }
-        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
         .background(.background, in: RoundedRectangle(cornerRadius: 8))
     }
-
-    private var valueTileColumns: [GridItem] {
-        let minimumWidth: CGFloat = self.dynamicTypeSize.isAccessibilitySize ? 170 : 76
-        return [GridItem(.adaptive(minimum: minimumWidth), spacing: 10)]
-    }
-
-    private var displayStatus: AgentMeterPhoneProviderStatus {
-        self.provider.displayStatus(reference: self.referenceDate)
-    }
 }
 
-private struct UsageWindowRow: View {
-    let window: AgentMeterPhoneUsageWindow
-    let projection: AgentMeterPaceProjection?
-    let showsTiming: Bool
-    let referenceDate: Date
+private struct CompactQuotaRow: View {
+    let title: String
+    let percent: Double
+    let reset: String?
+    let tint: Color
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(self.window.title)
+                Text(self.title)
                 Spacer()
-                Text("\(AgentMeterFormat.percent(self.window.usedPercent)) used")
+                Text(AgentMeterFormat.percent(self.percent))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
-            PaceProjectionBar(window: self.window, projection: self.projection)
-            if self.showsTiming,
-               let resetText = self.window.resetsAt.map({ AgentMeterFormat.quotaResetText($0, from: self.referenceDate) })
-                   ?? AgentMeterFormat.resetText(for: self.window, from: self.referenceDate)
-            {
-                Text(resetText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if let projection {
-                Text(projection.label(referenceDate: self.referenceDate))
-                    .font(.caption)
-                    .foregroundStyle(projection.emptiesBeforeReset ? .orange : .secondary)
+            ProgressView(value: min(max(self.percent, 0), 100), total: 100)
+                .tint(self.tint)
+                .accessibilityLabel(self.title)
+            if let reset = self.reset {
+                Text(reset).foregroundStyle(.secondary)
             }
         }
-        .font(.subheadline)
-    }
-}
-
-private struct PaceProjectionBar: View {
-    let window: AgentMeterPhoneUsageWindow
-    let projection: AgentMeterPaceProjection?
-
-    private var usedFraction: Double {
-        min(max((self.window.usedPercent ?? 0) / 100, 0), 1)
-    }
-
-    var body: some View {
-        GeometryReader { proxy in
-            let width = proxy.size.width
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.secondary.opacity(0.15))
-                Capsule()
-                    .fill(Color.accentColor)
-                    .frame(width: max(4, width * self.usedFraction))
-                if let projection {
-                    Rectangle()
-                        .fill(projection.emptiesBeforeReset ? Color.orange : Color.secondary)
-                        .frame(width: 2)
-                        .offset(x: min(max(0, width * projection.markerPercent), max(0, width - 2)))
-                }
-            }
-        }
-        .frame(height: 8)
+        .font(.caption)
     }
 }
 
@@ -761,25 +722,7 @@ private struct DailyUsageChart: View {
     }
 }
 
-private struct ValueTile: View {
-    let title: String
-    let value: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(self.title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(self.value)
-                .font(.subheadline.weight(.semibold))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-private struct WorkSeatCard: View {
+private struct WorkSeatCard: View, Equatable {
     let seat: AgentMeterPhoneWorkSeat
     let referenceDate: Date
 
@@ -801,33 +744,21 @@ private struct WorkSeatCard: View {
                     pill
                 }
             }
-            self.quota("5h", percent: self.seat.fiveHour, reset: self.seat.fiveHourReset)
-            self.quota("Week", percent: self.seat.weekly, reset: self.seat.weeklyReset)
+            if let percent = self.seat.fiveHour {
+                CompactQuotaRow(
+                    title: "5h", percent: percent, reset: self.resetLabel(self.seat.fiveHourReset), tint: tint)
+            }
+            if let percent = self.seat.weekly {
+                CompactQuotaRow(
+                    title: "Week", percent: percent, reset: self.resetLabel(self.seat.weeklyReset), tint: tint)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
+        .padding(14)
         .background(.background, in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func quota(_ title: String, percent: Double?, reset: Date?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(title)
-                Spacer()
-                Text(percent.map { AgentMeterFormat.percent($0) } ?? "No reading")
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-            if let percent {
-                ProgressView(value: min(max(percent, 0), 100), total: 100)
-                    .tint(AgentMeterProviderAsset.claudeTint)
-                    .accessibilityLabel(title)
-            }
-            if let reset {
-                Text(AgentMeterFormat.quotaResetText(reset, from: self.referenceDate))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .font(.caption)
+    private func resetLabel(_ date: Date?) -> String? {
+        date.map { AgentMeterFormat.quotaResetText($0, from: self.referenceDate) }
     }
 }

@@ -403,7 +403,8 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
             serviceName: AgentMeterBridgeTokenStore.serviceName(),
             directHost: hosts.lan,
             tailscaleHost: hosts.tailscale,
-            directPort: activePort)
+            directPort: activePort,
+            oneTimeCode: true)
         else {
             self.presentLoginAlert(
                 title: "Could not start phone pairing",
@@ -411,7 +412,7 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
             return
         }
         self.preferencesSelection.phonePairingInvitation = invitation
-        self.openSettings(tab: .advanced)
+        self.openSettings(tab: .phone)
     }
 
     @objc func resetPhonePairings() {

@@ -7,7 +7,6 @@ import SwiftUI
 @MainActor
 struct AdvancedPane: View {
     @Bindable var settings: SettingsStore
-    var phoneActionController: @MainActor () -> StatusItemController? = { nil }
     @State private var isInstallingCLI = false
     @State private var cliStatus: String?
 
@@ -105,29 +104,6 @@ struct AdvancedPane: View {
 
                 Divider()
 
-                SettingsSection(title: "iPhone") {
-                    TimelineView(.periodic(from: .now, by: 2)) { _ in
-                        let count = AgentMeterBridgeTokenStore.pairedDeviceCount()
-                        Text("\(count) paired \(count == 1 ? "phone" : "phones")")
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Button("Start Phone Pairing") { self.phoneActionController()?.startPhonePairing() }
-                        Button("Reset Paired Phones") { self.phoneActionController()?.resetPhonePairings() }
-                    }
-                    HStack {
-                        Button(L("Export Snapshot...")) { self.phoneActionController()?.exportPhoneSnapshot() }
-                        Button(L("Copy Snapshot Path")) { self.phoneActionController()?.copyPhoneSnapshotPath() }
-                    }
-                }
-
-                Divider()
-
-                #if canImport(CryptoKit)
-                AgentMeterPhoneAlertsSettings()
-                Divider()
-                #endif
-
                 SettingsSection(
                     title: L("section_keychain_access"),
                     caption: L("keychain_access_caption"))
@@ -145,6 +121,42 @@ struct AdvancedPane: View {
     }
 }
 
+@MainActor
+struct AgentMeterPhonePane: View {
+    let phoneActionController: @MainActor () -> StatusItemController?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                SettingsSection(title: "iPhone") {
+                    TimelineView(.periodic(from: .now, by: 2)) { _ in
+                        let count = AgentMeterBridgeTokenStore.pairedDeviceCount()
+                        Text("\(count) paired \(count == 1 ? "phone" : "phones")")
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button("Pair iPhone") { self.phoneActionController()?.startPhonePairing() }
+                        Button("Reset Paired Phones") { self.phoneActionController()?.resetPhonePairings() }
+                    }
+                    HStack {
+                        Button(L("Export Snapshot...")) { self.phoneActionController()?.exportPhoneSnapshot() }
+                        Button(L("Copy Snapshot Path")) { self.phoneActionController()?.copyPhoneSnapshotPath() }
+                    }
+                }
+
+                Divider()
+
+                #if canImport(CryptoKit)
+                AgentMeterPhoneAlertsSettings()
+                #endif
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+    }
+}
+
 struct AgentMeterPhonePairingSheet: View {
     let invitation: AgentMeterBridgePairingInvitation
     @Environment(\.dismiss) private var dismiss
@@ -153,28 +165,30 @@ struct AgentMeterPhonePairingSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Pair iPhone with AgentMeter").font(.headline)
-            Text("Scan the QR code with your iPhone camera, then enter the pairing code.")
+            Text("On your iPhone, tap Pair with Mac, select this Mac, and enter this code.")
                 .foregroundStyle(.secondary)
-            if let qrImage = Self.qrImage(for: self.invitation.url) {
-                Image(decorative: qrImage, scale: 1)
-                    .interpolation(.none)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 248, height: 248)
-                    .padding(16)
-                    .background(.white)
-                    .frame(maxWidth: .infinity)
-                    .accessibilityLabel("iPhone pairing QR code")
-            }
             Text(self.invitation.displayCode)
-                .font(.title2.monospaced())
+                .font(.system(size: 44, weight: .semibold, design: .monospaced))
                 .textSelection(.enabled)
-            Text("The pairing code expires in 10 minutes.").foregroundStyle(.secondary)
-            Text(self.invitation.url.absoluteString)
-                .font(.footnote.monospaced())
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel("Pairing link: \(self.invitation.url.absoluteString)")
+            Text("Expires in 5 minutes or after 5 attempts. Close this window to get a new code.")
+                .foregroundStyle(.secondary)
+            if let port = self.invitation.directPort {
+                ForEach([self.invitation.directHost, self.invitation.tailscaleHost].compactMap { $0 }, id: \.self) { host in
+                    Text("\(host):\(port)").font(.footnote.monospaced()).textSelection(.enabled)
+                }
+            }
+            DisclosureGroup("Pair by link or QR code") {
+                if let qrImage = Self.qrImage(for: self.invitation.url) {
+                    Image(decorative: qrImage, scale: 1)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 200, height: 200)
+                        .padding(12)
+                        .background(.white)
+                        .accessibilityLabel("iPhone pairing QR code")
+                }
+            }
             HStack {
                 Button(self.copied ? "Link Copied" : "Copy Link") {
                     NSPasteboard.general.clearContents()

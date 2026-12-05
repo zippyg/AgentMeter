@@ -17,7 +17,8 @@ struct AgentMeterBridgePairingInvitation: Equatable, Identifiable, Sendable {
     var id: String { self.sessionID }
 
     var displayCode: String {
-        self.code
+        if self.code.count == 6 { return self.code }
+        return self.code
             .enumerated()
             .map { index, character in
                 index > 0 && index.isMultiple(of: 4) ? " \(character)" : String(character)
@@ -44,8 +45,9 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
         let serviceType: String
         let sessionID: String
         let code: String
-        let agreementKey: Curve25519.KeyAgreement // gitleaks:allow
-            .PrivateKey
+        let agreementKey: Curve25519.KeyAgreement.PrivateKey? // gitleaks:allow
+        let url: URL
+        var codeExchanges: [String: SymmetricKey] = [:]
         let publicKey: String
         let directHost: String?
         let tailscaleHost: String?
@@ -74,13 +76,14 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
 
     private let lock = NSLock()
     private var sessions: [String: PendingSession] = [:]
+    private var currentCodeSessionID: String?
     private let sessionTTL: TimeInterval
     private let maxAttempts: Int
 
     private static let pairingCodeAlphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
     private static let pairingCodeLength = 12
 
-    init(sessionTTL: TimeInterval = 10 * 60, maxAttempts: Int = 5) {
+    init(sessionTTL: TimeInterval = 5 * 60, maxAttempts: Int = 5) {
         self.sessionTTL = sessionTTL
         self.maxAttempts = maxAttempts
     }
@@ -91,16 +94,18 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
         directHost: String?,
         tailscaleHost: String? = nil,
         directPort: UInt16?,
-        now: Date = Date())
+        now: Date = Date(),
+        oneTimeCode: Bool = false)
         -> AgentMeterBridgePairingInvitation?
     {
-        guard let sessionID = Self.randomBase64URL(byteCount: 16),
-              let code = Self.randomCode(characterCount: Self.pairingCodeLength)
+        let code = oneTimeCode ? String(format: "%06d", Int.random(in: 0 ..< 1_000_000))
+            : Self.randomCode(characterCount: Self.pairingCodeLength)
+        guard let sessionID = Self.randomBase64URL(byteCount: 16), let code
         else {
             return nil
         }
-        let agreementKey = Curve25519.KeyAgreement.PrivateKey()
-        let publicKey = agreementKey.publicKey.rawRepresentation.agentMeterBase64URLEncodedString()
+        let agreementKey = oneTimeCode ? nil : Curve25519.KeyAgreement.PrivateKey()
+        let publicKey = agreementKey?.publicKey.rawRepresentation.agentMeterBase64URLEncodedString()
         guard let url = Self.invitationURL(
             serviceName: serviceName,
             serviceType: serviceType,
@@ -112,13 +117,18 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
         }
         self.lock.lock()
         self.pruneLocked(now: now)
+        if oneTimeCode {
+            if let previous = self.currentCodeSessionID { self.sessions.removeValue(forKey: previous) }
+            self.currentCodeSessionID = sessionID
+        }
         self.sessions[sessionID] = PendingSession(
             serviceName: serviceName,
             serviceType: serviceType,
             sessionID: sessionID,
             code: code,
             agreementKey: agreementKey,
-            publicKey: publicKey,
+            url: url,
+            publicKey: publicKey ?? "",
             directHost: directHost,
             tailscaleHost: tailscaleHost,
             directPort: directPort,
@@ -129,7 +139,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
             serviceName: serviceName,
             serviceType: serviceType,
             sessionID: sessionID,
-            publicKey: publicKey,
+            publicKey: publicKey ?? "",
             code: code,
             directHost: directHost,
             tailscaleHost: tailscaleHost,
@@ -159,7 +169,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
 
         self.lock.lock()
         self.pruneLocked(now: now)
-        guard var session = self.sessions[sessionID] else {
+        guard var session = self.sessions[sessionID], let agreementKey = session.agreementKey else {
             self.lock.unlock()
             return .failure(.sessionNotFound)
         }
@@ -190,7 +200,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
             clientPublicKey: encodedClientPublicKey)
         let sharedSecret: SharedSecret
         do {
-            sharedSecret = try session.agreementKey.sharedSecretFromKeyAgreement(with: clientPublicKey)
+            sharedSecret = try agreementKey.sharedSecretFromKeyAgreement(with: clientPublicKey)
         } catch {
             return .failure(.invalidRequest)
         }
@@ -211,6 +221,83 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
             return .failure(.sessionNotFound)
         }
         self.lock.unlock()
+        let payloadKey = AgentMeterBridgePairingCrypto.derivedKey(
+            from: sharedSecret, purpose: "payload", context: context)
+        return Self.seal(session: session, key: payloadKey, context: context, defaults: defaults, store: store)
+    }
+
+    func startCodePairing(now: Date = Date()) -> URL? {
+        self.lock.withLock {
+            guard let id = self.currentCodeSessionID, let session = self.sessions[id],
+                  now.timeIntervalSince(session.createdAt) < self.sessionTTL,
+                  session.attempts < self.maxAttempts
+            else { return nil }
+            return session.url
+        }
+    }
+
+    func exchangeCodeShare(sessionID: String, phoneShare: Data, now: Date = Date())
+        -> Result<[String: String], AgentMeterBridgePairingError>
+    {
+        self.lock.withLock {
+            guard var session = self.sessions[sessionID], session.agreementKey == nil else {
+                return .failure(.sessionNotFound)
+            }
+            guard now.timeIntervalSince(session.createdAt) < self.sessionTTL else {
+                self.sessions.removeValue(forKey: sessionID)
+                return .failure(.sessionExpired)
+            }
+            guard session.attempts < self.maxAttempts else { return .failure(.tooManyAttempts) }
+            session.attempts += 1
+            self.sessions[sessionID] = session
+            guard let exchange = try? AgentMeterPairingCodeExchange(code: session.code, session: sessionID, phone: false),
+                  let key = try? exchange.key(peerShare: phoneShare),
+                  let attempt = Self.randomBase64URL(byteCount: 16)
+            else { return .failure(.invalidRequest) }
+            session.codeExchanges[attempt] = key
+            self.sessions[sessionID] = session
+            return .success(["attempt": attempt, "share": exchange.share.agentMeterBase64URLEncodedString()])
+        }
+    }
+
+    func finishCodePairing(
+        sessionID: String, attempt: String, proof: String, now: Date = Date(),
+        defaults: UserDefaults = .standard,
+        store: any AgentMeterCredentialStoring = AgentMeterKeychainCredentialStore())
+        -> Result<Data, AgentMeterBridgePairingError>
+    {
+        let context = AgentMeterPairingCodeExchange.context(session: sessionID, attempt: attempt)
+        let result: Result<(PendingSession, SymmetricKey), AgentMeterBridgePairingError> = self.lock.withLock {
+            guard var session = self.sessions[sessionID], session.agreementKey == nil else {
+                return .failure(.sessionNotFound)
+            }
+            guard now.timeIntervalSince(session.createdAt) < self.sessionTTL else {
+                self.sessions.removeValue(forKey: sessionID)
+                return .failure(.sessionExpired)
+            }
+            guard let key = session.codeExchanges.removeValue(forKey: attempt) else {
+                return .failure(.invalidRequest)
+            }
+            let expected = AgentMeterPairingCodeExchange.proof(key: key, context: context)
+            guard AgentMeterBridgeRequestAuth.constantTimeEquals(proof, expected.agentMeterBase64URLEncodedString())
+            else {
+                self.sessions[sessionID] = session
+                return .failure(.badProof)
+            }
+            self.sessions.removeValue(forKey: sessionID)
+            return .success((session, key))
+        }
+        return result.flatMap { session, key in
+            let payloadKey = AgentMeterPairingCodeExchange.derive(key, purpose: "payload", context: context)
+            return Self.seal(session: session, key: payloadKey, context: context, defaults: defaults, store: store)
+        }
+    }
+
+    private static func seal(
+        session: PendingSession, key: SymmetricKey, context: Data, defaults: UserDefaults,
+        store: any AgentMeterCredentialStoring)
+        -> Result<Data, AgentMeterBridgePairingError>
+    {
         guard let secret = AgentMeterBridgeTokenStore.createDeviceSecret(defaults: defaults, store: store) else {
             return .failure(.keychainUnavailable)
         }
@@ -226,11 +313,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
             directPort: session.directPort)
         do {
             let payloadData = try JSONEncoder().encode(payload)
-            let payloadKey = AgentMeterBridgePairingCrypto.derivedKey(
-                from: sharedSecret,
-                purpose: "payload",
-                context: context)
-            let sealed = try ChaChaPoly.seal(payloadData, using: payloadKey, authenticating: context)
+            let sealed = try ChaChaPoly.seal(payloadData, using: key, authenticating: context)
             let response = PairingResponse(
                 schemaVersion: 1,
                 sessionID: session.sessionID,
@@ -252,7 +335,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
         serviceName: String,
         serviceType: String,
         sessionID: String,
-        publicKey: String,
+        publicKey: String?,
         directEndpoint: (lan: String?, tailscale: String?, port: UInt16?))
         -> URL?
     {
@@ -260,12 +343,12 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
         components.scheme = "agentmeter"
         components.host = "pair"
         var queryItems = [
-            URLQueryItem(name: "v", value: "2"),
+            URLQueryItem(name: "v", value: publicKey == nil ? "3" : "2"),
             URLQueryItem(name: "service", value: serviceName),
             URLQueryItem(name: "type", value: serviceType),
             URLQueryItem(name: "session", value: sessionID),
-            URLQueryItem(name: "macKey", value: publicKey),
         ]
+        if let publicKey { queryItems.append(URLQueryItem(name: "macKey", value: publicKey)) }
         if let directPort = directEndpoint.port {
             let hosts = [("host", directEndpoint.lan), ("tailscaleHost", directEndpoint.tailscale)]
                 .compactMap { name, host -> URLQueryItem? in

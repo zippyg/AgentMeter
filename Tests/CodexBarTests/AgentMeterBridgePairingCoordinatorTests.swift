@@ -134,6 +134,105 @@ struct AgentMeterBridgePairingCoordinatorTests {
             defaults: defaults,
             store: store) == nil)
     }
+    @Test
+    func `one time code expires at five minutes and a new code replaces the old session`() throws {
+        let coordinator = AgentMeterBridgePairingCoordinator()
+        let now = Date()
+        let invitation = try Self.codeInvitation(coordinator, now: now)
+        let phone = try AgentMeterPairingCodeExchange(code: invitation.code, session: invitation.sessionID, phone: true)
+        #expect(coordinator.startCodePairing(now: now.addingTimeInterval(299)) == invitation.url)
+        #expect(coordinator.startCodePairing(now: now.addingTimeInterval(300)) == nil)
+        #expect(coordinator.exchangeCodeShare(
+            sessionID: invitation.sessionID, phoneShare: phone.share, now: now.addingTimeInterval(300))
+            == .failure(.sessionExpired))
+        let second = try Self.codeInvitation(coordinator, now: now)
+        let third = try Self.codeInvitation(coordinator, now: now)
+        #expect(second.sessionID != third.sessionID)
+        #expect(coordinator.startCodePairing(now: now) == third.url)
+        #expect(coordinator.exchangeCodeShare(sessionID: second.sessionID, phoneShare: phone.share, now: now)
+            == .failure(.sessionNotFound))
+    }
+
+    @Test
+    func `five wrong codes exhaust the server attempt limit`() throws {
+        let coordinator = AgentMeterBridgePairingCoordinator()
+        let invitation = try Self.codeInvitation(coordinator)
+        let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+        let store = InMemoryPairingCredentialStore()
+        let wrongCode = invitation.code == "000000" ? "000001" : "000000"
+        for _ in 0..<5 {
+            let client = try Self.tryCode(wrongCode, invitation: invitation, coordinator: coordinator)
+            #expect(coordinator.finishCodePairing(
+                sessionID: invitation.sessionID, attempt: client.attempt, proof: client.proof,
+                defaults: defaults, store: store) == .failure(.badProof))
+            #expect(coordinator.finishCodePairing(
+                sessionID: invitation.sessionID, attempt: client.attempt, proof: client.proof,
+                defaults: defaults, store: store) == .failure(.invalidRequest))
+        }
+        let phone = try AgentMeterPairingCodeExchange(code: invitation.code, session: invitation.sessionID, phone: true)
+        #expect(coordinator.startCodePairing() == nil)
+        #expect(coordinator.exchangeCodeShare(sessionID: invitation.sessionID, phoneShare: phone.share)
+            == .failure(.tooManyAttempts))
+        #expect(AgentMeterBridgeTokenStore.pairedDeviceCount(defaults: defaults) == 0)
+    }
+
+    @Test
+    func `correct one time code seals both routes and can only be used once`() throws {
+        let coordinator = AgentMeterBridgePairingCoordinator()
+        let invitation = try Self.codeInvitation(coordinator)
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = InMemoryPairingCredentialStore()
+        #expect(AgentMeterPairingCodeExchange.isValidCode(invitation.code))
+        let url = try #require(coordinator.startCodePairing())
+        let fields = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        #expect(fields.first { $0.name == "v" }?.value == "3")
+        #expect(fields.allSatisfy { !["code", "macKey", "token"].contains($0.name) })
+        let client = try Self.tryCode(invitation.code, invitation: invitation, coordinator: coordinator)
+        let result = try coordinator.finishCodePairing(
+            sessionID: invitation.sessionID, attempt: client.attempt, proof: client.proof,
+            defaults: defaults, store: store).get()
+        let response = try JSONDecoder().decode(PairingResponse.self, from: result)
+        let sealed = try #require(Data(agentMeterBase64URL: response.encryptedPayload))
+        let payloadData = try ChaChaPoly.open(
+            ChaChaPoly.SealedBox(combined: sealed), using: client.payloadKey, authenticating: client.context)
+        let payload = try JSONDecoder().decode(PairingPayload.self, from: payloadData)
+        #expect(payload.directHost == "192.0.2.10")
+        #expect(payload.tailscaleHost == "100.64.12.3")
+        #expect(payload.directPort == 54042)
+        #expect(AgentMeterBridgeTokenStore.tokenForRequest(
+            deviceID: payload.deviceID, defaults: defaults, store: store) == payload.token)
+        #expect(coordinator.startCodePairing() == nil)
+        #expect(coordinator.finishCodePairing(
+            sessionID: invitation.sessionID, attempt: client.attempt, proof: client.proof,
+            defaults: defaults, store: store) == .failure(.sessionNotFound))
+    }
+
+    private static func codeInvitation(_ coordinator: AgentMeterBridgePairingCoordinator, now: Date = Date())
+        throws -> AgentMeterBridgePairingInvitation
+    {
+        try #require(coordinator.createInvitation(
+            serviceName: "AgentMeter Test Mac", directHost: "192.0.2.10", tailscaleHost: "100.64.12.3",
+            directPort: 54042, now: now, oneTimeCode: true))
+    }
+
+    private static func tryCode(
+        _ code: String, invitation: AgentMeterBridgePairingInvitation, coordinator: AgentMeterBridgePairingCoordinator)
+        throws -> (attempt: String, proof: String, context: Data, payloadKey: SymmetricKey)
+    {
+        let session = invitation.sessionID
+        let phone = try AgentMeterPairingCodeExchange(code: code, session: session, phone: true)
+        let reply = try coordinator.exchangeCodeShare(sessionID: session, phoneShare: phone.share).get()
+        let attempt = try #require(reply["attempt"])
+        let macShare = try #require(reply["share"].flatMap(Data.init(agentMeterBase64URL:)))
+        let context = AgentMeterPairingCodeExchange.context(session: session, attempt: attempt)
+        let key = try phone.key(peerShare: macShare)
+        return (
+            attempt, AgentMeterPairingCodeExchange.proof(key: key, context: context).agentMeterBase64URLEncodedString(),
+            context, AgentMeterPairingCodeExchange.derive(key, purpose: "payload", context: context))
+    }
+
 }
 
 extension AgentMeterBridgePairingCoordinatorTests {
@@ -153,6 +252,7 @@ private struct PairingPayload: Decodable {
     let token: String
     let deviceID: String
     let directHost: String?
+    let tailscaleHost: String?
     let directPort: UInt16?
 }
 

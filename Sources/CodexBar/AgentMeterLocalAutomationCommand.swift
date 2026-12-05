@@ -62,6 +62,14 @@ enum AgentMeterLocalAutomationCommand {
         checkBridgeAuth: (UInt16) -> Int32 = Self.checkBridgeAuth(port:))
         -> Int32?
     {
+        if Self.isEnabled(environment[Self.enabledKey]),
+           let index = arguments.firstIndex(of: "--agentmeter-test-bridge"),
+           arguments.indices.contains(index + 1)
+        {
+            return Self.runTestBridge(
+                snapshot: URL(fileURLWithPath: arguments[index + 1]),
+                tailscaleOnly: arguments.contains("--tailscale-only"))
+        }
         guard let request = Self.request(arguments: arguments, environment: environment) else {
             return nil
         }
@@ -89,6 +97,73 @@ enum AgentMeterLocalAutomationCommand {
             return launchApp(simulatorID, bundleID, payload.encoded)
         case .checkBridgeAuth:
             return checkBridgeAuth(port)
+        }
+    }
+
+    private static func runTestBridge(snapshot: URL, tailscaleOnly: Bool) -> Int32 {
+        let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        let snapshot = snapshot.resolvingSymlinksInPath()
+        guard snapshot.deletingLastPathComponent().path.hasPrefix(temp.path + "/"),
+              FileManager.default.isReadableFile(atPath: snapshot.path),
+              let defaults = UserDefaults(suiteName: "com.zain.agentmeter.fixture.\(UUID().uuidString)")
+        else { return 64 }
+        let hosts = AgentMeterBridgeRuntimeStore.hosts()
+        if tailscaleOnly && hosts.tailscale == nil {
+            Self.writeError("The test bridge needs a Tailscale address for --tailscale-only.")
+            return 65
+        }
+        let server = AgentMeterLiveSyncServer(
+            fileURL: snapshot, serviceName: "AgentMeter Test Mac", pairingCoordinator: .init(),
+            defaults: defaults, credentials: TestCredentials(), advertise: !tailscaleOnly,
+            routeOverride: tailscaleOnly ? ("192.0.2.1", hosts.tailscale) : nil, includeLiveDetails: false)
+        server.start()
+        let deadline = Date().addingTimeInterval(5)
+        while !server.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+        guard let invitation = server.pairingInvitation, let port = invitation.directPort else {
+            Self.writeError("The isolated test bridge could not open a listener.")
+            return 66
+        }
+        guard port != 60975 else { return 66 }
+        let directory = snapshot.deletingLastPathComponent()
+        let code = directory.appendingPathComponent("pairing-code")
+        let portFile = directory.appendingPathComponent("bridge-port")
+        do {
+            try AgentMeterFileSecurity.ensurePrivateDirectory(directory)
+            try Data(invitation.code.utf8).write(to: code, options: [.withoutOverwriting])
+            try AgentMeterFileSecurity.applyPrivateFilePermissions(code)
+            try Data(String(port).utf8).write(to: portFile, options: [.withoutOverwriting])
+        } catch {
+            Self.writeError("Could not write isolated bridge test files: \(error.localizedDescription)")
+            return 67
+        }
+        withExtendedLifetime(server) {
+            while server.isRunning {
+                Thread.sleep(forTimeInterval: 0.25)
+                if !AgentMeterBridgeRuntimeStore.pushDevices(defaults: defaults).isEmpty {
+                    let marker = directory.appendingPathComponent("push-registered")
+                    if !FileManager.default.fileExists(atPath: marker.path) {
+                        try? Data("registered\n".utf8).write(to: marker, options: [.withoutOverwriting])
+                    }
+                }
+            }
+        }
+        return 0
+    }
+
+    private final class TestCredentials: AgentMeterCredentialStoring, @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [AgentMeterCredentialReference: String] = [:]
+
+        func store(_ secret: String, for reference: AgentMeterCredentialReference) throws {
+            self.lock.withLock { self.values[reference] = secret }
+        }
+
+        func load(reference: AgentMeterCredentialReference) throws -> String? {
+            self.lock.withLock { self.values[reference] }
+        }
+
+        func delete(reference: AgentMeterCredentialReference) throws {
+            self.lock.withLock { _ = self.values.removeValue(forKey: reference) }
         }
     }
 

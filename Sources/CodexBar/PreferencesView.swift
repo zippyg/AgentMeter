@@ -6,6 +6,7 @@ enum PreferencesTab: String, CaseIterable, Hashable {
     case general
     case providers
     case display
+    case phone
     case advanced
     case about
     case debug
@@ -19,6 +20,7 @@ enum PreferencesTab: String, CaseIterable, Hashable {
         case .general: L("tab_general")
         case .providers: L("tab_providers")
         case .display: L("tab_display")
+        case .phone: "iPhone"
         case .advanced: L("tab_advanced")
         case .about: L("tab_about")
         case .debug: L("tab_debug")
@@ -91,7 +93,11 @@ struct PreferencesView: View {
                 .tabItem { Label(L("tab_display"), systemImage: "eye") }
                 .tag(PreferencesTab.display)
 
-            AdvancedPane(settings: self.settings, phoneActionController: self.phoneActionController)
+            AgentMeterPhonePane(phoneActionController: self.phoneActionController)
+                .tabItem { Label("iPhone", systemImage: "iphone") }
+                .tag(PreferencesTab.phone)
+
+            AdvancedPane(settings: self.settings)
                 .tabItem { Label(L("tab_advanced"), systemImage: "slider.horizontal.3") }
                 .tag(PreferencesTab.advanced)
 

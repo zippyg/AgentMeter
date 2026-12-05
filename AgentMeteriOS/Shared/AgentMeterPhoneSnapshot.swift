@@ -22,6 +22,17 @@ struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
             ?? self.providers.first { $0.usageProviderID == "claude" }
     }
 
+    var dashboardProviders: [AgentMeterPhoneProvider] {
+        guard let workSeats, !workSeats.isEmpty else { return self.providers }
+        let seatIDs = Set(workSeats.map { "claude:cswap:\($0.account)" })
+        let seatNames = Set(workSeats.map { $0.name.lowercased() })
+        return self.providers.filter { provider in
+            guard provider.usageProviderID == "claude" else { return true }
+            let label = provider.accountLabel?.lowercased() ?? provider.displayName.lowercased()
+            return !seatIDs.contains(provider.id) && !seatNames.contains(label) && !label.hasPrefix("work-")
+        }
+    }
+
     var isStale: Bool {
         self.isStale(reference: Date())
     }
