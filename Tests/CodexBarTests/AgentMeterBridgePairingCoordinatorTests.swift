@@ -80,7 +80,7 @@ struct AgentMeterBridgePairingCoordinatorTests {
                     == .failure(.addressLimitReached))
                 #expect(coordinator.startCodePairing() == invitation.url)
             }
-            #expect(coordinator.isCodeUsedUp(sessionID: invitation.sessionID) == (index == 5))
+            #expect(coordinator.isCodeUsedUp(sessionID: invitation.sessionID) == (index >= 2))
         }
         #expect(coordinator.startCodePairing() == nil)
         #expect(coordinator.exchangeCodeShare(

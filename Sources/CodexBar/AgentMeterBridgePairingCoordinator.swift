@@ -127,6 +127,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
         self.lock.withLock {
             guard let session = self.currentCodeSession, session.sessionID == sessionID else { return false }
             return session.attempts >= self.maxAttempts
+                || session.attemptsByAddress.values.contains { $0 >= Self.maxAttemptsPerAddress }
         }
     }
 

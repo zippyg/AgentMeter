@@ -174,7 +174,7 @@ struct AgentMeterPhonePairingSheet: View {
                 if AgentMeterBridgePairingCoordinator.shared.isCodeUsedUp(sessionID: self.invitation.sessionID) {
                     Text("This code was used up. Make a new one.")
                 } else {
-                    Text("Expires in 5 minutes or after 5 attempts. Close this window to get a new code.")
+                    Text("Expires in 5 minutes. Each device gets 2 tries. Close this window to get a new code.")
                         .foregroundStyle(.secondary)
                 }
             }
