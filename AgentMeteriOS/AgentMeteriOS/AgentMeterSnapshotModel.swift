@@ -161,11 +161,11 @@ final class AgentMeterSnapshotModel: ObservableObject {
             if let registration = AgentMeterPhonePushRegistration.current {
                 let receipt = registration.receipt(pairing: pairing)
                 let defaults = UserDefaults.standard
-                if defaults.string(forKey: AgentMeterPushRegistration.receiptKey) != receipt {
+                if !AgentMeterPushRegistration.isConfirmed(receipt, defaults: defaults, now: now) {
                     do {
                         try await self.bridgeClient.registerPushToken(registration, pairing: pairing, endpoint: endpoint)
                         try Task.checkCancellation()
-                        defaults.set(receipt, forKey: AgentMeterPushRegistration.receiptKey)
+                        AgentMeterPushRegistration.confirm(receipt, defaults: defaults)
                     } catch {
                         // Retry on the next successful snapshot without disturbing live sync.
                     }

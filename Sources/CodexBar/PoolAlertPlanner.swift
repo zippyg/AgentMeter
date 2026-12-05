@@ -13,6 +13,20 @@ struct PoolAlertPlanner {
         let title: String
         let body: String
         let level: Level
+
+        var pushKind: String? {
+            switch self.kind {
+            case "claude-switch", "claude-weekly-spent", "claude-switch-failed",
+                 "claude-use-reset", "codex-use-reset", "claude-all-used-up", "codex-all-used-up":
+                self.kind
+            default:
+                nil
+            }
+        }
+
+        var pushBody: String? {
+            self.kind == "claude-switch-failed" ? "Switch accounts manually on your Mac." : nil
+        }
     }
 
     struct Reset {

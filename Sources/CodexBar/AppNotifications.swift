@@ -43,6 +43,7 @@ final class AppNotifications {
         userInfo: [String: String] = [:],
         attachmentProvider: UsageProvider? = nil,
         pushKind: String? = nil,
+        pushBody: String? = nil,
         isCurrent: @escaping @MainActor () -> Bool = { true })
     {
         guard !Self.isRunningUnderTests else { return }
@@ -89,8 +90,8 @@ final class AppNotifications {
                 if isCurrent() {
                     #if canImport(CryptoKit)
                     Task {
-                        await AgentMeterPushSender.shared.send(
-                            kind: pushKind ?? idPrefix, title: title, body: body, sound: soundEnabled)
+                        await Self.sendPush(
+                            kind: pushKind, title: title, body: body, pushBody: pushBody, sound: soundEnabled)
                     }
                     #endif
                 } else if let identifier {
@@ -102,6 +103,16 @@ final class AppNotifications {
             }
         }
     }
+
+    #if canImport(CryptoKit)
+    static func sendPush(
+        kind: String?, title: String, body: String, pushBody: String? = nil, sound: Bool,
+        sender: AgentMeterPushSender = .shared, defaultsSuite: String? = nil) async
+    {
+        guard let kind else { return }
+        await sender.send(kind: kind, title: title, body: pushBody ?? body, sound: sound, defaultsSuite: defaultsSuite)
+    }
+    #endif
 
     // MARK: - Private
 

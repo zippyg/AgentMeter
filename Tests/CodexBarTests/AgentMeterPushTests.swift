@@ -2,6 +2,7 @@
 import CodexBarCore
 import CryptoKit
 import Foundation
+import Network
 import Testing
 @testable import AgentMeter
 
@@ -50,6 +51,16 @@ struct AgentMeterPushTests {
         let pairingToken = String(repeating: "A", count: 32)
         let timestamp = String(Int(Date().timeIntervalSince1970))
         let deviceID = UUID().uuidString.lowercased()
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(suite).appendingPathComponent("snapshot.json")
+        let route = AgentMeterLiveSyncHTTPConnection(
+            connection: NWConnection(host: "localhost", port: 1, using: .tcp),
+            queue: DispatchQueue(label: "push-token-test"),
+            fileURL: fileURL,
+            snapshotReader: AgentMeterLiveSnapshotReader(fileURL: fileURL),
+            tokenProvider: { $0 == deviceID ? pairingToken : nil },
+            authorizer: authorizer,
+            pairingCoordinator: .shared,
+            onComplete: { _ in })
         func register(signedWith key: String?, signedBody: Data) throws -> String {
             var headers = "POST /push-token HTTP/1.1\r\nX-AgentMeter-Bridge-Device: \(deviceID)"
             headers += "\r\nContent-Length: \(body.count)"
@@ -61,9 +72,7 @@ struct AgentMeterPushTests {
                 headers += "\r\nX-AgentMeter-Bridge-Nonce: \(nonce)\r\nX-AgentMeter-Bridge-Signature: \(signature)"
             }
             let request = try AgentMeterLiveSyncHTTPRequest(data: Data(headers.utf8))
-            let response = request.pushTokenResponse(body: body, defaults: defaults) {
-                request.authorizationResult(using: authorizer, token: pairingToken, body: body) == .allowed
-            }
+            let response = try #require(route.pushTokenResponse(request: request, body: body, defaults: defaults))
             return String(decoding: response.data, as: UTF8.self)
         }
         #expect(try register(signedWith: nil, signedBody: body).hasPrefix("HTTP/1.1 401"))
@@ -72,6 +81,67 @@ struct AgentMeterPushTests {
         #expect(AgentMeterBridgeRuntimeStore.pushDevices(defaults: defaults).isEmpty)
         #expect(try register(signedWith: pairingToken, signedBody: body).hasPrefix("HTTP/1.1 200"))
         #expect(AgentMeterBridgeRuntimeStore.pushDevices(defaults: defaults) == [deviceID: device])
+    }
+
+    @Test(arguments: [
+        ["ExpiredProviderToken"],
+        ["InvalidProviderToken", "InvalidProviderToken"],
+    ])
+    func rejectedProviderTokenIsRegeneratedAndRetriedOnce(reasons: [String]) async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let device = AgentMeterPushDevice(token: "aabb", environment: .sandbox)
+        AgentMeterBridgeRuntimeStore.updatePushDevices(defaults: defaults) { $0["phone"] = device }
+        let credentials = try self.credentials()
+        let recorder = RequestRecorder()
+        let sender = AgentMeterPushSender(credentials: credentials) { request in
+            #expect(request.value(forHTTPHeaderField: "authorization")?.hasPrefix("bearer ") == true)
+            let index = await recorder.record(request)
+            guard reasons.indices.contains(index) else { return (Data(), 200) }
+            return (Data(#"{"reason":"\#(reasons[index])"}"#.utf8), 403)
+        }
+        await sender.send(kind: "switch", title: "Moved", body: "Test", defaultsSuite: suite)
+        #expect(await recorder.requests.count == 2)
+        #expect(credentials.loadCount == 2)
+        #expect(AgentMeterBridgeRuntimeStore.pushDevices(defaults: defaults) == ["phone": device])
+        let result = reasons.count == 1 ? "Accepted by APNs" : "APNs 403 InvalidProviderToken"
+        #expect(defaults.string(forKey: AgentMeterPushSender.lastResultKey) == result)
+    }
+
+    @Test @MainActor
+    func phoneDeliveryRequiresOptInAndUsesFixedSwitchFailureCopy() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        AgentMeterBridgeRuntimeStore.updatePushDevices(defaults: defaults) {
+            $0["phone"] = .init(token: "aabb", environment: .sandbox)
+        }
+        let recorder = RequestRecorder()
+        let sender = AgentMeterPushSender(credentials: try self.credentials()) { request in
+            await recorder.record(request)
+            return (Data(), 200)
+        }
+        let error = "Failed to open /private/example/keychain"
+        let signIn = PoolAlertPlanner.Post(
+            id: "sign-in", kind: "claude-sign-in", provider: .claude, title: "Claude needs sign-in",
+            body: "Sign in on your Mac.", level: .timeSensitive)
+        let failure = PoolAlertPlanner.Post(
+            id: "failure", kind: "claude-switch-failed", provider: .claude, title: "Claude switch failed",
+            body: error, level: .timeSensitive)
+        for post in [signIn, failure] {
+            await AppNotifications.sendPush(
+                kind: post.pushKind, title: post.title, body: post.body, pushBody: post.pushBody, sound: true,
+                sender: sender, defaultsSuite: suite)
+        }
+        let requests = await recorder.requests
+        try #require(requests.count == 1)
+        #expect(requests[0].value(forHTTPHeaderField: "apns-collapse-id") == "claude-switch-failed")
+        let payload = try #require(requests[0].httpBody)
+        let contents = String(decoding: payload, as: UTF8.self)
+        #expect(contents.contains("Switch accounts manually on your Mac."))
+        #expect(!contents.contains("keychain"))
+        #expect(failure.body == error)
     }
 
     @Test(arguments: [410, 400])
@@ -93,7 +163,7 @@ struct AgentMeterPushTests {
     }
 
     @Test
-    func rateLimitIsPerKindAndAllowsAnotherPushAtSixtySeconds() async throws {
+    func rateLimitIsPerKindAndTitleWhileCollapseIDIsPerKind() async throws {
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -103,15 +173,23 @@ struct AgentMeterPushTests {
         let recorder = RequestRecorder()
         let sender = AgentMeterPushSender(credentials: try self.credentials()) { request in
             #expect(request.url?.host == "api.push.apple.com")
-            if let kind = request.value(forHTTPHeaderField: "apns-collapse-id") { await recorder.record(kind) }
+            await recorder.record(request)
             return (Data(), 200)
         }
         let start = ContinuousClock.now
-        for (kind, seconds) in [("switch", 0), ("switch", 59), ("pool-dry", 59), ("switch", 60)] {
+        for (kind, title, seconds) in [
+            ("switch", "Moved", 0), ("switch", "Moved", 59), ("switch", "Back on", 59),
+            ("pool-dry", "Moved", 59), ("switch", "Moved", 60),
+        ] {
             await sender.send(
-                kind: kind, title: "Test", body: "Test", defaultsSuite: suite, instant: start + .seconds(seconds))
+                kind: kind, title: title, body: "Test", defaultsSuite: suite, instant: start + .seconds(seconds))
         }
-        #expect(await recorder.kinds == ["switch", "pool-dry", "switch"])
+        let requests = await recorder.requests
+        #expect(requests.compactMap { $0.value(forHTTPHeaderField: "apns-collapse-id") } == [
+            "switch", "switch", "pool-dry", "switch",
+        ])
+        let payloads = requests.compactMap(\.httpBody).map { String(decoding: $0, as: UTF8.self) }
+        #expect(payloads.map { $0.contains("Back on") } == [false, true, false, false])
     }
 
     private func decode(_ text: Substring) throws -> Data {
@@ -127,14 +205,30 @@ struct AgentMeterPushTests {
 }
 
 private actor RequestRecorder {
-    private(set) var kinds: [String] = []
-    func record(_ kind: String) { self.kinds.append(kind) }
+    private(set) var requests: [URLRequest] = []
+
+    @discardableResult
+    func record(_ request: URLRequest) -> Int {
+        let index = self.requests.count
+        self.requests.append(request)
+        return index
+    }
 }
 
-private struct TestCredentialStore: AgentMeterCredentialStoring {
-    let key: String
+private final class TestCredentialStore: AgentMeterCredentialStoring, @unchecked Sendable {
+    private let key: String
+    private let lock = NSLock()
+    private var loads = 0
+
+    var loadCount: Int { self.lock.withLock { self.loads } }
+
+    init(key: String) { self.key = key }
+
     func store(_ secret: String, for reference: AgentMeterCredentialReference) throws {}
-    func load(reference: AgentMeterCredentialReference) throws -> String? { self.key }
+    func load(reference: AgentMeterCredentialReference) throws -> String? {
+        self.lock.withLock { self.loads += 1 }
+        return self.key
+    }
     func delete(reference: AgentMeterCredentialReference) throws {}
 }
 #endif

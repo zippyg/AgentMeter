@@ -35,7 +35,11 @@ actor AgentMeterPushSender {
     private let transmit: @Sendable (URLRequest) async throws -> (Data, Int)
     private let logger = CodexBarLog.logger(LogCategories.notifications)
     private var cachedJWT: (value: String, issuedAt: Date)?
-    private var lastSent: [String: ContinuousClock.Instant] = [:]
+    private struct AlertKey: Hashable {
+        let kind: String
+        let title: String
+    }
+    private var lastSent: [AlertKey: ContinuousClock.Instant] = [:]
 
     init(
         credentials: any AgentMeterCredentialStoring = AgentMeterKeychainCredentialStore(),
@@ -136,52 +140,69 @@ actor AgentMeterPushSender {
     {
         let defaults = defaultsSuite.flatMap(UserDefaults.init(suiteName:)) ?? .standard
         let devices = AgentMeterBridgeRuntimeStore.pushDevices(defaults: defaults)
+        let alert = AlertKey(kind: kind, title: title)
         guard !devices.isEmpty,
-              self.lastSent[kind].map({ $0.duration(to: instant) >= .seconds(60) }) ?? true,
+              self.lastSent[alert].map({ $0.duration(to: instant) >= .seconds(60) }) ?? true,
               let payload = Self.payload(title: title, body: body, sound: sound)
         else { return }
 
         let now = Date()
-        let jwt: String
         do {
-            guard let authorization = try self.authorization(now: now) else { return }
-            jwt = authorization
+            guard try self.authorization(now: now) != nil else { return }
         } catch {
             self.record("Push key unavailable", defaults: defaults)
             return
         }
-        self.lastSent[kind] = instant
+        self.lastSent = self.lastSent.filter { $0.value.duration(to: instant) < .seconds(60) }
+        self.lastSent[alert] = instant
 
         for (id, device) in devices {
-            guard AgentMeterBridgeRuntimeStore.pushDevices(defaults: defaults)[id] == device,
-                  device.isValid,
+            guard device.isValid,
                   let url = URL(string: "https://\(device.environment.host)/3/device/\(device.token)")
             else { continue }
             var request = URLRequest(url: url, timeoutInterval: 15)
             request.httpMethod = "POST"
             request.httpBody = payload
-            request.setValue("bearer \(jwt)", forHTTPHeaderField: "authorization")
             request.setValue("application/json", forHTTPHeaderField: "content-type")
             request.setValue(Self.topic, forHTTPHeaderField: "apns-topic")
             request.setValue("alert", forHTTPHeaderField: "apns-push-type")
             request.setValue(kind, forHTTPHeaderField: "apns-collapse-id")
             request.setValue(String(Int(now.timeIntervalSince1970) + 3600), forHTTPHeaderField: "apns-expiration")
-            do {
-                let (data, status) = try await self.transmit(request)
-                self.handleResponse(data, status: status, id: id, device: device, defaults: defaults)
-            } catch {
-                self.record("APNs transport failed", defaults: defaults)
+            for attempt in 0...1 {
+                guard AgentMeterBridgeRuntimeStore.pushDevices(defaults: defaults)[id] == device else { break }
+                let jwt: String
+                do {
+                    guard let authorization = try self.authorization(now: Date()) else { return }
+                    jwt = authorization
+                } catch {
+                    self.record("Push key unavailable", defaults: defaults)
+                    return
+                }
+                request.setValue("bearer \(jwt)", forHTTPHeaderField: "authorization")
+                do {
+                    let (data, status) = try await self.transmit(request)
+                    struct Failure: Decodable { let reason: String }
+                    let reason = (try? JSONDecoder().decode(Failure.self, from: data))?.reason
+                    if status == 403, reason == "ExpiredProviderToken" || reason == "InvalidProviderToken" {
+                        if self.cachedJWT?.value == jwt { self.cachedJWT = nil }
+                        if attempt == 0 { continue }
+                    }
+                    self.handleResponse(reason: reason, status: status, id: id, device: device, defaults: defaults)
+                } catch {
+                    self.record("APNs transport failed", defaults: defaults)
+                }
+                break
             }
         }
     }
 
-    private func handleResponse(_ data: Data, status: Int, id: String, device: AgentMeterPushDevice, defaults: UserDefaults) {
+    private func handleResponse(
+        reason: String?, status: Int, id: String, device: AgentMeterPushDevice, defaults: UserDefaults)
+    {
         if status == 200 {
             defaults.set("Accepted by APNs", forKey: Self.lastResultKey)
             return
         }
-        struct Failure: Decodable { let reason: String }
-        let reason = (try? JSONDecoder().decode(Failure.self, from: data))?.reason
         if status == 410 || reason == "BadDeviceToken" {
             AgentMeterBridgeRuntimeStore.updatePushDevices(defaults: defaults) { devices in
                 if devices[id] == device { devices[id] = nil }

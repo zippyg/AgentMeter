@@ -179,7 +179,7 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
     }
 }
 
-private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
+final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
     var id: ObjectIdentifier {
         ObjectIdentifier(self)
     }
@@ -268,10 +268,8 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
     }
 
     private func handleRequest(_ request: AgentMeterLiveSyncHTTPRequest, body: Data) {
-        if request.path == "/push-token" {
-            self.send(request.pushTokenResponse(body: body, isAuthorized: {
-                self.isAuthorized(request: request, body: body)
-            }))
+        if let response = self.pushTokenResponse(request: request, body: body) {
+            self.send(response)
             return
         }
         guard request.method == "GET" else {
@@ -291,6 +289,38 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
             self.sendSnapshot()
         default:
             self.send(.notFound("Unknown AgentMeter bridge route"))
+        }
+    }
+
+    func pushTokenResponse(
+        request: AgentMeterLiveSyncHTTPRequest, body: Data, defaults: UserDefaults = .standard)
+        -> AgentMeterLiveSyncHTTPResponse?
+    {
+        guard request.path == "/push-token" else { return nil }
+        guard request.method == "POST" else { return .methodNotAllowed("Use POST to register a push token") }
+        return AgentMeterBridgeRuntimeStore.updatePushDevices(defaults: defaults) { devices in
+            guard self.isAuthorized(request: request, body: body) else {
+                return .unauthorized("Pair this iPhone from the AgentMeter Mac menu")
+            }
+            guard let registration = try? JSONDecoder().decode(AgentMeterPushDevice.self, from: body),
+                  registration.isValid
+            else { return .badRequest("Invalid push registration") }
+            let deviceID = request.headers[AgentMeterBridgeTokenStore.deviceHeader]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let key: String
+            if let deviceID, !deviceID.isEmpty {
+                key = deviceID
+            } else {
+                // Old pairing links authenticate with a shared token. The signed body supplies the phone identity.
+                struct LegacyIdentity: Decodable { let installationID: UUID }
+                guard let identity = try? JSONDecoder().decode(LegacyIdentity.self, from: body) else {
+                    return .badRequest("Missing installation ID")
+                }
+                key = "legacy:\(identity.installationID.uuidString)"
+            }
+            devices = devices.filter { $0.value != registration }
+            devices[key] = registration
+            return .json(["status": "ok"])
         }
     }
 
@@ -436,7 +466,7 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
     }
 }
 
-private final class AgentMeterLiveSnapshotReader: @unchecked Sendable {
+final class AgentMeterLiveSnapshotReader: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.zain.agentmeter.live-sync.snapshot", qos: .utility)
     private let fileURL: URL
     private let clock = ContinuousClock()
@@ -545,37 +575,6 @@ struct AgentMeterLiveSyncHTTPRequest {
     {
         authorizer.authorizationResult(
             method: self.method, path: self.path, headers: self.headers, token: token, body: body)
-    }
-
-    func pushTokenResponse(
-        body: Data, defaults: UserDefaults = .standard, isAuthorized: () -> Bool)
-        -> AgentMeterLiveSyncHTTPResponse
-    {
-        guard self.method == "POST" else { return .methodNotAllowed("Use POST to register a push token") }
-        return AgentMeterBridgeRuntimeStore.updatePushDevices(defaults: defaults) { devices in
-            guard isAuthorized() else {
-                return .unauthorized("Pair this iPhone from the AgentMeter Mac menu")
-            }
-            guard let registration = try? JSONDecoder().decode(AgentMeterPushDevice.self, from: body),
-                  registration.isValid
-            else { return .badRequest("Invalid push registration") }
-            let deviceID = self.headers[AgentMeterBridgeTokenStore.deviceHeader]?
-                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let key: String
-            if let deviceID, !deviceID.isEmpty {
-                key = deviceID
-            } else {
-                // Old pairing links authenticate with a shared token. The signed body supplies the phone identity.
-                struct LegacyIdentity: Decodable { let installationID: UUID }
-                guard let identity = try? JSONDecoder().decode(LegacyIdentity.self, from: body) else {
-                    return .badRequest("Missing installation ID")
-                }
-                key = "legacy:\(identity.installationID.uuidString)"
-            }
-            devices = devices.filter { $0.value != registration }
-            devices[key] = registration
-            return .json(["status": "ok"])
-        }
     }
 }
 

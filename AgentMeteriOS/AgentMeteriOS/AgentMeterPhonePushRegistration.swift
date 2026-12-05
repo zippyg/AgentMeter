@@ -5,8 +5,24 @@ import UserNotifications
 struct AgentMeterPushRegistration: Encodable {
     static let receiptKey = "agentmeter.bridge.confirmedPushRegistration"
 
+    private struct Receipt: Codable {
+        let fingerprint: String
+        let confirmedAt: Date
+    }
+
     enum Environment: String, Encodable {
         case production, sandbox
+
+        static var current: Self {
+            #if targetEnvironment(simulator)
+            return .sandbox
+            #else
+            let profile = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision").map {
+                (try? Data(contentsOf: $0)) ?? Data()
+            }
+            return self.select(profile: profile)
+            #endif
+        }
 
         static func select(profile: Data?) -> Self {
             guard let profile else { return .production }
@@ -25,6 +41,19 @@ struct AgentMeterPushRegistration: Encodable {
     let token: String
     let environment: Environment
     var installationID: UUID?
+
+    static func isConfirmed(_ fingerprint: String, defaults: UserDefaults, now: Date = .now) -> Bool {
+        guard let data = defaults.data(forKey: Self.receiptKey),
+              let receipt = try? JSONDecoder().decode(Receipt.self, from: data),
+              receipt.fingerprint == fingerprint
+        else { return false }
+        return (0..<24 * 60 * 60).contains(now.timeIntervalSince(receipt.confirmedAt))
+    }
+
+    static func confirm(_ fingerprint: String, defaults: UserDefaults, now: Date = .now) {
+        let receipt = Receipt(fingerprint: fingerprint, confirmedAt: now)
+        defaults.set(try? JSONEncoder().encode(receipt), forKey: Self.receiptKey)
+    }
 
     func receipt(pairing: AgentMeterBridgePairing) -> String {
         let identity = pairing.deviceID ?? self.installationID?.uuidString ?? ""
@@ -54,14 +83,11 @@ enum AgentMeterPhonePushRegistration {
 
     static func received(_ deviceToken: Data) {
         let token = deviceToken.map { String(format: "%02x", $0) }.joined()
-        let profile = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision").map {
-            (try? Data(contentsOf: $0)) ?? Data()
-        }
         let defaults = UserDefaults.standard
         let key = "agentmeter.bridge.pushInstallationID"
         let installationID = defaults.string(forKey: key).flatMap(UUID.init(uuidString:)) ?? UUID()
         defaults.set(installationID.uuidString, forKey: key)
         self.current = AgentMeterPushRegistration(
-            token: token, environment: .select(profile: profile), installationID: installationID)
+            token: token, environment: .current, installationID: installationID)
     }
 }

@@ -86,7 +86,7 @@ final class PoolAlertNotifier {
             soundEnabled: post.level == .timeSensitive, identifier: post.id, interruptionLevel: delivery.0,
             threadIdentifier: post.provider.rawValue, relevanceScore: delivery.1,
             userInfo: ["provider": post.provider.rawValue], attachmentProvider: post.provider,
-            pushKind: post.kind, isCurrent: isCurrent)
+            pushKind: post.pushKind, pushBody: post.pushBody, isCurrent: isCurrent)
     }
 
     private func tracks(_ id: String) -> Bool {

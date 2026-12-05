@@ -13,6 +13,27 @@ final class AgentMeterPhonePushRegistrationTests: XCTestCase {
         XCTAssertEqual(AgentMeterPushRegistration.Environment.select(profile: try profile("production")), .production)
         XCTAssertEqual(AgentMeterPushRegistration.Environment.select(profile: try profile("development")), .sandbox)
         XCTAssertEqual(AgentMeterPushRegistration.Environment.select(profile: Data()), .sandbox)
+        #if targetEnvironment(simulator)
+        XCTAssertEqual(AgentMeterPushRegistration.Environment.current, .sandbox)
+        #endif
+    }
+
+    func testRegistrationReceiptExpiresAfterOneDayAndLegacyReceiptNeedsRenewal() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let fingerprint = "registration"
+        defaults.set(fingerprint, forKey: AgentMeterPushRegistration.receiptKey)
+        XCTAssertFalse(AgentMeterPushRegistration.isConfirmed(fingerprint, defaults: defaults, now: now))
+        AgentMeterPushRegistration.confirm(fingerprint, defaults: defaults, now: now)
+        let lastValid = now.addingTimeInterval(86_399)
+        XCTAssertTrue(AgentMeterPushRegistration.isConfirmed(fingerprint, defaults: defaults, now: lastValid))
+        XCTAssertFalse(AgentMeterPushRegistration.isConfirmed("changed", defaults: defaults, now: lastValid))
+        let expired = now.addingTimeInterval(86_400)
+        XCTAssertFalse(AgentMeterPushRegistration.isConfirmed(fingerprint, defaults: defaults, now: expired))
+        AgentMeterPushRegistration.confirm(fingerprint, defaults: defaults, now: expired)
+        XCTAssertTrue(AgentMeterPushRegistration.isConfirmed(fingerprint, defaults: defaults, now: expired))
     }
 
     func testRegistrationReceiptChangesWithTokenEnvironmentOrPairing() throws {
