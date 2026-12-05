@@ -24,9 +24,21 @@ extension UsageStore {
             now: generatedAt)
         let dailyUsageByProvider = Dictionary(
             uniqueKeysWithValues: snapshot.entries.map { ($0.provider.rawValue, $0.dailyUsage) })
+        var accountLabels: [String: String] = [:]
+        for (index, account) in self.usagePoolClaudeAccounts.enumerated() {
+            accountLabels[account.id] = UsagePoolPresentation.displayName(
+                account.displayName, index: index, hideNames: self.settings.hidePersonalInfo)
+        }
+        if let codex = self.snapshots[.codex] {
+            accountLabels["codex"] = UsagePoolPresentation.displayName(
+                CodexPlanFormatting.displayName(codex.loginMethod(for: .codex)) ?? "Login",
+                index: 0, hideNames: self.settings.hidePersonalInfo)
+        }
         let agentMeterPhoneSnapshot = AgentMeterPhoneSnapshot(
             agentMeterSnapshot: agentMeterSnapshot,
-            dailyUsageByProvider: dailyUsageByProvider)
+            dailyUsageByProvider: dailyUsageByProvider,
+            accountLabels: accountLabels)
+        let activeClaudeID = self.usagePoolClaudeAccounts.first(where: UsagePoolViewModel.isInUse)?.id
         let previousTask = self.widgetSnapshotPersistTask
         self.widgetSnapshotPersistTask = Task { @MainActor in
             _ = await previousTask?.result
@@ -45,7 +57,10 @@ extension UsageStore {
             await Task.detached(priority: .utility) {
                 WidgetSnapshotStore.save(snapshot)
                 try? AgentMeterSnapshotStore.save(agentMeterSnapshot)
-                try? AgentMeterPhoneSnapshotStore.save(agentMeterPhoneSnapshot)
+                var phoneSnapshot = agentMeterPhoneSnapshot
+                phoneSnapshot.updateLiveDetails(
+                    count: LiveAgentCount.read(), mode: .load(), now: Date(), activeClaudeID: activeClaudeID)
+                try? AgentMeterPhoneSnapshotStore.save(phoneSnapshot)
             }.value
             #if canImport(WidgetKit)
             WidgetCenter.shared.reloadAllTimelines()

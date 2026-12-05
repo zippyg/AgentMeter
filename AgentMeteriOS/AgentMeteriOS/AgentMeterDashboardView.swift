@@ -40,6 +40,7 @@ struct AgentMeterDashboardView: View {
     private static let pairingCodeAlphabet = Set("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
     private static let pairingCodeLength = 12
 
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage(AgentMeterPhoneSettings.usageRangeKey, store: AgentMeterPhoneSettings.sharedDefaults)
     private var usageRangeRawValue = AgentMeterUsageRange.currentSession.rawValue
@@ -66,13 +67,12 @@ struct AgentMeterDashboardView: View {
         AgentMeterAppearance(rawValue: self.appearanceRawValue) ?? .system
     }
 
-    private var isBridgeLive: Bool {
-        self.model.bridgeMessage.hasPrefix("Live")
-    }
-
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             self.dashboard(referenceDate: context.date)
+        }
+        .onChange(of: self.scenePhase, initial: true) { _, phase in
+            self.model.setForeground(phase == .active)
         }
     }
 
@@ -81,8 +81,11 @@ struct AgentMeterDashboardView: View {
         return NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    summaryHeader
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        self.summaryHeader(referenceDate: context.date)
+                    }
                     pairingPanel
+                    self.liveDetails(referenceDate: referenceDate)
                     UsageRangePicker(selection: self.$usageRangeRawValue)
                     InsightsGrid(
                         insights: insights,
@@ -97,8 +100,6 @@ struct AgentMeterDashboardView: View {
             .navigationTitle("AgentMeter")
             .preferredColorScheme(self.selectedAppearance.colorScheme)
             .onAppear {
-                self.model.refresh()
-                self.model.startBridgeSync()
                 self.handleLaunchAutomationIfNeeded()
             }
             .onOpenURL { url in
@@ -149,19 +150,30 @@ struct AgentMeterDashboardView: View {
         }
     }
 
-    private var summaryHeader: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                AgentMeterIdentityMark(size: 28)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Claude + Codex")
-                        .font(.headline)
-                    Text("Updated \(AgentMeterFormat.relative(self.snapshot.generatedAt))")
+    private func summaryHeader(referenceDate: Date) -> some View {
+        let status = self.statusText(at: referenceDate)
+        let title = HStack(spacing: 10) {
+            AgentMeterIdentityMark(size: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Claude + Codex").font(.headline)
+                if !self.snapshot.isEmpty {
+                    Text(self.model.bridgeStatus.updateLabel(snapshotDate: self.snapshot.generatedAt, now: referenceDate))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
-                Spacer()
-                statusPill
+            }
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    title.fixedSize()
+                    Spacer()
+                    self.statusPill(status)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    title
+                    self.statusPill(status)
+                }
             }
             Label(self.model.sourceMessage, systemImage: self.snapshot.isSampleData || self.snapshot.isEmpty ? "exclamationmark.triangle" : "externaldrive")
                 .font(.footnote)
@@ -215,33 +227,76 @@ struct AgentMeterDashboardView: View {
         }
     }
 
-    private var statusPill: some View {
-        Text(self.statusText)
+    private func statusPill(_ status: String) -> some View {
+        let tint: Color = switch status {
+        case "Live": .green
+        case "Stale", "Sample", "No data": .orange
+        case "Partial": .yellow
+        default: .secondary
+        }
+        return Text(status)
             .font(.caption.weight(.semibold))
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
-            .background(self.statusPillTint.opacity(0.18))
-            .foregroundStyle(self.statusPillTint)
-            .clipShape(Capsule())
+            .background(tint.opacity(0.18), in: Capsule())
+            .foregroundStyle(tint)
     }
 
-    private var statusText: String {
+    private func statusText(at now: Date) -> String {
         if self.snapshot.isEmpty { return "No data" }
         if self.snapshot.isSampleData { return "Sample" }
-        if self.isBridgeLive, !self.snapshot.isStale { return "Live" }
-        if self.snapshot.isStale { return "Stale" }
-        if self.snapshot.hasStaleProvider(reference: Date()) { return "Partial" }
-        return self.isBridgeLive ? "Live" : "Cached"
+        let received = self.model.bridgeStatus.lastReceivedAt != nil
+        if self.snapshot.isStale(reference: now) || (received && self.model.bridgeStatus.isStale(at: now)) {
+            return "Stale"
+        }
+        if self.snapshot.hasStaleProvider(reference: now) { return "Partial" }
+        return received ? "Live" : "Cached"
     }
 
-    private var statusPillTint: Color {
-        if self.statusText == "Stale" || self.snapshot.isSampleData || self.snapshot.isEmpty {
-            return .orange
+    @ViewBuilder
+    private func liveDetails(referenceDate: Date) -> some View {
+        if let agents = self.snapshot.agents {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Agents").font(.headline).accessibilityAddTraits(.isHeader)
+                self.agentRow("Claude", count: agents.claude, tint: AgentMeterProviderAsset.claudeTint)
+                self.agentRow("Codex", count: agents.codex, tint: AgentMeterProviderAsset.codexTint)
+                if agents.partial {
+                    Text("Observed").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(.background, in: RoundedRectangle(cornerRadius: 8))
         }
-        if self.statusText == "Partial" {
-            return .yellow
+        if let seats = self.snapshot.workSeats, !seats.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Work seats").font(.headline).accessibilityAddTraits(.isHeader)
+                ForEach(seats) { seat in
+                    WorkSeatCard(seat: seat, referenceDate: referenceDate)
+                }
+            }
         }
-        return self.isBridgeLive ? .green : .secondary
+        if let event = self.snapshot.lastSwitch {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Last switch").font(.headline).accessibilityAddTraits(.isHeader)
+                Text(event.summary)
+                Text("\(AgentMeterFormat.clock(Date(timeIntervalSince1970: event.at), from: referenceDate)) · \(event.reason)")
+                    .foregroundStyle(.secondary)
+            }
+            .font(.subheadline)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(.background, in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private func agentRow(_ name: String, count: AgentMeterPhoneAgents.Engine, tint: Color) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Circle().fill(tint).frame(width: 7, height: 7).accessibilityHidden(true)
+            Text("\(name) \(count.working.formatted()) working · \(count.open.formatted()) open")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.subheadline)
     }
 
     private func providerGrid(referenceDate: Date) -> some View {
@@ -253,7 +308,7 @@ struct AgentMeterDashboardView: View {
     }
 
     private var providerCardMinimumWidth: CGFloat {
-        self.dynamicTypeSize.isAccessibilitySize ? 560 : 310
+        self.dynamicTypeSize.isAccessibilitySize ? 260 : 275
     }
 
     @ViewBuilder
@@ -318,7 +373,6 @@ struct AgentMeterDashboardView: View {
             return
         }
         Task {
-            self.model.refresh()
             do {
                 let state = AgentMeterActivityAttributes.ContentState(
                     snapshot: AgentMeterActivitySnapshot(snapshot: self.snapshot),
@@ -349,7 +403,6 @@ struct AgentMeterDashboardView: View {
             return
         }
         Task {
-            self.model.refresh()
             let state = AgentMeterActivityAttributes.ContentState(
                 snapshot: AgentMeterActivitySnapshot(snapshot: self.snapshot),
                 updatedAt: Date())
@@ -420,6 +473,7 @@ struct AgentMeterDashboardView: View {
 }
 
 private struct UsageRangePicker: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Binding var selection: String
 
     var body: some View {
@@ -427,15 +481,26 @@ private struct UsageRangePicker: View {
             Text("Metric window")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Picker("Metric window", selection: self.$selection) {
-                ForEach(AgentMeterUsageRange.allCases) { range in
-                    Text(range.shortTitle).tag(range.rawValue)
+            if self.dynamicTypeSize.isAccessibilitySize {
+                self.picker.pickerStyle(.menu)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    self.picker.pickerStyle(.segmented).fixedSize()
+                    self.picker.pickerStyle(.menu)
                 }
             }
-            .pickerStyle(.segmented)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .background(.background, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var picker: some View {
+        Picker("Metric window", selection: self.$selection) {
+            ForEach(AgentMeterUsageRange.allCases) { range in
+                Text(range.shortTitle).tag(range.rawValue)
+            }
+        }
     }
 }
 
@@ -487,7 +552,8 @@ private struct InsightsGrid: View {
             resetsAt: reset.resetsAt,
             resetDescription: reset.resetDescription,
             from: self.referenceDate)
-        return [reset.displayName, text].compactMap(\.self).joined(separator: " ")
+        return [reset.displayName, reset.resetsAt.map { AgentMeterFormat.clock($0, from: self.referenceDate) } ?? text]
+            .compactMap(\.self).joined(separator: " ")
     }
 }
 
@@ -505,12 +571,10 @@ private struct InsightTile: View {
             Text(self.title)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .minimumScaleFactor(0.75)
+                .fixedSize(horizontal: false, vertical: true)
             Text(self.value)
                 .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
@@ -531,18 +595,24 @@ private struct ProviderCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                AgentMeterProviderLockup(
+            let header = AgentMeterProviderLockup(
                     providerID: self.provider.usageProviderID,
                     fallbackTitle: self.provider.displayName,
                     iconSize: 22,
-                    wordmarkHeight: self.wordmarkHeight)
-                Spacer()
-                Text(self.displayStatus.rawValue.capitalized)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(self.displayStatus == .ok ? .green : .orange)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                    wordmarkHeight: min(self.wordmarkHeight, 30))
+            let status = Text(self.displayStatus.rawValue.capitalized)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(self.displayStatus == .ok ? .green : .orange)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    header.fixedSize()
+                    Spacer()
+                    status.fixedSize()
+                }
+                VStack(alignment: .leading) {
+                    header
+                    status
+                }
             }
             if let label = self.provider.accountDisplayLabel {
                 Text(label).font(.caption).foregroundStyle(.secondary)
@@ -579,7 +649,7 @@ private struct ProviderCard: View {
     }
 
     private var valueTileColumns: [GridItem] {
-        let minimumWidth: CGFloat = self.dynamicTypeSize.isAccessibilitySize ? 170 : 88
+        let minimumWidth: CGFloat = self.dynamicTypeSize.isAccessibilitySize ? 170 : 76
         return [GridItem(.adaptive(minimum: minimumWidth), spacing: 10)]
     }
 
@@ -604,7 +674,8 @@ private struct UsageWindowRow: View {
             }
             PaceProjectionBar(window: self.window, projection: self.projection)
             if self.showsTiming,
-               let resetText = AgentMeterFormat.resetText(for: self.window, from: self.referenceDate)
+               let resetText = self.window.resetsAt.map({ AgentMeterFormat.quotaResetText($0, from: self.referenceDate) })
+                   ?? AgentMeterFormat.resetText(for: self.window, from: self.referenceDate)
             {
                 Text(resetText)
                     .font(.caption)
@@ -680,11 +751,10 @@ private struct DailyUsageChart: View {
                                 Text(point.shortLabel)
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
-                                    .lineLimit(1)
+                                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             }
-                            .frame(width: 22)
+                            .frame(maxWidth: .infinity)
                         }
-                        Spacer(minLength: 0)
                     }
                 }
                 .frame(height: 64)
@@ -699,16 +769,67 @@ private struct ValueTile: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-                Text(self.title)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.75)
+            Text(self.title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             Text(self.value)
                 .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct WorkSeatCard: View {
+    let seat: AgentMeterPhoneWorkSeat
+    let referenceDate: Date
+
+    var body: some View {
+        let tint = AgentMeterProviderAsset.claudeTint
+        VStack(alignment: .leading, spacing: 8) {
+            let title = Text(self.seat.name).font(.subheadline.weight(.semibold))
+            let pill = Text(self.seat.roleLabel(now: self.referenceDate))
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(self.seat.role == .active ? tint.opacity(0.22) : Color.primary.opacity(0.07), in: Capsule())
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    title.fixedSize()
+                    pill.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    title
+                    pill
+                }
+            }
+            self.quota("5h", percent: self.seat.fiveHour, reset: self.seat.fiveHourReset)
+            self.quota("Week", percent: self.seat.weekly, reset: self.seat.weeklyReset)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(.background, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func quota(_ title: String, percent: Double?, reset: Date?) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(percent.map { AgentMeterFormat.percent($0) } ?? "No reading")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            if let percent {
+                ProgressView(value: min(max(percent, 0), 100), total: 100)
+                    .tint(AgentMeterProviderAsset.claudeTint)
+                    .accessibilityLabel(title)
+            }
+            if let reset {
+                Text(AgentMeterFormat.quotaResetText(reset, from: self.referenceDate))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption)
     }
 }

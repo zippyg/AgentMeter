@@ -2,8 +2,8 @@ import Foundation
 
 enum AgentMeterFormat {
     static func percent(_ value: Double?) -> String {
-        guard let value else { return "NA" }
-        return "\(Int(value.rounded()))%"
+        guard let value, value.isFinite, let percent = Int(exactly: value.rounded()) else { return "NA" }
+        return "\(percent)%"
     }
 
     static func compactNumber(_ value: Int?) -> String {
@@ -30,6 +30,21 @@ enum AgentMeterFormat {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .abbreviated
         return formatter.localizedString(for: date, relativeTo: reference)
+    }
+
+    static func clock(_ date: Date, from reference: Date, calendar: Calendar = .current) -> String {
+        let days = calendar.dateComponents(
+            [.day], from: calendar.startOfDay(for: reference), to: calendar.startOfDay(for: date)).day ?? 0
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_GB")
+        formatter.timeZone = calendar.timeZone
+        if days == -1 { return "yesterday " + self.clock(date, from: date, calendar: calendar) }
+        formatter.dateFormat = days == 0 ? "HH:mm" : (1...6).contains(days) ? "EEE HH:mm" : "d MMM, HH:mm"
+        return formatter.string(from: date)
+    }
+
+    static func quotaResetText(_ date: Date, from reference: Date, calendar: Calendar = .current) -> String {
+        "\(date > reference ? "Resets" : "Reset") \(self.clock(date, from: reference, calendar: calendar))"
     }
 
     static func resetText(for window: AgentMeterPhoneUsageWindow, from reference: Date) -> String? {

@@ -743,10 +743,111 @@ extension AgentMeterPhoneSnapshotTests {
         XCTAssertEqual(projected.providers.count, 3)
         XCTAssertEqual(projected.claude?.accountID, "cswap:2")
         XCTAssertNil(projected.claude?.primaryWindow)
-        XCTAssertEqual(projected.claude?.accountDisplayLabel, "Account 2 · CLI active")
+        XCTAssertEqual(projected.claude?.accountDisplayLabel, "Account 2 · Active")
         XCTAssertEqual(projected.codex?.creditsUsed, 4)
         XCTAssertEqual(projected.codex?.spend?.currencyCode, "GBP")
         let encoded = try JSONEncoder().encode(projected)
         XCTAssertEqual(try JSONDecoder().decode(AgentMeterPhoneSnapshot.self, from: encoded), projected)
+    }
+}
+
+extension AgentMeterPhoneSnapshotTests {
+    func testLiveDetailsDecodeMacSnapshotAndSurviveCacheProjection() throws {
+        let json = #"""
+        {"schemaVersion":3,"generatedAt":"2027-01-15T08:00:00Z","providers":[],
+         "agents":{"claude":{"working":6,"open":10,"subagents":2},
+                   "codex":{"working":9,"open":9,"subagents":0},"partial":true},
+         "workSeats":[{"account":2,"name":"Work-1","role":"active","fiveHour":35,"weekly":62,
+                       "fiveHourReset":"2027-01-15T13:00:00Z"},
+                      {"account":3,"name":"Work-2","role":"next","weekly":19}],
+         "nextSeat":3,
+         "lastSwitch":{"at":1800000000.25,"from":"Personal","to":"Work-1","reason":"Work allowance available again"}}
+        """#
+        let snapshot = try JSONDecoder.agentMeter.decode(AgentMeterPhoneSnapshot.self, from: Data(json.utf8))
+        let projection = snapshot.primaryProjection()
+        XCTAssertEqual(projection, snapshot)
+        XCTAssertEqual(projection.agents?.claude.open, 10)
+        XCTAssertEqual(projection.workSeats?.map(\.role), [.active, .next])
+        XCTAssertEqual(projection.nextSeat, 3)
+        XCTAssertEqual(projection.lastSwitch?.at, 1_800_000_000.25)
+        let encoded = try JSONEncoder().encode(projection)
+        XCTAssertEqual(try JSONDecoder().decode(AgentMeterPhoneSnapshot.self, from: encoded), snapshot)
+    }
+
+    func testOlderSnapshotOmitsLiveDetails() throws {
+        let json = #"{"generatedAt":"2027-01-15T08:00:00Z","providers":[]}"#
+        let snapshot = try JSONDecoder.agentMeter.decode(AgentMeterPhoneSnapshot.self, from: Data(json.utf8))
+        XCTAssertNil(snapshot.agents)
+        XCTAssertNil(snapshot.workSeats)
+        XCTAssertNil(snapshot.nextSeat)
+        XCTAssertNil(snapshot.lastSwitch)
+    }
+
+    @MainActor
+    func testSnapshotModelReloadsCacheOnForegroundOnly() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let cached = AgentMeterPhoneSnapshot(
+            snapshotSequence: 4, generatedAt: Date(timeIntervalSince1970: 1_800_000_000), providers: [])
+        let model = AgentMeterSnapshotModel(fileURL: url, loadPairing: { nil })
+        try AgentMeterPhoneSnapshotStore.save(cached, fileURL: url)
+        model.refreshFromBridgeOrCache()
+        XCTAssertEqual(model.snapshot.snapshotSequence, 0)
+        model.setForeground(true)
+        XCTAssertEqual(model.snapshot.snapshotSequence, 4)
+        XCTAssertEqual(model.bridgeMessage, "Mac bridge not paired")
+
+        model.setForeground(false)
+        var updated = cached
+        updated.snapshotSequence = 5
+        try AgentMeterPhoneSnapshotStore.save(updated, fileURL: url)
+        model.refreshFromBridgeOrCache()
+        XCTAssertEqual(model.snapshot.snapshotSequence, 4)
+        model.setForeground(true)
+        XCTAssertEqual(model.snapshot.snapshotSequence, 5)
+    }
+
+    func testForegroundPollingBacksOffAndMarksOldReadsStale() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var status = AgentMeterBridgeStatus()
+        XCTAssertEqual(status.pollDelay, .seconds(5))
+        status.received(at: now)
+        XCTAssertEqual(status.updateLabel(snapshotDate: .distantPast, now: now.addingTimeInterval(8)), "Updated 8s ago")
+        XCTAssertFalse(status.isStale(at: now.addingTimeInterval(14)))
+        XCTAssertTrue(status.isStale(at: now.addingTimeInterval(15)))
+        for seconds in [10, 20, 40, 80, 80] {
+            status.failed()
+            XCTAssertEqual(status.pollDelay, .seconds(seconds))
+        }
+        status.received(at: now.addingTimeInterval(80))
+        XCTAssertEqual(status.pollDelay, .seconds(5))
+        XCTAssertFalse(status.isStale(at: now.addingTimeInterval(81)))
+    }
+
+    func testSwitchDeduplicationUsesTimestampAcrossReads() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func event(_ time: TimeInterval) -> AgentMeterPhoneSwitch {
+            .init(at: time, from: "Work-1", to: "Work-2", reason: "Work seat reached its allowance")
+        }
+        XCTAssertTrue(event(100.25).markSeen(in: defaults))
+        XCTAssertFalse(event(100.25).markSeen(in: defaults))
+        XCTAssertFalse(event(99.75).markSeen(in: defaults))
+        XCTAssertTrue(event(100.5).markSeen(in: defaults))
+    }
+
+    func testQuotaResetAndSeatLabelsUseMacClockWording() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = calendar.date(from: DateComponents(year: 2027, month: 1, day: 15, hour: 18))!
+        let back = now.addingTimeInterval(3600)
+        let spent = AgentMeterPhoneWorkSeat(
+            account: 2, name: "Work-1", role: .spent, fiveHour: 100, weekly: 50,
+            fiveHourReset: back, weeklyReset: nil, backAt: back)
+        XCTAssertEqual(AgentMeterFormat.quotaResetText(back, from: now, calendar: calendar), "Resets 19:00")
+        XCTAssertEqual(AgentMeterFormat.quotaResetText(now.addingTimeInterval(-3600), from: now, calendar: calendar),
+                       "Reset 17:00")
+        XCTAssertEqual(spent.roleLabel(now: now, calendar: calendar), "Spent · back 19:00")
     }
 }

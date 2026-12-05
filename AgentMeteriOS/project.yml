@@ -13,6 +13,7 @@ targets:
     sources:
       - path: AgentMeteriOS
       - path: Shared
+      - path: ../Sources/CodexBarCore/AgentMeterPhoneLiveDetails.swift
     dependencies:
       - target: AgentMeterWidget
         embed: true
@@ -61,6 +62,7 @@ targets:
     sources:
       - path: AgentMeterWidget
       - path: Shared
+      - path: ../Sources/CodexBarCore/AgentMeterPhoneLiveDetails.swift
     dependencies:
       - sdk: ActivityKit.framework
       - sdk: SwiftUI.framework
@@ -95,7 +97,10 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Tests
+      - path: AgentMeteriOS/AgentMeterBridgeClient.swift
+      - path: AgentMeteriOS/AgentMeterSnapshotModel.swift
       - path: Shared
+      - path: ../Sources/CodexBarCore/AgentMeterPhoneLiveDetails.swift
     dependencies:
       - sdk: XCTest.framework
     info:

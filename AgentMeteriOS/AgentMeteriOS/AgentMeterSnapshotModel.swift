@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 import WidgetKit
 
 @MainActor
@@ -8,52 +9,64 @@ final class AgentMeterSnapshotModel: ObservableObject {
     @Published private(set) var bridgeMessage: String
     @Published private(set) var pendingPairingInvitation: AgentMeterBridgePairingInvitation?
     @Published private(set) var isCompletingPairing = false
+    @Published private(set) var bridgeStatus = AgentMeterBridgeStatus()
 
     private let fileURL: URL
+    private let loadPairing: () -> AgentMeterBridgePairing?
     private let bridgeClient = AgentMeterBridgeClient()
     private var bridgeTask: Task<Void, Never>?
+    private var isForeground = false
+    private var lastWidgetReloadAt: Date?
 
-    init(fileURL: URL = AgentMeterPhoneSnapshotStore.defaultURL()) {
+    init(
+        fileURL: URL = AgentMeterPhoneSnapshotStore.defaultURL(),
+        loadPairing: @escaping () -> AgentMeterBridgePairing? = { AgentMeterBridgePairingStore.load() })
+    {
         #if targetEnvironment(simulator)
         AgentMeterSimulatorPairingBootstrap.applyIfPresent()
         #endif
         self.fileURL = fileURL
+        self.loadPairing = loadPairing
         let result = AgentMeterPhoneSnapshotStore.loadOrSample(fileURL: fileURL)
         self.snapshot = result.snapshot
         self.sourceMessage = Self.message(for: result.source)
-        self.bridgeMessage = AgentMeterBridgePairingStore.load() == nil
+        self.bridgeMessage = loadPairing() == nil
             ? "Mac bridge not paired"
             : "Mac bridge paired"
     }
 
-    func refresh() {
-        let result = AgentMeterPhoneSnapshotStore.loadOrSample(fileURL: self.fileURL)
-        self.snapshot = result.snapshot
-        self.sourceMessage = Self.message(for: result.source)
-    }
-
-    func startBridgeSync() {
-        guard self.bridgeTask == nil else { return }
-        self.bridgeTask = Task { [weak self] in
-            guard let self else { return }
-            while !Task.isCancelled {
-                await self.syncFromBridge()
-                let delay = self.nextBridgeSyncDelay()
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            }
+    func setForeground(_ isForeground: Bool) {
+        guard self.isForeground != isForeground else { return }
+        self.isForeground = isForeground
+        if isForeground {
+            self.refreshFromBridgeOrCache()
+        } else {
+            self.bridgeTask?.cancel()
+            self.bridgeTask = nil
         }
     }
 
-    func stopBridgeSync() {
-        self.bridgeTask?.cancel()
-        self.bridgeTask = nil
+    func refreshFromBridgeOrCache() {
+        guard self.isForeground else { return }
+        let result = AgentMeterPhoneSnapshotStore.loadOrSample(fileURL: self.fileURL)
+        self.snapshot = result.snapshot
+        self.sourceMessage = Self.message(for: result.source)
+        self.observeSwitch()
+        self.restartBridgeSync()
     }
 
-    func refreshFromBridgeOrCache() {
-        Task {
-            let synced = await self.syncFromBridge()
-            if !synced {
-                self.refresh()
+    private func restartBridgeSync() {
+        guard self.isForeground else { return }
+        self.bridgeTask?.cancel()
+        guard let pairing = self.loadPairing() else {
+            self.bridgeTask = nil
+            self.bridgeMessage = "Mac bridge not paired"
+            return
+        }
+        self.bridgeTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let delay = await self?.syncFromBridge(pairing: pairing) else { return }
+                try? await Task.sleep(for: delay)
             }
         }
     }
@@ -69,8 +82,8 @@ final class AgentMeterSnapshotModel: ObservableObject {
         do {
             try AgentMeterBridgePairingStore.save(pairing)
             self.bridgeMessage = "Paired to \(pairing.serviceName)"
-            self.startBridgeSync()
-            Task { await self.syncFromBridge() }
+            self.bridgeStatus = .init()
+            self.restartBridgeSync()
             return true
         } catch {
             self.bridgeMessage = "Pairing failed"
@@ -80,7 +93,7 @@ final class AgentMeterSnapshotModel: ObservableObject {
 
     func cancelPendingPairing() {
         self.pendingPairingInvitation = nil
-        if AgentMeterBridgePairingStore.load() == nil {
+        if self.loadPairing() == nil {
             self.bridgeMessage = "Mac bridge not paired"
         }
     }
@@ -100,8 +113,8 @@ final class AgentMeterSnapshotModel: ObservableObject {
                 try AgentMeterBridgePairingStore.save(pairing)
                 self.pendingPairingInvitation = nil
                 self.bridgeMessage = "Paired to \(pairing.serviceName)"
-                self.startBridgeSync()
-                await self.syncFromBridge()
+                self.bridgeStatus = .init()
+                self.restartBridgeSync()
             } catch {
                 self.bridgeMessage = Self.bridgeMessage(for: error)
             }
@@ -119,6 +132,8 @@ final class AgentMeterSnapshotModel: ObservableObject {
         do {
             self.snapshot = try AgentMeterPhoneSnapshotStore.importSnapshot(from: url, fileURL: self.fileURL)
             self.sourceMessage = "Imported snapshot"
+            self.bridgeStatus = .init()
+            self.observeSwitch()
             return true
         } catch {
             self.sourceMessage = "Import failed"
@@ -126,33 +141,45 @@ final class AgentMeterSnapshotModel: ObservableObject {
         }
     }
 
-    @discardableResult
-    private func syncFromBridge() async -> Bool {
-        guard let pairing = AgentMeterBridgePairingStore.load() else {
-            self.bridgeMessage = "Mac bridge not paired"
-            return false
-        }
-        self.bridgeMessage = "Syncing \(pairing.serviceName)"
+    private func syncFromBridge(pairing: AgentMeterBridgePairing) async -> Duration {
         do {
             let snapshot = try await self.bridgeClient.fetchSnapshot(pairing: pairing)
-            try AgentMeterPhoneSnapshotStore.save(snapshot, fileURL: self.fileURL)
-            self.snapshot = snapshot
+            try Task.checkCancellation()
+            if snapshot != self.snapshot {
+                try AgentMeterPhoneSnapshotStore.save(snapshot, fileURL: self.fileURL)
+                self.snapshot = snapshot
+            }
+            let now = Date()
+            self.bridgeStatus.received(at: now)
             self.sourceMessage = "Mac bridge live"
             self.bridgeMessage = "Live from \(pairing.serviceName)"
-            WidgetCenter.shared.reloadAllTimelines()
-            return true
+            self.observeSwitch()
+            // The widget reads the latest cached poll on its own timeline.
+            if self.lastWidgetReloadAt.map({ now.timeIntervalSince($0) >= 15 * 60 }) ?? true {
+                self.lastWidgetReloadAt = now
+                WidgetCenter.shared.reloadAllTimelines()
+            }
         } catch {
-            self.bridgeMessage = Self.bridgeMessage(for: error)
-            self.refresh()
-            return false
+            if !Task.isCancelled {
+                self.bridgeStatus.failed()
+                self.bridgeMessage = Self.bridgeMessage(for: error)
+            }
         }
+        return self.bridgeStatus.pollDelay
     }
 
-    private func nextBridgeSyncDelay() -> TimeInterval {
-        let nextRefresh = self.snapshot.providers.compactMap(\.nextRefreshAt).min()
-        guard let nextRefresh else { return 60 }
-        let seconds = nextRefresh.timeIntervalSinceNow
-        return min(max(seconds, 30), 300)
+    private func observeSwitch() {
+        guard self.isForeground, let event = self.snapshot.lastSwitch, event.markSeen(in: .standard) else { return }
+        Task {
+            let center = UNUserNotificationCenter.current()
+            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Claude switched logins"
+            content.body = "\(event.summary) · \(event.reason)"
+            content.sound = .default
+            try? await center.add(UNNotificationRequest(
+                identifier: "agentmeter.claude-switch.\(event.at)", content: content, trigger: nil))
+        }
     }
 
     private static func message(for source: AgentMeterPhoneSnapshotSource) -> String {

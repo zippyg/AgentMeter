@@ -1,3 +1,4 @@
+import CodexBarCore
 import Darwin
 import Foundation
 import SQLite3
@@ -6,6 +7,7 @@ struct LiveAgentCount: Equatable, Sendable {
     struct Breakdown: Equatable, Sendable {
         var sessions = 0
         var subagents = 0
+        var open = 0
 
         var total: Int { self.sessions + self.subagents }
 
@@ -21,6 +23,30 @@ struct LiveAgentCount: Equatable, Sendable {
     var total: Int {
         self.claude.total + self.codex.total
     }
+
+    private final class Audit: @unchecked Sendable {
+        private let lock = NSLock()
+        private var previous: LiveAgentCount?
+        private var hasRead = false
+
+        func record(_ count: LiveAgentCount?) {
+            self.lock.withLock {
+                guard !self.hasRead || count != self.previous else { return }
+                self.hasRead = true
+                self.previous = count
+                guard let count else {
+                    CodexBarLog.recordAgentCount("Agent count unavailable")
+                    return
+                }
+                CodexBarLog.recordAgentCount(
+                    "Agent count Claude working=\(count.claude.total) open=\(count.claude.open) " +
+                        "subagents=\(count.claude.subagents) Codex working=\(count.codex.total) open=\(count.codex.open) " +
+                        "subagents=\(count.codex.subagents) observed=\(count.partial)")
+            }
+        }
+    }
+
+    private static let audit = Audit()
 
     private enum Engine {
         case claude
@@ -88,6 +114,12 @@ struct LiveAgentCount: Equatable, Sendable {
     }
 
     static func read() -> Self? {
+        let count = self.readHost()
+        self.audit.record(count)
+        return count
+    }
+
+    private static func readHost() -> Self? {
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
@@ -183,24 +215,27 @@ struct LiveAgentCount: Equatable, Sendable {
             }
         }
         for (pid, engine) in standalone {
-            if engine == .claude, let claudeSessions, let status = self.claudeStatus(pid: pid, in: claudeSessions),
-               status != "busy"
-            {
-                continue
-            }
             var ancestor = byPID[pid]?.parent
             var child = false
             while let current = ancestor, current > 1 {
                 let ownedCx = engine == .codex && cxOwners.contains(current) &&
                     byPID[current]?.words.prefix(2).contains(where: { $0.split(separator: "/").last == "cx" }) == true
-                if standalone[current] != nil || ownedCx {
+                if ownedCx { break }
+                if standalone[current] != nil {
                     child = true
                     break
                 }
                 guard let parent = byPID[current]?.parent, parent != current else { break }
                 ancestor = parent
             }
-            count.add(1, engine: engine, child: child)
+            if !child {
+                let breakdown = engine == .claude ? \Self.claude : \Self.codex
+                count[keyPath: breakdown].open += 1
+            }
+            let status = engine == .claude ? claudeSessions.flatMap { self.claudeStatus(pid: pid, in: $0) } : nil
+            if status == nil || status == "busy" {
+                count.add(1, engine: engine, child: child)
+            }
         }
         return count
     }
@@ -258,21 +293,42 @@ struct LiveAgentCount: Equatable, Sendable {
         )
         SELECT driver, child, COUNT(*) FROM live GROUP BY driver, child
         """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(statement) }
+        let openSQL = """
+        SELECT p.driver, 0, COUNT(*)
+        FROM orchestration_v2_projection_threads t
+        JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id = t.active_provider_thread_id
+        WHERE t.archived_at IS NULL AND t.deleted_at IS NULL
+          AND json_extract(t.payload_json, '$.settledAt') IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_subagents s
+              WHERE s.origin = 'app_owned' AND s.child_thread_id = t.thread_id
+          )
+        GROUP BY p.driver
+        """
+        func rows(_ query: String, consume: (Engine, Int32, Int) -> Void) -> Bool {
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(statement) }
+
+            var result = sqlite3_step(statement)
+            while result == SQLITE_ROW {
+                if let driver = sqlite3_column_text(statement, 0), let engine = Engine(driver: String(cString: driver)) {
+                    consume(engine, sqlite3_column_int(statement, 1), Int(sqlite3_column_int(statement, 2)))
+                }
+                result = sqlite3_step(statement)
+            }
+            return result == SQLITE_DONE
+        }
 
         var count = Self()
-        var result = sqlite3_step(statement)
-        while result == SQLITE_ROW {
-            if let driver = sqlite3_column_text(statement, 0), let engine = Engine(driver: String(cString: driver)) {
-                count.add(
-                    Int(sqlite3_column_int(statement, 2)),
-                    engine: engine,
-                    child: sqlite3_column_int(statement, 1) != 0)
-            }
-            result = sqlite3_step(statement)
+        guard rows(sql, consume: { count.add($2, engine: $0, child: $1 != 0) }) else { return nil }
+        let hasOpenCount = rows(openSQL) { engine, _, number in
+            let breakdown = engine == .claude ? \Self.claude : \Self.codex
+            count[keyPath: breakdown].open = number
         }
-        return result == SQLITE_DONE ? count : nil
+        count.partial = !hasOpenCount
+        count.claude.open = max(count.claude.open, count.claude.sessions)
+        count.codex.open = max(count.codex.open, count.codex.sessions)
+        return count
     }
 }

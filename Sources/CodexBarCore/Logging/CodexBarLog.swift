@@ -149,6 +149,11 @@ public enum CodexBarLog {
         FileLogSink.defaultURL
     }
 
+    package static func recordAgentCount(_ message: String) {
+        FileLogSink.shared.write(
+            "[\(Date().ISO8601Format())] [INFO] live-agents: \(LogRedactor.redact(message))\n", audit: true)
+    }
+
     public static func setFileLoggingEnabled(_ enabled: Bool) {
         FileLogSink.shared.setEnabled(enabled, fileURL: self.fileLogURL)
         let state = enabled ? "enabled" : "disabled"

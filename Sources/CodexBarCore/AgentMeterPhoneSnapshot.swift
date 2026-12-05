@@ -8,20 +8,32 @@ public struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
     public let snapshotSequence: Int
     public let generatedAt: Date
     public let producer: AgentMeterSnapshotProducer?
-    public let providers: [AgentMeterPhoneProvider]
+    public var providers: [AgentMeterPhoneProvider]
+    public var agents: AgentMeterPhoneAgents?
+    public var workSeats: [AgentMeterPhoneWorkSeat]?
+    public var nextSeat: Int?
+    public var lastSwitch: AgentMeterPhoneSwitch?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
         snapshotSequence: Int = 0,
         generatedAt: Date,
         producer: AgentMeterSnapshotProducer? = nil,
-        providers: [AgentMeterPhoneProvider])
+        providers: [AgentMeterPhoneProvider],
+        agents: AgentMeterPhoneAgents? = nil,
+        workSeats: [AgentMeterPhoneWorkSeat]? = nil,
+        nextSeat: Int? = nil,
+        lastSwitch: AgentMeterPhoneSwitch? = nil)
     {
         self.schemaVersion = schemaVersion
         self.snapshotSequence = snapshotSequence
         self.generatedAt = generatedAt
         self.producer = producer
         self.providers = providers
+        self.agents = agents
+        self.workSeats = workSeats
+        self.nextSeat = nextSeat
+        self.lastSwitch = lastSwitch
     }
 
     public init(
@@ -58,6 +70,7 @@ public struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
     public init(
         agentMeterSnapshot: AgentMeterSnapshot,
         dailyUsageByProvider: [String: [WidgetSnapshot.DailyUsagePoint]],
+        accountLabels: [String: String] = [:],
         providerIDs: Set<String> = Self.primaryProviderIDs)
     {
         self.init(
@@ -70,7 +83,8 @@ public struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
                 .map { provider in
                     AgentMeterPhoneProvider(
                         provider: provider,
-                        dailyUsage: dailyUsageByProvider[provider.id, default: []])
+                        dailyUsage: dailyUsageByProvider[provider.id, default: []],
+                        accountLabel: accountLabels[provider.id])
                 })
     }
 
@@ -80,6 +94,10 @@ public struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
         case generatedAt
         case producer
         case providers
+        case agents
+        case workSeats
+        case nextSeat
+        case lastSwitch
     }
 
     public init(from decoder: Decoder) throws {
@@ -89,6 +107,10 @@ public struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
         self.generatedAt = try container.decode(Date.self, forKey: .generatedAt)
         self.producer = try container.decodeIfPresent(AgentMeterSnapshotProducer.self, forKey: .producer)
         self.providers = try container.decode([AgentMeterPhoneProvider].self, forKey: .providers)
+        self.agents = try container.decodeIfPresent(AgentMeterPhoneAgents.self, forKey: .agents)
+        self.workSeats = try container.decodeIfPresent([AgentMeterPhoneWorkSeat].self, forKey: .workSeats)
+        self.nextSeat = try container.decodeIfPresent(Int.self, forKey: .nextSeat)
+        self.lastSwitch = try container.decodeIfPresent(AgentMeterPhoneSwitch.self, forKey: .lastSwitch)
     }
 }
 
@@ -97,7 +119,7 @@ public struct AgentMeterPhoneProvider: Codable, Equatable, Identifiable, Sendabl
     public let displayName: String
     public let providerID: String?
     public let accountID: String?
-    public let isActiveCLI: Bool?
+    public var isActiveCLI: Bool?
     public let spend: AgentMeterSpendSummary?
     public let creditsUsed: Double?
     public let creditsRemaining: Double?
@@ -155,7 +177,11 @@ public struct AgentMeterPhoneProvider: Codable, Equatable, Identifiable, Sendabl
         self.lastError = lastError
     }
 
-    public init(provider: AgentMeterProviderSnapshot, dailyUsage: [WidgetSnapshot.DailyUsagePoint]) {
+    public init(
+        provider: AgentMeterProviderSnapshot,
+        dailyUsage: [WidgetSnapshot.DailyUsagePoint],
+        accountLabel: String? = nil)
+    {
         self.init(
             id: provider.id,
             displayName: provider.displayName,
@@ -165,7 +191,7 @@ public struct AgentMeterPhoneProvider: Codable, Equatable, Identifiable, Sendabl
             spend: provider.spend,
             creditsUsed: provider.creditsUsed,
             creditsRemaining: provider.creditsRemaining,
-            accountLabel: provider.accountLabel,
+            accountLabel: accountLabel ?? provider.accountLabel,
             plan: provider.plan,
             windows: provider.windows.map(AgentMeterPhoneUsageWindow.init(window:)),
             tokenUsage: provider.tokenUsage.map(AgentMeterPhoneTokenUsage.init(tokenUsage:)),

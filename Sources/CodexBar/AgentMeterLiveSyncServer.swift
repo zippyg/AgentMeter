@@ -392,8 +392,23 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
                 self.send(.serverError("Snapshot failed the AgentMeter secret scan"))
                 return
             }
-            _ = try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: data)
-            self.send(.ok(data, contentType: "application/json; charset=utf-8"))
+            var snapshot = try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: data)
+            let now = Date()
+            let mode = UsagePoolPresentation.ClaudeMode.load()
+            let activeClaudeID: String? = if mode?.isFresh(at: now) == true {
+                (try? UsagePoolClaudeCache.accounts(home: FileManager.default.homeDirectoryForCurrentUser, now: now))?
+                    .first(where: UsagePoolViewModel.isInUse)?.id
+            } else {
+                nil
+            }
+            snapshot.updateLiveDetails(
+                count: LiveAgentCount.read(), mode: mode, now: now, activeClaudeID: activeClaudeID)
+            let liveData = try AgentMeterPhoneSnapshotStore.encoder.encode(snapshot)
+            guard !AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(liveData) else {
+                self.send(.serverError("Snapshot failed the AgentMeter secret scan"))
+                return
+            }
+            self.send(.ok(liveData, contentType: "application/json; charset=utf-8"))
         } catch {
             self.send(.serverError("No sanitized AgentMeter snapshot is available yet"))
         }
@@ -517,5 +532,64 @@ private struct AgentMeterLiveSyncHTTPResponse {
         var data = Data(headers.utf8)
         data.append(body)
         return AgentMeterLiveSyncHTTPResponse(data: data)
+    }
+}
+
+extension AgentMeterPhoneSnapshot {
+    mutating func updateLiveDetails(
+        count: LiveAgentCount?, mode: UsagePoolPresentation.ClaudeMode?, now: Date, activeClaudeID: String? = nil)
+    {
+        func engine(_ breakdown: LiveAgentCount.Breakdown) -> AgentMeterPhoneAgents.Engine {
+            .init(working: breakdown.total, open: breakdown.open, subagents: breakdown.subagents)
+        }
+        self.agents = count.map { .init(claude: engine($0.claude), codex: engine($0.codex), partial: $0.partial) }
+        self.workSeats = nil
+        self.nextSeat = nil
+        self.lastSwitch = nil
+        let claude = self.providers.filter { ($0.providerID ?? $0.id) == "claude" }
+        guard !claude.isEmpty, let mode else { return }
+
+        func name(_ slot: Int) -> String {
+            let label = claude.first { $0.id == "claude:cswap:\(slot)" }?.accountLabel
+            return UsagePoolPresentation.displayName(label ?? "Login \(slot)", index: slot - 1)
+        }
+
+        if let event = mode.lastSwitch {
+            let allowance = event.windows.contains("sevenDay") ? "weekly allowance" : "5-hour allowance"
+            let reason = switch event.decision {
+            case "work-handoff": "Work seat reached its \(allowance)"
+            case "recover-work": "Previous seat unavailable or needs sign-in"
+            case "return-to-work": "Work allowance available again"
+            case "overflow-to-personal":
+                switch event.trigger {
+                case "stuck": "Work usage stopped updating near its limit"
+                case "pace": "Work was on pace to reach its \(allowance)"
+                default: "Work seats were at or near their limit"
+                }
+            default: "Changed Claude login"
+            }
+            self.lastSwitch = .init(at: event.at, from: name(event.from), to: name(event.to), reason: reason)
+        }
+
+        let activeID = activeClaudeID ?? claude.first(where: { $0.isActiveCLI == true })?.id
+        guard mode.isFresh(at: now), activeID == "claude:cswap:\(mode.activeAccount)",
+              let seats = mode.workSeats else { return }
+        for index in self.providers.indices where self.providers[index].id.hasPrefix("claude:cswap:") {
+            self.providers[index].isActiveCLI = self.providers[index].id == activeID
+        }
+        self.workSeats = seats.map { seat in
+            let role: AgentMeterPhoneWorkSeat.Role = switch seat.role {
+            case .active: .active
+            case .next: .next
+            case .spent: .spent
+            case .lost, .unreadable: .noSeat
+            }
+            return .init(
+                account: seat.account, name: name(seat.account), role: role, fiveHour: seat.fiveHour, weekly: seat.weekly,
+                fiveHourReset: seat.resets?.fiveHour.map(Date.init(timeIntervalSince1970:)),
+                weeklyReset: seat.resets?.sevenDay.map(Date.init(timeIntervalSince1970:)),
+                backAt: seat.backAt.map(Date.init(timeIntervalSince1970:)))
+        }
+        self.nextSeat = mode.nextSeat
     }
 }

@@ -8,6 +8,10 @@ struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
     var snapshotSequence: Int
     var generatedAt: Date
     var providers: [AgentMeterPhoneProvider]
+    var agents: AgentMeterPhoneAgents?
+    var workSeats: [AgentMeterPhoneWorkSeat]?
+    var nextSeat: Int?
+    var lastSwitch: AgentMeterPhoneSwitch?
 
     var codex: AgentMeterPhoneProvider? {
         self.providers.first { $0.id == "codex" }
@@ -56,7 +60,11 @@ struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
             schemaVersion: self.schemaVersion,
             snapshotSequence: self.snapshotSequence,
             generatedAt: self.generatedAt,
-            providers: orderedProviders)
+            providers: orderedProviders,
+            agents: self.agents,
+            workSeats: self.workSeats,
+            nextSeat: self.nextSeat,
+            lastSwitch: self.lastSwitch)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -64,18 +72,30 @@ struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
         case snapshotSequence
         case generatedAt
         case providers
+        case agents
+        case workSeats
+        case nextSeat
+        case lastSwitch
     }
 
     init(
         schemaVersion: Int = 1,
         snapshotSequence: Int = 0,
         generatedAt: Date,
-        providers: [AgentMeterPhoneProvider])
+        providers: [AgentMeterPhoneProvider],
+        agents: AgentMeterPhoneAgents? = nil,
+        workSeats: [AgentMeterPhoneWorkSeat]? = nil,
+        nextSeat: Int? = nil,
+        lastSwitch: AgentMeterPhoneSwitch? = nil)
     {
         self.schemaVersion = schemaVersion
         self.snapshotSequence = snapshotSequence
         self.generatedAt = generatedAt
         self.providers = providers
+        self.agents = agents
+        self.workSeats = workSeats
+        self.nextSeat = nextSeat
+        self.lastSwitch = lastSwitch
     }
 
     init(from decoder: Decoder) throws {
@@ -84,6 +104,10 @@ struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
         self.snapshotSequence = try container.decodeIfPresent(Int.self, forKey: .snapshotSequence) ?? 0
         self.generatedAt = try container.decode(Date.self, forKey: .generatedAt)
         self.providers = try container.decode([AgentMeterPhoneProvider].self, forKey: .providers)
+        self.agents = try container.decodeIfPresent(AgentMeterPhoneAgents.self, forKey: .agents)
+        self.workSeats = try container.decodeIfPresent([AgentMeterPhoneWorkSeat].self, forKey: .workSeats)
+        self.nextSeat = try container.decodeIfPresent(Int.self, forKey: .nextSeat)
+        self.lastSwitch = try container.decodeIfPresent(AgentMeterPhoneSwitch.self, forKey: .lastSwitch)
     }
 }
 
@@ -154,7 +178,7 @@ struct AgentMeterPhoneProvider: Codable, Equatable, Identifiable, Sendable {
 
     var accountDisplayLabel: String? {
         guard let accountLabel else { return nil }
-        return accountLabel + (self.isActiveCLI == true ? " · CLI active" : "")
+        return accountLabel + (self.isActiveCLI == true ? " · Active" : "")
     }
 
     var primaryWindow: AgentMeterPhoneUsageWindow? {

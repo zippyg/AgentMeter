@@ -59,7 +59,7 @@ struct UsagePoolPaceGauge: View {
                 Text("Fast")
             }
             .font(.system(size: 11)).foregroundStyle(.tertiary)
-            if !self.rows.isEmpty || self.legendTrailing != nil {
+            if !self.rows.isEmpty {
                 HStack(spacing: 8) {
                     ForEach(self.rows) { row in
                         HStack(spacing: 5) {
@@ -72,9 +72,11 @@ struct UsagePoolPaceGauge: View {
                         .lineLimit(1).minimumScaleFactor(0.85)
                     }
                     Spacer(minLength: 0)
-                    self.legendTrailing
                 }
                 .font(.system(size: 12))
+            }
+            if let legendTrailing {
+                legendTrailing.font(.system(size: 12))
             }
             if let detail, !detail.isEmpty {
                 Text(detail).font(.subheadline).foregroundStyle(.secondary)

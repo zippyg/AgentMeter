@@ -39,9 +39,9 @@ final class FileLogSink: @unchecked Sendable {
         self.queue.sync { self.fileURL }
     }
 
-    func write(_ text: String) {
+    func write(_ text: String, audit: Bool = false) {
         self.queue.async {
-            guard self.isEnabled else { return }
+            guard audit || self.isEnabled else { return }
             guard let data = text.data(using: .utf8) else { return }
             guard let handle = self.openHandleIfNeeded() else { return }
             handle.write(data)

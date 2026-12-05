@@ -1,3 +1,4 @@
+@testable import CodexBarCore
 import Foundation
 import SQLite3
 import Testing
@@ -16,10 +17,22 @@ struct LiveAgentCountTests {
             (thread_id TEXT, provider_thread_id TEXT, status TEXT, completed_at TEXT);
         CREATE TABLE orchestration_v2_projection_provider_threads
             (provider_thread_id TEXT, driver TEXT);
+        CREATE TABLE orchestration_v2_projection_threads
+            (thread_id TEXT, active_provider_thread_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
         CREATE TABLE orchestration_v2_projection_subagents
             (driver TEXT, origin TEXT, child_thread_id TEXT, status TEXT, completed_at TEXT);
         INSERT INTO orchestration_v2_projection_provider_threads VALUES
             ('claude-thread', 'claudeAgent'), ('codex-thread', 'codex');
+        INSERT INTO orchestration_v2_projection_threads VALUES
+            ('root', 'claude-thread', NULL, NULL, '{}'),
+            ('another-root', 'codex-thread', NULL, NULL, '{}'),
+            ('idle-claude', 'claude-thread', NULL, NULL, '{}'),
+            ('idle-codex', 'codex-thread', NULL, NULL, '{}'),
+            ('archived', 'claude-thread', 'now', NULL, '{}'),
+            ('deleted', 'codex-thread', NULL, 'now', '{}'),
+            ('settled', 'codex-thread', NULL, NULL, '{"settledAt":"now"}'),
+            ('delegated', 'codex-thread', NULL, NULL, '{}'),
+            ('waiting', 'codex-thread', NULL, NULL, '{}');
         INSERT INTO orchestration_v2_projection_runs VALUES
             ('root', 'claude-thread', 'running', NULL),
             ('delegated', 'codex-thread', 'running', NULL),
@@ -48,13 +61,18 @@ struct LiveAgentCountTests {
             14: "/bin/claude",
         ]
         let count = LiveAgentCount.read(processes: processes, t3PID: 10, database: database) { executables[$0] }
-        #expect(count.claude == .init(sessions: 1, subagents: 1))
-        #expect(count.codex == .init(sessions: 1, subagents: 1))
+        #expect(count.claude == .init(sessions: 1, subagents: 1, open: 2))
+        #expect(count.codex == .init(sessions: 1, subagents: 1, open: 2))
         #expect(count.total == 4)
         #expect(count.claude.summary == "2 · 1 top · 1 sub")
         #expect(count.codex.summary == "2 · 1 top · 1 sub")
         #expect(LiveAgentCount.Breakdown(sessions: 1, subagents: 9).summary == "10 · 1 top · 9 sub")
         #expect(!count.partial)
+        try #require(sqlite3_exec(db, "DROP TABLE orchestration_v2_projection_threads", nil, nil, nil) == SQLITE_OK)
+        let older = LiveAgentCount.read(processes: processes, t3PID: 10, database: database) { executables[$0] }
+        #expect(older.partial)
+        #expect(older.total == count.total)
+        #expect(older.claude.open == older.claude.sessions)
         #expect(LiveAgentCount.read(processes: processes, t3PID: 99, database: database) { executables[$0] }.partial)
     }
 
@@ -76,16 +94,21 @@ struct LiveAgentCountTests {
         17 1 /bin/bash
         18 17 /bin/codex exec
         19 1 /bin/claude
+        20 10 bash /bin/cx rw
+        21 20 /bin/codex exec
+        22 21 /bin/codex exec
+        23 10 bash /bin/cx rw
+        24 23 /bin/codex exec
         """
         let count = LiveAgentCount.read(
             processes: processes,
             t3PID: nil,
             database: URL(fileURLWithPath: "/nonexistent"),
-            cxOwners: [15, 17],
+            cxOwners: [15, 17, 20],
             claudeSessions: sessions,
             executablePath: { [10, 19].contains($0) ? "/bin/claude" : "/bin/codex" })
-        #expect(count.claude == .init(sessions: 1, subagents: 0))
-        #expect(count.codex == .init(sessions: 1, subagents: 2))
+        #expect(count.claude == .init(sessions: 1, subagents: 0, open: 2))
+        #expect(count.codex == .init(sessions: 3, subagents: 3, open: 3))
         #expect(count.partial)
     }
 
@@ -122,7 +145,72 @@ struct LiveAgentCountTests {
             t3PID: nil,
             database: URL(fileURLWithPath: "/nonexistent"),
             executablePath: { executables[$0] })
-        #expect(count.claude == .init(sessions: 1, subagents: 0))
-        #expect(count.codex == .init(sessions: 1, subagents: 0))
+        #expect(count.claude == .init(sessions: 1, subagents: 0, open: 1))
+        #expect(count.codex == .init(sessions: 1, subagents: 0, open: 1))
+    }
+}
+
+extension LiveAgentCountTests {
+    @Test
+    func auditFileWritesWhileDebugFileLoggingIsDisabled() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("AgentMeter.log")
+        let sink = FileLogSink()
+        sink.setEnabled(false, fileURL: file)
+        sink.write("ordinary debug line\n")
+        sink.write("agent census line\n", audit: true)
+        _ = sink.currentURL()
+        #expect(try String(contentsOf: file, encoding: .utf8) == "agent census line\n")
+    }
+
+    @Test
+    func phoneSnapshotEncodesLiveDetailsAndExpiresWorkSeats() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let raw = #"""
+        {"mode":"work","active_account":2,"updated_at":1800000000,"next_seat":3,
+         "work_seats":[{"account":2,"role":"active","five_hour":30,"weekly":46,"resets":{"five_hour":1800003600}},
+                       {"account":3,"role":"next","weekly":12}],
+         "last_switch":{"at":1799999999.25,"decision":"work-handoff","from":1,"to":2,"windows":["fiveHour"]}}
+        """#
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let mode = try decoder.decode(UsagePoolPresentation.ClaudeMode.self, from: Data(raw.utf8))
+        func provider(_ slot: Int, label: String, active: Bool = false) -> AgentMeterPhoneProvider {
+            .init(id: "claude:cswap:\(slot)", displayName: "Claude", providerID: "claude", isActiveCLI: active,
+                  accountLabel: label, windows: [], source: .init(confidence: .local, label: "fixture"), status: .ok,
+                  updatedAt: now, staleAfter: nil)
+        }
+        var snapshot = AgentMeterPhoneSnapshot(generatedAt: now, providers: [
+            provider(1, label: "login@example.invalid", active: true), provider(2, label: "Work-1"),
+            provider(3, label: "Work-2"),
+        ])
+        let count = LiveAgentCount(claude: .init(sessions: 1, subagents: 2, open: 3), partial: true)
+        snapshot.updateLiveDetails(count: count, mode: mode, now: now)
+        #expect(snapshot.workSeats == nil)
+        snapshot.updateLiveDetails(count: count, mode: mode, now: now, activeClaudeID: "claude:cswap:2")
+        #expect(snapshot.providers.first { $0.isActiveCLI == true }?.id == "claude:cswap:2")
+        #expect(snapshot.agents?.claude == .init(working: 3, open: 3, subagents: 2))
+        #expect(snapshot.agents?.partial == true)
+        #expect(snapshot.workSeats?.map(\.name) == ["Work-1", "Work-2"])
+        #expect(snapshot.workSeats?.first?.fiveHourReset == now.addingTimeInterval(3600))
+        #expect(snapshot.nextSeat == 3)
+        #expect(snapshot.lastSwitch?.from == "Login 1")
+        #expect(snapshot.lastSwitch?.to == "Work-1")
+        #expect(snapshot.lastSwitch?.reason == "Work seat reached its 5-hour allowance")
+        let encoded = try AgentMeterPhoneSnapshotStore.encoder.encode(snapshot)
+        #expect(try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: encoded) == snapshot)
+        snapshot.updateLiveDetails(count: nil, mode: mode, now: now.addingTimeInterval(900))
+        #expect(snapshot.agents == nil)
+        #expect(snapshot.workSeats == nil)
+        #expect(snapshot.nextSeat == nil)
+        #expect(snapshot.lastSwitch?.at == 1_799_999_999.25)
+
+        let old = #"{"generatedAt":"2027-01-15T08:00:00Z","providers":[]}"#
+        let legacy = try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: Data(old.utf8))
+        #expect(legacy.agents == nil)
+        #expect(legacy.workSeats == nil)
+        #expect(legacy.nextSeat == nil)
+        #expect(legacy.lastSwitch == nil)
     }
 }

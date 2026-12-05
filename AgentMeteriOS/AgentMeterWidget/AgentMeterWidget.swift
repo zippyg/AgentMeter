@@ -85,12 +85,32 @@ struct AgentMeterWidgetView: View {
                 WidgetDailyUsageChart(points: insights.combinedDailyUsage)
             }
             Spacer(minLength: 0)
-            Text("Updated \(AgentMeterFormat.relative(self.snapshot.generatedAt))")
+            self.footer
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
         .padding()
         .containerBackground(.background, for: .widget)
+    }
+
+    private var footer: some View {
+        let updated = Text("Updated \(AgentMeterFormat.relative(self.snapshot.generatedAt))")
+        let seat = self.snapshot.workSeats?.first { $0.role == .active }.map { "Active · \($0.name)" }
+        let agents = self.snapshot.agents.map {
+            "Agents: \(($0.claude.working + $0.codex.working).formatted()) working" + ($0.partial ? " · observed" : "")
+        }
+        let summary = [seat, agents].compactMap(\.self).joined(separator: " · ")
+        return ViewThatFits(in: .horizontal) {
+            if self.family != .systemSmall, !summary.isEmpty {
+                HStack {
+                    Text(summary).fixedSize()
+                    Spacer(minLength: 8)
+                    updated.fixedSize()
+                }
+                Text(summary).fixedSize()
+            }
+            updated
+        }
     }
 
     private var statusText: String {

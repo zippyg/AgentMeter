@@ -220,34 +220,36 @@ struct UsagePoolPopoverView: View {
     private var liveAgentSummary: some View {
         HStack(spacing: 6) {
             if let count = self.state.liveAgentCount {
-                Text("\(count.total.formatted()) agents").fontWeight(.semibold)
-                self.liveAgentTotal("Claude", count: count.claude.total, color: self.claudeColor)
-                self.liveAgentTotal("Codex", count: count.codex.total, color: self.codexColor)
+                self.liveAgentTotal("Claude", count: count.claude, color: self.claudeColor)
+                self.liveAgentTotal("Codex", count: count.codex, color: self.codexColor)
+                if count.partial { Text("observed").foregroundStyle(self.secondaryText) }
             } else {
                 Text(self.didReadLiveAgents || self.readLiveAgents == nil ? "Agents unavailable" : "Counting agents…")
                     .foregroundStyle(self.secondaryText)
             }
         }
         .lineLimit(1).minimumScaleFactor(0.85)
-        .help(self.state.liveAgentCount.map { "Claude \($0.claude.summary) · Codex \($0.codex.summary)" }
-            ?? self.liveAgentAccessibility)
+        .help(self.state.liveAgentCount.map { count in
+            "\(self.liveAgentAccessibility). Working includes subagents. Open counts top-level sessions."
+                + " Claude: \(count.claude.subagents) subagents. Codex: \(count.codex.subagents) subagents."
+        } ?? self.liveAgentAccessibility)
     }
 
     private var liveAgentAccessibility: String {
         guard let count = self.state.liveAgentCount else {
             return self.didReadLiveAgents || self.readLiveAgents == nil ? "Agents unavailable" : "Counting agents"
         }
-        return "\(count.total) agents, Claude \(count.claude.total), Codex \(count.codex.total)"
+        let summary = "Claude \(count.claude.total) working, \(count.claude.open) open, "
+            + "Codex \(count.codex.total) working, \(count.codex.open) open"
+        return count.partial ? "\(summary), observed" : summary
     }
 
-    private func liveAgentTotal(_ engine: String, count: Int, color: Color) -> some View {
+    private func liveAgentTotal(_ engine: String, count: LiveAgentCount.Breakdown, color: Color) -> some View {
         HStack(spacing: 4) {
             Circle().fill(color).frame(width: 6, height: 6)
-            Text(count.formatted())
+            Text("\(engine) \(count.total.formatted()) working · \(count.open.formatted()) open")
         }
         .foregroundStyle(self.secondaryText)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(engine) \(count)")
     }
 
     private var overallPaceGauge: some View {

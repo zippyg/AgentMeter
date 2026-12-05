@@ -290,6 +290,7 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
     func fetchSnapshot(pairing: AgentMeterBridgePairing, timeout: TimeInterval = 8) async throws
         -> AgentMeterPhoneSnapshot
     {
+        try Task.checkCancellation()
         var directError: Error?
         if let endpoint = pairing.directEndpoint {
             do {
@@ -301,6 +302,7 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
             } catch AgentMeterBridgeError.unauthorized {
                 throw AgentMeterBridgeError.unauthorized
             } catch {
+                try Task.checkCancellation()
                 directError = error
             }
         }
@@ -312,6 +314,7 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
             let data = try await self.fetchSnapshotData(endpoint: endpoint, pairing: pairing, timeout: timeout)
             return try self.decodeSnapshotData(data)
         } catch {
+            try Task.checkCancellation()
             throw directError ?? error
         }
     }
@@ -365,33 +368,32 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
     private func discoverEndpoint(serviceName: String, serviceType: String, timeout: TimeInterval) async throws
         -> NWEndpoint
     {
-        try await withCheckedThrowingContinuation { continuation in
-            let box = AgentMeterBridgeDiscoveryBox(
-                serviceName: serviceName,
-                continuation: continuation)
-            let browser = NWBrowser(for: .bonjour(type: serviceType, domain: nil), using: .tcp)
-            box.browser = browser
-            browser.browseResultsChangedHandler = { results, _ in
-                guard let endpoint = results.map(\.endpoint).first(where: {
-                    if case let .service(name, _, _, _) = $0 {
-                        return name == serviceName
+        let browser = NWBrowser(for: .bonjour(type: serviceType, domain: nil), using: .tcp)
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let box = AgentMeterBridgeDiscoveryBox(continuation: continuation)
+                box.browser = browser
+                browser.browseResultsChangedHandler = { results, _ in
+                    guard let endpoint = results.map(\.endpoint).first(where: {
+                        if case let .service(name, _, _, _) = $0 { return name == serviceName }
+                        return false
+                    }) else { return }
+                    box.succeed(endpoint)
+                }
+                browser.stateUpdateHandler = { state in
+                    switch state {
+                    case .failed, .cancelled: box.fail(.connectionFailed)
+                    default: break
                     }
-                    return false
-                }) else {
-                    return
                 }
-                box.succeed(endpoint)
+                let deadline = DispatchWorkItem { box.fail(.discoveryTimedOut) }
+                box.timeout = deadline
+                self.queue.asyncAfter(deadline: .now() + timeout, execute: deadline)
+                browser.start(queue: self.queue)
             }
-            browser.stateUpdateHandler = { state in
-                if case .failed = state {
-                    box.fail(.connectionFailed)
-                }
-            }
-            box.timeout = DispatchWorkItem {
-                box.fail(.discoveryTimedOut)
-            }
-            self.queue.asyncAfter(deadline: .now() + timeout, execute: box.timeout!)
-            browser.start(queue: self.queue)
+        } onCancel: {
+            browser.cancel()
         }
     }
 
@@ -481,46 +483,49 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
     }
 
     private func fetchData(endpoint: NWEndpoint, request: String, timeout: TimeInterval) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            let box = AgentMeterBridgeConnectionBox(continuation: continuation)
-            let connection = NWConnection(to: endpoint, using: .tcp)
-            box.connection = connection
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    connection.send(content: Data(request.utf8), completion: .contentProcessed { error in
-                        if error != nil {
-                            box.fail(.connectionFailed)
-                        } else {
-                            box.receive()
-                        }
-                    })
-                case .failed, .cancelled:
-                    box.fail(.connectionFailed)
-                case .setup, .preparing, .waiting:
-                    break
-                @unknown default:
-                    break
+        let connection = NWConnection(to: endpoint, using: .tcp)
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let box = AgentMeterBridgeConnectionBox(continuation: continuation)
+                box.connection = connection
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        connection.send(content: Data(request.utf8), completion: .contentProcessed { error in
+                            if error != nil {
+                                box.fail(.connectionFailed)
+                            } else {
+                                box.receive()
+                            }
+                        })
+                    case .failed, .cancelled:
+                        box.fail(.connectionFailed)
+                    case .setup, .preparing, .waiting:
+                        break
+                    @unknown default:
+                        break
+                    }
                 }
+                box.timeout = DispatchWorkItem {
+                    box.fail(.connectionFailed)
+                }
+                self.queue.asyncAfter(deadline: .now() + timeout, execute: box.timeout!)
+                connection.start(queue: self.queue)
             }
-            box.timeout = DispatchWorkItem {
-                box.fail(.connectionFailed)
-            }
-            self.queue.asyncAfter(deadline: .now() + timeout, execute: box.timeout!)
-            connection.start(queue: self.queue)
+        } onCancel: {
+            connection.cancel()
         }
     }
 }
 
 private final class AgentMeterBridgeDiscoveryBox: @unchecked Sendable {
-    let serviceName: String
     var browser: NWBrowser?
     var timeout: DispatchWorkItem?
     private let lock = NSLock()
     private var continuation: CheckedContinuation<NWEndpoint, Error>?
 
-    init(serviceName: String, continuation: CheckedContinuation<NWEndpoint, Error>) {
-        self.serviceName = serviceName
+    init(continuation: CheckedContinuation<NWEndpoint, Error>) {
         self.continuation = continuation
     }
 
