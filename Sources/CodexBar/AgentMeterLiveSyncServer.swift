@@ -33,16 +33,18 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         self.stateLock.lock()
         let port = self.publishedPort
         self.stateLock.unlock()
+        let hosts = AgentMeterBridgeRuntimeStore.hosts()
         return self.pairingCoordinator.createInvitation(
             serviceName: self.serviceName,
-            directHost: AgentMeterBridgeRuntimeStore.bestHost(),
+            directHost: hosts.lan,
+            tailscaleHost: hosts.tailscale,
             directPort: port)
     }
 
     var isRunning: Bool {
         self.stateLock.lock()
         defer { self.stateLock.unlock() }
-        return self.listener != nil
+        return self.publishedPort != nil
     }
 
     func start() {
@@ -52,14 +54,8 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
     }
 
     func stop() {
-        self.stateLock.lock()
-        let port = self.publishedPort
-        self.publishedPort = nil
-        self.stateLock.unlock()
-        AgentMeterBridgeRuntimeStore.clearOwned(port: port)
         self.queue.async {
-            self.listener?.cancel()
-            self.listener = nil
+            self.clearListener()
             for connection in self.connections.values {
                 connection.cancel()
             }
@@ -76,11 +72,17 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         }
         self.legacyToken = token
 
+        let preferred = AgentMeterBridgeRuntimeStore.preferredPort()
+        self.startListener(on: preferred.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any)
+    }
+
+    private func startListener(on port: NWEndpoint.Port) {
         do {
-            let listener = try NWListener(using: .tcp, on: .any)
+            let listener = try NWListener(using: .tcp, on: port)
             listener.service = NWListener.Service(name: self.serviceName, type: AgentMeterBridgeTokenStore.serviceType)
-            listener.stateUpdateHandler = { [weak self] state in
-                self?.handleListenerState(state)
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let self, let listener, self.listener === listener else { return }
+                self.handleListenerState(state, requestedPort: port)
             }
             listener.newConnectionHandler = { [weak self] connection in
                 self?.accept(connection)
@@ -88,7 +90,11 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
             self.listener = listener
             listener.start(queue: self.queue)
         } catch {
-            self.logger.error("AgentMeter live bridge failed to create listener: \(error.localizedDescription)")
+            if port != .any, (error as? NWError) == .posix(.EADDRINUSE) {
+                self.startListener(on: .any)
+            } else {
+                self.logger.error("AgentMeter live bridge failed to create listener: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -108,7 +114,7 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         return AgentMeterBridgeTokenStore.loadOrCreate() ?? self.legacyToken
     }
 
-    private func handleListenerState(_ state: NWListener.State) {
+    private func handleListenerState(_ state: NWListener.State, requestedPort: NWEndpoint.Port) {
         switch state {
         case .ready:
             let port = self.listener?.port?.rawValue ?? 0
@@ -124,22 +130,32 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
                     "port": "\(port)",
                     "serviceName": self.serviceName,
                 ])
+        case .waiting(.posix(.EADDRINUSE)) where requestedPort != .any,
+             .failed(.posix(.EADDRINUSE)) where requestedPort != .any:
+            self.clearListener()
+            self.startListener(on: .any)
         case let .failed(error):
             self.logger.error("AgentMeter live bridge failed: \(error.localizedDescription)")
-            self.listener?.cancel()
-            self.listener = nil
+            self.clearListener()
         case .cancelled:
-            self.stateLock.lock()
-            let port = self.publishedPort
-            self.publishedPort = nil
-            self.stateLock.unlock()
-            AgentMeterBridgeRuntimeStore.clearOwned(port: port)
-            self.listener = nil
+            self.clearListener()
         case .setup, .waiting:
             break
         @unknown default:
             break
         }
+    }
+
+    private func clearListener() {
+        self.stateLock.lock()
+        let port = self.publishedPort
+        self.publishedPort = nil
+        self.stateLock.unlock()
+        if let port {
+            AgentMeterBridgeRuntimeStore.clearOwned(port: port)
+        }
+        self.listener?.cancel()
+        self.listener = nil
     }
 
     private func accept(_ connection: NWConnection) {
@@ -540,7 +556,7 @@ extension AgentMeterPhoneSnapshot {
         count: LiveAgentCount?, mode: UsagePoolPresentation.ClaudeMode?, now: Date, activeClaudeID: String? = nil)
     {
         func engine(_ breakdown: LiveAgentCount.Breakdown) -> AgentMeterPhoneAgents.Engine {
-            .init(working: breakdown.total, open: breakdown.open, subagents: breakdown.subagents)
+            .init(sessions: breakdown.sessions, subagents: breakdown.subagents)
         }
         self.agents = count.map { .init(claude: engine($0.claude), codex: engine($0.codex), partial: $0.partial) }
         self.workSeats = nil

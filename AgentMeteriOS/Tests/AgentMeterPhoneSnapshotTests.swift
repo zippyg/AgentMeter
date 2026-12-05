@@ -1,3 +1,4 @@
+import Network
 import XCTest
 
 final class AgentMeterPhoneSnapshotTests: XCTestCase {
@@ -50,6 +51,9 @@ final class AgentMeterPhoneSnapshotTests: XCTestCase {
         XCTAssertEqual(invitation.macPublicKey, macKey)
         XCTAssertEqual(invitation.directHost, "127.0.0.1")
         XCTAssertEqual(invitation.directPort, 54042)
+        XCTAssertNil(invitation.tailscaleHost)
+        let tailscaleURL = try XCTUnwrap(URL(string: url.absoluteString + "&tailscaleHost=100.64.12.3"))
+        XCTAssertEqual(AgentMeterBridgePairingInvitation(url: tailscaleURL)?.tailscaleHost, "100.64.12.3")
         XCTAssertNil(AgentMeterBridgePairing(url: url))
     }
 
@@ -766,7 +770,8 @@ extension AgentMeterPhoneSnapshotTests {
         let snapshot = try JSONDecoder.agentMeter.decode(AgentMeterPhoneSnapshot.self, from: Data(json.utf8))
         let projection = snapshot.primaryProjection()
         XCTAssertEqual(projection, snapshot)
-        XCTAssertEqual(projection.agents?.claude.open, 10)
+        XCTAssertEqual(projection.agents?.claude, .init(sessions: 4, subagents: 2))
+        XCTAssertEqual(projection.agents?.total, 15)
         XCTAssertEqual(projection.workSeats?.map(\.role), [.active, .next])
         XCTAssertEqual(projection.nextSeat, 3)
         XCTAssertEqual(projection.lastSwitch?.at, 1_800_000_000.25)
@@ -849,5 +854,60 @@ extension AgentMeterPhoneSnapshotTests {
         XCTAssertEqual(AgentMeterFormat.quotaResetText(now.addingTimeInterval(-3600), from: now, calendar: calendar),
                        "Reset 17:00")
         XCTAssertEqual(spent.roleLabel(now: now, calendar: calendar), "Spent · back 19:00")
+    }
+}
+
+extension AgentMeterPhoneSnapshotTests {
+    func testBridgeFallsBackFromBonjourToLANToTailscale() async throws {
+        let bonjour = NWEndpoint.service(name: "Test", type: "_agentmeter._tcp", domain: "local.", interface: nil)
+        let lan = NWEndpoint.hostPort(host: "192.0.2.10", port: 54042)
+        let tailscale = NWEndpoint.hostPort(host: "100.64.12.3", port: 54042)
+        let order = [bonjour, lan, tailscale]
+        for working in order {
+            var attempts: [NWEndpoint] = []
+            let (endpoint, route) = try await AgentMeterBridgeClient.withReachableRoute(
+                lan: lan, tailscale: tailscale, discover: { bonjour },
+                request: { endpoint, _ in
+                    attempts.append(endpoint)
+                    guard endpoint == working else { throw AgentMeterBridgeError.connectionFailed }
+                    return endpoint
+                })
+            XCTAssertEqual(endpoint, working)
+            XCTAssertEqual(route, working == tailscale ? .tailscale : .home)
+            XCTAssertEqual(attempts, Array(order.prefix(through: try XCTUnwrap(order.firstIndex(of: working)))))
+        }
+    }
+
+    func testBridgeReportsUnreachableAndPreservesAuthorizationFailure() async {
+        let lan = NWEndpoint.hostPort(host: "192.0.2.10", port: 54042)
+        let tailscale = NWEndpoint.hostPort(host: "100.64.12.3", port: 54042)
+        for failure in [AgentMeterBridgeError.connectionFailed, .unauthorized] {
+            var attempts: [NWEndpoint] = []
+            do {
+                _ = try await AgentMeterBridgeClient.withReachableRoute(
+                    lan: lan, tailscale: tailscale, discover: { throw AgentMeterBridgeError.discoveryTimedOut },
+                    request: { endpoint, _ -> Data in
+                        attempts.append(endpoint)
+                        throw failure
+                    })
+                XCTFail("Expected the bridge request to fail")
+            } catch {
+                let authorizationFailed = failure == .unauthorized
+                XCTAssertEqual(error as? AgentMeterBridgeError, authorizationFailed ? .unauthorized : .unreachable)
+                XCTAssertEqual(attempts, authorizationFailed ? [lan] : [lan, tailscale])
+            }
+        }
+    }
+
+    func testBridgeRemembersLastSuccessfulRoute() throws {
+        let suite = "AgentMeterBridgeRouteTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertNil(AgentMeterBridgePairingStore.lastRoute(defaults: defaults))
+        AgentMeterBridgePairingStore.remember(.tailscale, defaults: defaults)
+        XCTAssertEqual(AgentMeterBridgePairingStore.lastRoute(defaults: defaults), .tailscale)
+        AgentMeterBridgePairingStore.remember(.home, defaults: defaults)
+        XCTAssertEqual(AgentMeterBridgePairingStore.lastRoute(defaults: defaults), .home)
     }
 }

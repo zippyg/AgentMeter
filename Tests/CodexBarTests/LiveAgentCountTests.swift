@@ -17,22 +17,10 @@ struct LiveAgentCountTests {
             (thread_id TEXT, provider_thread_id TEXT, status TEXT, completed_at TEXT);
         CREATE TABLE orchestration_v2_projection_provider_threads
             (provider_thread_id TEXT, driver TEXT);
-        CREATE TABLE orchestration_v2_projection_threads
-            (thread_id TEXT, active_provider_thread_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
         CREATE TABLE orchestration_v2_projection_subagents
             (driver TEXT, origin TEXT, child_thread_id TEXT, status TEXT, completed_at TEXT);
         INSERT INTO orchestration_v2_projection_provider_threads VALUES
             ('claude-thread', 'claudeAgent'), ('codex-thread', 'codex');
-        INSERT INTO orchestration_v2_projection_threads VALUES
-            ('root', 'claude-thread', NULL, NULL, '{}'),
-            ('another-root', 'codex-thread', NULL, NULL, '{}'),
-            ('idle-claude', 'claude-thread', NULL, NULL, '{}'),
-            ('idle-codex', 'codex-thread', NULL, NULL, '{}'),
-            ('archived', 'claude-thread', 'now', NULL, '{}'),
-            ('deleted', 'codex-thread', NULL, 'now', '{}'),
-            ('settled', 'codex-thread', NULL, NULL, '{"settledAt":"now"}'),
-            ('delegated', 'codex-thread', NULL, NULL, '{}'),
-            ('waiting', 'codex-thread', NULL, NULL, '{}');
         INSERT INTO orchestration_v2_projection_runs VALUES
             ('root', 'claude-thread', 'running', NULL),
             ('delegated', 'codex-thread', 'running', NULL),
@@ -61,18 +49,17 @@ struct LiveAgentCountTests {
             14: "/bin/claude",
         ]
         let count = LiveAgentCount.read(processes: processes, t3PID: 10, database: database) { executables[$0] }
-        #expect(count.claude == .init(sessions: 1, subagents: 1, open: 2))
-        #expect(count.codex == .init(sessions: 1, subagents: 1, open: 2))
+        #expect(count.claude == .init(sessions: 1, subagents: 1))
+        #expect(count.codex == .init(sessions: 1, subagents: 1))
         #expect(count.total == 4)
-        #expect(count.claude.summary == "2 · 1 top · 1 sub")
-        #expect(count.codex.summary == "2 · 1 top · 1 sub")
-        #expect(LiveAgentCount.Breakdown(sessions: 1, subagents: 9).summary == "10 · 1 top · 9 sub")
+        #expect(count.claude.summary == "1 top · 1 sub")
+        #expect(count.codex.summary == "1 top · 1 sub")
+        #expect(LiveAgentCount.Breakdown(sessions: 1, subagents: 9).summary == "1 top · 9 sub")
         #expect(!count.partial)
-        try #require(sqlite3_exec(db, "DROP TABLE orchestration_v2_projection_threads", nil, nil, nil) == SQLITE_OK)
-        let older = LiveAgentCount.read(processes: processes, t3PID: 10, database: database) { executables[$0] }
-        #expect(older.partial)
-        #expect(older.total == count.total)
-        #expect(older.claude.open == older.claude.sessions)
+        try #require(sqlite3_exec(db, "DROP TABLE orchestration_v2_projection_runs", nil, nil, nil) == SQLITE_OK)
+        let missingRuns = LiveAgentCount.read(processes: processes, t3PID: 10, database: database) { executables[$0] }
+        #expect(missingRuns.partial)
+        #expect(missingRuns.total == 0)
         #expect(LiveAgentCount.read(processes: processes, t3PID: 99, database: database) { executables[$0] }.partial)
     }
 
@@ -99,6 +86,11 @@ struct LiveAgentCountTests {
         22 21 /bin/codex exec
         23 10 bash /bin/cx rw
         24 23 /bin/codex exec
+        25 1 /Applications/Codex.app/Contents/MacOS/Codex
+        26 25 /Applications/Codex.app/Contents/Resources/codex app-server --listen stdio://
+        27 25 /Applications/Codex.app/Contents/Resources/codex app-server --listen stdio://
+        28 1 /Applications/Codex.app/Contents/Resources/codex app-server --listen stdio://
+        29 10 /bin/claude --print
         """
         let count = LiveAgentCount.read(
             processes: processes,
@@ -106,9 +98,13 @@ struct LiveAgentCountTests {
             database: URL(fileURLWithPath: "/nonexistent"),
             cxOwners: [15, 17, 20],
             claudeSessions: sessions,
-            executablePath: { [10, 19].contains($0) ? "/bin/claude" : "/bin/codex" })
-        #expect(count.claude == .init(sessions: 1, subagents: 0, open: 2))
-        #expect(count.codex == .init(sessions: 3, subagents: 3, open: 3))
+            executablePath: { pid in
+                if [10, 19, 29].contains(pid) { return "/bin/claude" }
+                if [26, 27, 28].contains(pid) { return "/Applications/Codex.app/Contents/Resources/codex" }
+                return "/bin/codex"
+            })
+        #expect(count.claude == .init(sessions: 1, subagents: 1))
+        #expect(count.codex == .init(sessions: 2, subagents: 5))
         #expect(count.partial)
     }
 
@@ -145,8 +141,8 @@ struct LiveAgentCountTests {
             t3PID: nil,
             database: URL(fileURLWithPath: "/nonexistent"),
             executablePath: { executables[$0] })
-        #expect(count.claude == .init(sessions: 1, subagents: 0, open: 1))
-        #expect(count.codex == .init(sessions: 1, subagents: 0, open: 1))
+        #expect(count.claude == .init(sessions: 1, subagents: 0))
+        #expect(count.codex == .init(sessions: 1, subagents: 0))
     }
 }
 
@@ -185,12 +181,13 @@ extension LiveAgentCountTests {
             provider(1, label: "login@example.invalid", active: true), provider(2, label: "Work-1"),
             provider(3, label: "Work-2"),
         ])
-        let count = LiveAgentCount(claude: .init(sessions: 1, subagents: 2, open: 3), partial: true)
+        let count = LiveAgentCount(claude: .init(sessions: 1, subagents: 2), partial: true)
         snapshot.updateLiveDetails(count: count, mode: mode, now: now)
         #expect(snapshot.workSeats == nil)
         snapshot.updateLiveDetails(count: count, mode: mode, now: now, activeClaudeID: "claude:cswap:2")
         #expect(snapshot.providers.first { $0.isActiveCLI == true }?.id == "claude:cswap:2")
-        #expect(snapshot.agents?.claude == .init(working: 3, open: 3, subagents: 2))
+        #expect(snapshot.agents?.claude == .init(sessions: 1, subagents: 2))
+        #expect(snapshot.agents?.total == 3)
         #expect(snapshot.agents?.partial == true)
         #expect(snapshot.workSeats?.map(\.name) == ["Work-1", "Work-2"])
         #expect(snapshot.workSeats?.first?.fiveHourReset == now.addingTimeInterval(3600))
@@ -200,6 +197,11 @@ extension LiveAgentCountTests {
         #expect(snapshot.lastSwitch?.reason == "Work seat reached its 5-hour allowance")
         let encoded = try AgentMeterPhoneSnapshotStore.encoder.encode(snapshot)
         #expect(try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: encoded) == snapshot)
+        let json = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let agents = try #require(json["agentCount"] as? [String: Any])
+        let claude = try #require(agents["claude"] as? [String: Int])
+        #expect(claude == ["sessions": 1, "subagents": 2])
+        #expect(json["agents"] == nil)
         snapshot.updateLiveDetails(count: nil, mode: mode, now: now.addingTimeInterval(900))
         #expect(snapshot.agents == nil)
         #expect(snapshot.workSeats == nil)

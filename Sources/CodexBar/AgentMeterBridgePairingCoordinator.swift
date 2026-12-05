@@ -10,6 +10,7 @@ struct AgentMeterBridgePairingInvitation: Equatable, Sendable {
     let publicKey: String
     let code: String
     let directHost: String?
+    let tailscaleHost: String?
     let directPort: UInt16?
     let url: URL
 
@@ -45,6 +46,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
             .PrivateKey
         let publicKey: String
         let directHost: String?
+        let tailscaleHost: String?
         let directPort: UInt16?
         let createdAt: Date
         var attempts: Int
@@ -64,6 +66,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
         let token: String
         let deviceID: String
         let directHost: String?
+        let tailscaleHost: String?
         let directPort: UInt16?
     }
 
@@ -84,6 +87,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
         serviceName: String,
         serviceType: String = AgentMeterBridgeTokenStore.serviceType,
         directHost: String?,
+        tailscaleHost: String? = nil,
         directPort: UInt16?,
         now: Date = Date())
         -> AgentMeterBridgePairingInvitation?
@@ -100,7 +104,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
             serviceType: serviceType,
             sessionID: sessionID,
             publicKey: publicKey,
-            directEndpoint: (directHost, directPort))
+            directEndpoint: (directHost, tailscaleHost, directPort))
         else {
             return nil
         }
@@ -114,6 +118,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
             agreementKey: agreementKey,
             publicKey: publicKey,
             directHost: directHost,
+            tailscaleHost: tailscaleHost,
             directPort: directPort,
             createdAt: now,
             attempts: 0)
@@ -125,6 +130,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
             publicKey: publicKey,
             code: code,
             directHost: directHost,
+            tailscaleHost: tailscaleHost,
             directPort: directPort,
             url: url)
     }
@@ -214,6 +220,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
             token: secret.token,
             deviceID: secret.deviceID,
             directHost: session.directHost,
+            tailscaleHost: session.tailscaleHost,
             directPort: session.directPort)
         do {
             let payloadData = try JSONEncoder().encode(payload)
@@ -244,7 +251,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
         serviceType: String,
         sessionID: String,
         publicKey: String,
-        directEndpoint: (host: String?, port: UInt16?))
+        directEndpoint: (lan: String?, tailscale: String?, port: UInt16?))
         -> URL?
     {
         var components = URLComponents()
@@ -257,12 +264,16 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
             URLQueryItem(name: "session", value: sessionID),
             URLQueryItem(name: "macKey", value: publicKey),
         ]
-        if let directHost = directEndpoint.host,
-           !directHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           let directPort = directEndpoint.port
-        {
-            queryItems.append(URLQueryItem(name: "host", value: directHost))
-            queryItems.append(URLQueryItem(name: "port", value: "\(directPort)"))
+        if let directPort = directEndpoint.port {
+            let hosts = [("host", directEndpoint.lan), ("tailscaleHost", directEndpoint.tailscale)]
+                .compactMap { name, host -> URLQueryItem? in
+                    guard let host, !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                    return URLQueryItem(name: name, value: host)
+                }
+            if !hosts.isEmpty {
+                queryItems.append(contentsOf: hosts)
+                queryItems.append(URLQueryItem(name: "port", value: "\(directPort)"))
+            }
         }
         components.queryItems = queryItems
         return components.url

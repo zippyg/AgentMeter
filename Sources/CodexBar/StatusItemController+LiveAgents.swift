@@ -58,9 +58,9 @@ extension StatusItemController {
         if item.title != title { item.title = title }
 
         let titles = [
-            L("Claude"), L("Top-level sessions: %lld working, %lld open", Int64(count.claude.sessions), Int64(count.claude.open)),
+            L("Claude"), L("Top-level sessions: %lld", Int64(count.claude.sessions)),
             L("Subagents: %lld", Int64(count.claude.subagents)),
-            L("Codex"), L("Top-level sessions: %lld working, %lld open", Int64(count.codex.sessions), Int64(count.codex.open)),
+            L("Codex"), L("Top-level sessions: %lld", Int64(count.codex.sessions)),
             L("Subagents: %lld", Int64(count.codex.subagents)),
             L("Some local sessions are only partially visible."),
         ]

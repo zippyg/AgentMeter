@@ -2,20 +2,46 @@ import Foundation
 
 public struct AgentMeterPhoneAgents: Codable, Equatable, Sendable {
     public struct Engine: Codable, Equatable, Sendable {
-        public let working: Int
-        public let open: Int
+        public let sessions: Int
         public let subagents: Int
 
-        public init(working: Int, open: Int, subagents: Int) {
-            self.working = working
-            self.open = open
+        public var summary: String {
+            "\(self.sessions.formatted()) top · \(self.subagents.formatted()) sub"
+        }
+
+        public init(sessions: Int, subagents: Int) {
+            self.sessions = sessions
             self.subagents = subagents
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case sessions, subagents
+        }
+
+        private enum LegacyKeys: String, CodingKey {
+            case working
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.subagents = try container.decode(Int.self, forKey: .subagents)
+            if let sessions = try container.decodeIfPresent(Int.self, forKey: .sessions) {
+                self.sessions = sessions
+            } else {
+                let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+                let working = try legacy.decode(Int.self, forKey: .working)
+                self.sessions = max(0, max(0, working) - max(0, self.subagents))
+            }
         }
     }
 
     public let claude: Engine
     public let codex: Engine
     public let partial: Bool
+
+    public var total: Int {
+        self.claude.sessions + self.claude.subagents + self.codex.sessions + self.codex.subagents
+    }
 
     public init(claude: Engine, codex: Engine, partial: Bool) {
         self.claude = claude

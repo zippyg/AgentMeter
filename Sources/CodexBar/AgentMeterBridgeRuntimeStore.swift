@@ -3,10 +3,12 @@ import Foundation
 
 enum AgentMeterBridgeRuntimeStore {
     private static let portKey = "agentMeterBridgePort"
+    private static let preferredPortKey = "agentMeterBridgePreferredPort"
     private static let ownerPIDKey = "agentMeterBridgeOwnerPID"
 
     static func save(port: UInt16, processID: pid_t = getpid(), defaults: UserDefaults = .standard) {
         defaults.set(Int(port), forKey: self.portKey)
+        defaults.set(Int(port), forKey: self.preferredPortKey)
         defaults.set(Int(processID), forKey: self.ownerPIDKey)
     }
 
@@ -31,9 +33,16 @@ enum AgentMeterBridgeRuntimeStore {
     }
 
     static func currentPort(defaults: UserDefaults = .standard) -> UInt16? {
-        let raw = defaults.integer(forKey: Self.portKey)
-        guard raw > 0, raw <= Int(UInt16.max) else { return nil }
-        return UInt16(raw)
+        self.validPort(defaults.integer(forKey: self.portKey))
+    }
+
+    static func preferredPort(defaults: UserDefaults = .standard) -> UInt16? {
+        self.validPort(defaults.integer(forKey: self.preferredPortKey)) ?? self.currentPort(defaults: defaults)
+    }
+
+    private static func validPort(_ raw: Int) -> UInt16? {
+        guard raw > 0 else { return nil }
+        return UInt16(exactly: raw)
     }
 
     static func activePort(
@@ -55,20 +64,28 @@ enum AgentMeterBridgeRuntimeStore {
         return legacyHealthProbe(port) ? port : nil
     }
 
-    static func bestHost() -> String? {
-        if let address = firstNonLoopbackIPv4Address() {
-            return address
-        }
-        let hostName = ProcessInfo.processInfo.hostName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return hostName.isEmpty ? nil : hostName
+    static func hosts() -> (lan: String?, tailscale: String?) {
+        self.selectHosts(from: self.interfaceAddresses())
     }
 
-    private static func firstNonLoopbackIPv4Address() -> String? {
+    static func selectHosts(from addresses: [String]) -> (lan: String?, tailscale: String?) {
+        (
+            addresses.first { !$0.hasPrefix("169.254.") && !self.isTailscaleAddress($0) },
+            addresses.first(where: self.isTailscaleAddress))
+    }
+
+    static func isTailscaleAddress(_ host: String) -> Bool {
+        var address = in_addr()
+        guard inet_pton(AF_INET, host, &address) == 1 else { return false }
+        return UInt32(bigEndian: address.s_addr) & 0xFFC0_0000 == 0x6440_0000
+    }
+
+    private static func interfaceAddresses() -> [String] {
         var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        guard getifaddrs(&list) == 0, let first = list else { return [] }
         defer { freeifaddrs(list) }
 
+        var addresses: [String] = []
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let current = cursor {
             defer { cursor = current.pointee.ifa_next }
@@ -94,11 +111,9 @@ enum AgentMeterBridgeRuntimeStore {
             let endIndex = host.firstIndex(of: 0) ?? host.endIndex
             let bytes = host[..<endIndex].map { UInt8(bitPattern: $0) }
             guard let candidate = String(bytes: bytes, encoding: .utf8) else { continue }
-            if !candidate.hasPrefix("169.254.") {
-                return candidate
-            }
+            addresses.append(candidate)
         }
-        return nil
+        return addresses
     }
 
     private static func isProcessRunning(_ pid: pid_t) -> Bool {

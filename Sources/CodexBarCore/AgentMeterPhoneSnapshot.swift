@@ -94,10 +94,14 @@ public struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
         case generatedAt
         case producer
         case providers
-        case agents
+        case agents = "agentCount"
         case workSeats
         case nextSeat
         case lastSwitch
+    }
+
+    private enum LegacyKeys: String, CodingKey {
+        case agents
     }
 
     public init(from decoder: Decoder) throws {
@@ -108,6 +112,7 @@ public struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
         self.producer = try container.decodeIfPresent(AgentMeterSnapshotProducer.self, forKey: .producer)
         self.providers = try container.decode([AgentMeterPhoneProvider].self, forKey: .providers)
         self.agents = try container.decodeIfPresent(AgentMeterPhoneAgents.self, forKey: .agents)
+            ?? decoder.container(keyedBy: LegacyKeys.self).decodeIfPresent(AgentMeterPhoneAgents.self, forKey: .agents)
         self.workSeats = try container.decodeIfPresent([AgentMeterPhoneWorkSeat].self, forKey: .workSeats)
         self.nextSeat = try container.decodeIfPresent(Int.self, forKey: .nextSeat)
         self.lastSwitch = try container.decodeIfPresent(AgentMeterPhoneSwitch.self, forKey: .lastSwitch)

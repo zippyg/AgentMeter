@@ -257,12 +257,10 @@ struct AgentMeterDashboardView: View {
     private func liveDetails(referenceDate: Date) -> some View {
         if let agents = self.snapshot.agents {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Agents").font(.headline).accessibilityAddTraits(.isHeader)
+                Text("\(agents.total.formatted()) agents" + (agents.partial ? " · observed" : ""))
+                    .font(.headline).accessibilityAddTraits(.isHeader)
                 self.agentRow("Claude", count: agents.claude, tint: AgentMeterProviderAsset.claudeTint)
                 self.agentRow("Codex", count: agents.codex, tint: AgentMeterProviderAsset.codexTint)
-                if agents.partial {
-                    Text("Observed").font(.caption).foregroundStyle(.secondary)
-                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
@@ -293,7 +291,7 @@ struct AgentMeterDashboardView: View {
     private func agentRow(_ name: String, count: AgentMeterPhoneAgents.Engine, tint: Color) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Circle().fill(tint).frame(width: 7, height: 7).accessibilityHidden(true)
-            Text("\(name) \(count.working.formatted()) working · \(count.open.formatted()) open")
+            Text("\(name) \(count.summary)")
                 .fixedSize(horizontal: false, vertical: true)
         }
         .font(.subheadline)

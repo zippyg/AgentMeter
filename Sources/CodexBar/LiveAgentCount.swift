@@ -7,12 +7,11 @@ struct LiveAgentCount: Equatable, Sendable {
     struct Breakdown: Equatable, Sendable {
         var sessions = 0
         var subagents = 0
-        var open = 0
 
         var total: Int { self.sessions + self.subagents }
 
         var summary: String {
-            "\(self.total.formatted()) · \(self.sessions.formatted()) top · \(self.subagents.formatted()) sub"
+            "\(self.sessions.formatted()) top · \(self.subagents.formatted()) sub"
         }
     }
 
@@ -39,8 +38,8 @@ struct LiveAgentCount: Equatable, Sendable {
                     return
                 }
                 CodexBarLog.recordAgentCount(
-                    "Agent count Claude working=\(count.claude.total) open=\(count.claude.open) " +
-                        "subagents=\(count.claude.subagents) Codex working=\(count.codex.total) open=\(count.codex.open) " +
+                    "Agent count total=\(count.total) Claude sessions=\(count.claude.sessions) " +
+                        "subagents=\(count.claude.subagents) Codex sessions=\(count.codex.sessions) " +
                         "subagents=\(count.codex.subagents) observed=\(count.partial)")
             }
         }
@@ -176,6 +175,7 @@ struct LiveAgentCount: Equatable, Sendable {
         // A ready process can be idle or run many agents. T3 owns turn and child lifecycle.
         var count = verifiedServer == nil ? Self() : self.readT3(database: database) ?? Self(partial: true)
         var standalone: [Int: Engine] = [:]
+        var codexApps: Set<Int> = []
         for process in hostProcesses {
             let words = process.words
             // A script can look like an agent in ps while its executable is Python or a shell.
@@ -199,6 +199,14 @@ struct LiveAgentCount: Equatable, Sendable {
 
             if engine == .codex, args.first == "app-server" {
                 count.partial = true
+                // Desktop app servers can multiplex threads. Count the visible app session once.
+                if let bundle = path.range(of: "/Codex.app/Contents/"),
+                   let app = byPID[process.parent],
+                   app.command.hasPrefix(path[..<bundle.upperBound] + "MacOS/"),
+                   codexApps.insert(app.pid).inserted
+                {
+                    count.add(1, engine: .codex, child: false)
+                }
                 continue
             }
             // Standalone engines can host subagents in process. Mark that work as partial.
@@ -215,27 +223,24 @@ struct LiveAgentCount: Equatable, Sendable {
             }
         }
         for (pid, engine) in standalone {
+            if engine == .claude, let claudeSessions, let status = self.claudeStatus(pid: pid, in: claudeSessions),
+               status != "busy"
+            {
+                continue
+            }
             var ancestor = byPID[pid]?.parent
             var child = false
             while let current = ancestor, current > 1 {
                 let ownedCx = engine == .codex && cxOwners.contains(current) &&
                     byPID[current]?.words.prefix(2).contains(where: { $0.split(separator: "/").last == "cx" }) == true
-                if ownedCx { break }
-                if standalone[current] != nil {
+                if standalone[current] != nil || ownedCx {
                     child = true
                     break
                 }
                 guard let parent = byPID[current]?.parent, parent != current else { break }
                 ancestor = parent
             }
-            if !child {
-                let breakdown = engine == .claude ? \Self.claude : \Self.codex
-                count[keyPath: breakdown].open += 1
-            }
-            let status = engine == .claude ? claudeSessions.flatMap { self.claudeStatus(pid: pid, in: $0) } : nil
-            if status == nil || status == "busy" {
-                count.add(1, engine: engine, child: child)
-            }
+            count.add(1, engine: engine, child: child)
         }
         return count
     }
@@ -293,42 +298,21 @@ struct LiveAgentCount: Equatable, Sendable {
         )
         SELECT driver, child, COUNT(*) FROM live GROUP BY driver, child
         """
-        let openSQL = """
-        SELECT p.driver, 0, COUNT(*)
-        FROM orchestration_v2_projection_threads t
-        JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id = t.active_provider_thread_id
-        WHERE t.archived_at IS NULL AND t.deleted_at IS NULL
-          AND json_extract(t.payload_json, '$.settledAt') IS NULL
-          AND NOT EXISTS (
-              SELECT 1 FROM orchestration_v2_projection_subagents s
-              WHERE s.origin = 'app_owned' AND s.child_thread_id = t.thread_id
-          )
-        GROUP BY p.driver
-        """
-        func rows(_ query: String, consume: (Engine, Int32, Int) -> Void) -> Bool {
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return false }
-            defer { sqlite3_finalize(statement) }
-
-            var result = sqlite3_step(statement)
-            while result == SQLITE_ROW {
-                if let driver = sqlite3_column_text(statement, 0), let engine = Engine(driver: String(cString: driver)) {
-                    consume(engine, sqlite3_column_int(statement, 1), Int(sqlite3_column_int(statement, 2)))
-                }
-                result = sqlite3_step(statement)
-            }
-            return result == SQLITE_DONE
-        }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(statement) }
 
         var count = Self()
-        guard rows(sql, consume: { count.add($2, engine: $0, child: $1 != 0) }) else { return nil }
-        let hasOpenCount = rows(openSQL) { engine, _, number in
-            let breakdown = engine == .claude ? \Self.claude : \Self.codex
-            count[keyPath: breakdown].open = number
+        var result = sqlite3_step(statement)
+        while result == SQLITE_ROW {
+            if let driver = sqlite3_column_text(statement, 0), let engine = Engine(driver: String(cString: driver)) {
+                count.add(
+                    Int(sqlite3_column_int(statement, 2)),
+                    engine: engine,
+                    child: sqlite3_column_int(statement, 1) != 0)
+            }
+            result = sqlite3_step(statement)
         }
-        count.partial = !hasOpenCount
-        count.claude.open = max(count.claude.open, count.claude.sessions)
-        count.codex.open = max(count.codex.open, count.codex.sessions)
-        return count
+        return result == SQLITE_DONE ? count : nil
     }
 }

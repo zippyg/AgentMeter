@@ -72,7 +72,7 @@ struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
         case snapshotSequence
         case generatedAt
         case providers
-        case agents
+        case agents = "agentCount"
         case workSeats
         case nextSeat
         case lastSwitch
@@ -98,6 +98,10 @@ struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
         self.lastSwitch = lastSwitch
     }
 
+    private enum LegacyKeys: String, CodingKey {
+        case agents
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
@@ -105,6 +109,7 @@ struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
         self.generatedAt = try container.decode(Date.self, forKey: .generatedAt)
         self.providers = try container.decode([AgentMeterPhoneProvider].self, forKey: .providers)
         self.agents = try container.decodeIfPresent(AgentMeterPhoneAgents.self, forKey: .agents)
+            ?? decoder.container(keyedBy: LegacyKeys.self).decodeIfPresent(AgentMeterPhoneAgents.self, forKey: .agents)
         self.workSeats = try container.decodeIfPresent([AgentMeterPhoneWorkSeat].self, forKey: .workSeats)
         self.nextSeat = try container.decodeIfPresent(Int.self, forKey: .nextSeat)
         self.lastSwitch = try container.decodeIfPresent(AgentMeterPhoneSwitch.self, forKey: .lastSwitch)

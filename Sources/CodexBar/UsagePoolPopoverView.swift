@@ -220,6 +220,7 @@ struct UsagePoolPopoverView: View {
     private var liveAgentSummary: some View {
         HStack(spacing: 6) {
             if let count = self.state.liveAgentCount {
+                Text("\(count.total.formatted()) agents")
                 self.liveAgentTotal("Claude", count: count.claude, color: self.claudeColor)
                 self.liveAgentTotal("Codex", count: count.codex, color: self.codexColor)
                 if count.partial { Text("observed").foregroundStyle(self.secondaryText) }
@@ -229,25 +230,23 @@ struct UsagePoolPopoverView: View {
             }
         }
         .lineLimit(1).minimumScaleFactor(0.85)
-        .help(self.state.liveAgentCount.map { count in
-            "\(self.liveAgentAccessibility). Working includes subagents. Open counts top-level sessions."
-                + " Claude: \(count.claude.subagents) subagents. Codex: \(count.codex.subagents) subagents."
-        } ?? self.liveAgentAccessibility)
+        .help(self.liveAgentAccessibility)
     }
 
     private var liveAgentAccessibility: String {
         guard let count = self.state.liveAgentCount else {
             return self.didReadLiveAgents || self.readLiveAgents == nil ? "Agents unavailable" : "Counting agents"
         }
-        let summary = "Claude \(count.claude.total) working, \(count.claude.open) open, "
-            + "Codex \(count.codex.total) working, \(count.codex.open) open"
+        let summary = "\(count.total) agents. Claude \(count.claude.sessions) top-level, "
+            + "\(count.claude.subagents) subagents. Codex \(count.codex.sessions) top-level, "
+            + "\(count.codex.subagents) subagents"
         return count.partial ? "\(summary), observed" : summary
     }
 
     private func liveAgentTotal(_ engine: String, count: LiveAgentCount.Breakdown, color: Color) -> some View {
         HStack(spacing: 4) {
             Circle().fill(color).frame(width: 6, height: 6)
-            Text("\(engine) \(count.total.formatted()) working · \(count.open.formatted()) open")
+            Text("\(engine) \(count.summary)")
         }
         .foregroundStyle(self.secondaryText)
     }

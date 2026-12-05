@@ -11,6 +11,7 @@ struct AgentMeterBridgePairingCoordinatorTests {
         let invitation = try #require(coordinator.createInvitation(
             serviceName: "AgentMeter Test Mac",
             directHost: "192.0.2.10",
+            tailscaleHost: "100.64.12.3",
             directPort: 49200))
         let items = URLComponents(url: invitation.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         func value(_ name: String) -> String? {
@@ -24,6 +25,7 @@ struct AgentMeterBridgePairingCoordinatorTests {
         #expect(value("session") == invitation.sessionID)
         #expect(value("macKey") == invitation.publicKey)
         #expect(value("host") == "192.0.2.10")
+        #expect(value("tailscaleHost") == "100.64.12.3")
         #expect(value("port") == "49200")
         #expect(value("token") == nil)
         #expect(value("code") == nil)
@@ -44,6 +46,7 @@ struct AgentMeterBridgePairingCoordinatorTests {
         let invitation = try #require(coordinator.createInvitation(
             serviceName: "AgentMeter Test Mac",
             directHost: "127.0.0.1",
+            tailscaleHost: "100.64.12.3",
             directPort: 54042))
         let privateKey = Curve25519.KeyAgreement.PrivateKey()
         let clientPublicKey = privateKey.publicKey.rawRepresentation.agentMeterBase64URLEncodedString()
@@ -94,6 +97,8 @@ struct AgentMeterBridgePairingCoordinatorTests {
         #expect(payload.serviceType == AgentMeterBridgeTokenStore.serviceType)
         #expect(payload.directHost == "127.0.0.1")
         #expect(payload.directPort == 54042)
+        let json = try #require(JSONSerialization.jsonObject(with: payloadData) as? [String: Any])
+        #expect(json["tailscaleHost"] as? String == "100.64.12.3")
         #expect(payload.token.count >= 32)
         #expect(AgentMeterBridgeTokenStore.tokenForRequest(
             deviceID: payload.deviceID,

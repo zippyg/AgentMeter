@@ -143,7 +143,8 @@ final class AgentMeterSnapshotModel: ObservableObject {
 
     private func syncFromBridge(pairing: AgentMeterBridgePairing) async -> Duration {
         do {
-            let snapshot = try await self.bridgeClient.fetchSnapshot(pairing: pairing)
+            let (snapshot, route) = try await self.bridgeClient.fetchSnapshot(
+                pairing: pairing, lastRoute: AgentMeterBridgePairingStore.lastRoute())
             try Task.checkCancellation()
             if snapshot != self.snapshot {
                 try AgentMeterPhoneSnapshotStore.save(snapshot, fileURL: self.fileURL)
@@ -152,7 +153,8 @@ final class AgentMeterSnapshotModel: ObservableObject {
             let now = Date()
             self.bridgeStatus.received(at: now)
             self.sourceMessage = "Mac bridge live"
-            self.bridgeMessage = "Live from \(pairing.serviceName)"
+            AgentMeterBridgePairingStore.remember(route)
+            self.bridgeMessage = "Live from \(pairing.serviceName) · \(route.title)"
             self.observeSwitch()
             // The widget reads the latest cached poll on its own timeline.
             if self.lastWidgetReloadAt.map({ now.timeIntervalSince($0) >= 15 * 60 }) ?? true {
@@ -200,6 +202,8 @@ final class AgentMeterSnapshotModel: ObservableObject {
         switch bridgeError {
         case .notPaired:
             return "Mac bridge not paired"
+        case .unreachable:
+            return bridgeError.localizedDescription
         case .discoveryTimedOut:
             return "Mac bridge not found"
         case .connectionFailed:
