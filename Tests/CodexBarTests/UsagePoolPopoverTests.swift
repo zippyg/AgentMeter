@@ -409,16 +409,62 @@ struct UsagePoolPopoverTests {
         return state
     }
 
+    private typealias ClaudeMode = UsagePoolPresentation.ClaudeMode
+
     static func captureFixture() throws -> UsagePoolPresentation {
+        try self.captureFixture("usage-pool-cache-synthetic")
+    }
+
+    private static func captureFixture(
+        _ fixture: String, activeSlot: Int = 2,
+        makeState: (ClaudeMode?) -> UsagePoolPresentation = { mode in
+            UsagePoolPresentation(overflowConfiguration: { nil }, creditCapConfiguration: { nil }, claudeMode: { mode })
+        }) throws -> UsagePoolPresentation
+    {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("Fixtures/usage-pool-cache-synthetic.json")
-        let data = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            .appendingPathComponent("Fixtures/\(fixture).json")
+        var data = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         let now = Date(timeIntervalSince1970: try #require(data["capturedAt"] as? Double))
+        if var mode = data["umbrellaMode"] as? [String: Any], activeSlot != 2 {
+            var sequence = try #require(data["sequence"] as? [String: Any])
+            var usage = try #require(data["usage"] as? [String: Any])
+            var accounts = try #require(usage["accounts"] as? [String: [String: Any]])
+            var seats = try #require(mode["work_seats"] as? [[String: Any]])
+            sequence["activeAccountNumber"] = activeSlot
+            mode["active_account"] = activeSlot
+            mode["work_account"] = activeSlot == 1 ? 2 : activeSlot
+            mode["next_seat"] = NSNull()
+            if activeSlot == 1 {
+                mode["mode"] = "overflow"
+                mode["next_reset_at"] = now.timeIntervalSince1970 + 4 * 3600
+            }
+            for (index, slot) in [2, 3].enumerated() {
+                let spent = slot != activeSlot
+                let reset = now.addingTimeInterval(slot == 2 ? 4 * 3600 : 4.5 * 3600)
+                seats[index]["role"] = spent ? "spent" : "active"
+                seats[index]["back_at"] = spent ? reset.timeIntervalSince1970 : NSNull() as Any
+                seats[index]["five_hour"] = spent ? 100 : 24
+                seats[index]["resets"] = ["fiveHour": reset.timeIntervalSince1970,
+                                        "sevenDay": (seats[index]["resets"] as? [String: Any])?["sevenDay"] ?? NSNull()]
+                let key = String(slot)
+                var windows = try #require(accounts[key]?["lastGood"] as? [String: Any])
+                windows["five_hour"] = ["pct": spent ? 100 : 24, "resets_at": ISO8601DateFormatter().string(from: reset)]
+                accounts[key]?["lastGood"] = windows
+            }
+            usage["accounts"] = accounts
+            mode["work_seats"] = seats
+            data["sequence"] = sequence
+            data["usage"] = usage
+            data["umbrellaMode"] = mode
+        }
         func bytes(_ key: String) throws -> Data { try JSONSerialization.data(withJSONObject: #require(data[key])) }
         let accounts = try UsagePoolClaudeCache.accounts(usage: bytes("usage"), sequence: bytes("sequence"),
             umbrella: bytes("umbrella"), umbrellaState: bytes("umbrellaState"), now: now)
         let old = try Self.fixture()
-        let state = UsagePoolPresentation()
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let mode = try data["umbrellaMode"].map { _ in try decoder.decode(ClaudeMode.self, from: bytes("umbrellaMode")) }
+        let state = makeState(mode)
         state.update(accounts: accounts, codex: .init(primary: nil,
             secondary: old.model.codex?.accounts.first?.weekly, codexResetCredits: old.model.resetCredits,
             updatedAt: now, identity: .init(providerID: .codex, accountEmail: nil, accountOrganization: nil, loginMethod: "pro")),
@@ -1152,6 +1198,95 @@ struct UsagePoolPopoverTests {
         #expect(Set(analytics.subscriptions.map(\.id)).count == analytics.subscriptions.count)
         #expect(abs(analytics.cost - (entry.costUSD ?? 0) * 2) < 0.000001)
         #expect(analytics.sources.filter { $0.status == "stale, excluded" }.count == 1)
+    }
+
+    @Test func twoWorkSeatTagsSummaryAndCardOrder() throws {
+        var mode: ClaudeMode?
+        let state = UsagePoolPresentation(overflowConfiguration: { nil }, creditCapConfiguration: { nil },
+                                          claudeMode: { mode })
+        func refresh(activeSlot: Int) throws {
+            _ = try Self.captureFixture("usage-pool-two-seats-synthetic", activeSlot: activeSlot) { value in
+                mode = value
+                return state
+            }
+        }
+        func tags() -> [String?] {
+            state.claudeCardRows.map { row in
+                ClaudeAccountCard(row: row, tint: .orange, now: state.model.now,
+                                  seat: state.claudeSeat(for: row.id), showsSeatRoles: state.showsClaudeSeatRoles).pillText
+            }
+        }
+        try refresh(activeSlot: 2)
+        let order = state.claudeCardRows.map(\.name)
+        #expect(order == ["work-1", "work-2", "Personal", "work-3", "work-4", "work-5"])
+        #expect(tags() == ["Active", "Next", nil, "No seat", "No seat", "No seat"])
+        #expect(state.claudeSeatSummary == "On work-1 · next work-2 · then personal")
+        #expect(state.overviewNextClaudeSeat == "Next: work-2 · 5h not started")
+        state.hideNames = true
+        #expect(state.claudeSeatSummary == "On Login 2 · next Login 3 · then personal")
+        #expect(state.overviewNextClaudeSeat == "Next: Login 3 · 5h not started")
+        state.hideNames = false
+
+        let back = UsagePoolViewModel.dateText(state.model.now.addingTimeInterval(4 * 3600), now: state.model.now)
+        try refresh(activeSlot: 3)
+        #expect(state.claudeCardRows.map(\.name) == order)
+        #expect(tags().prefix(2) == ["Spent · back \(back)", "Active"])
+        #expect(state.claudeSeatSummary == "On work-2 · next personal")
+        #expect(state.overviewNextClaudeSeat == nil)
+
+        try refresh(activeSlot: 1)
+        #expect(state.claudeCardRows.map(\.name) == order)
+        #expect(state.claudeSeatSummary == "On personal · work-1 back \(back)")
+        #expect(state.overviewNextClaudeSeat == nil)
+    }
+
+    @Test func oldFixtureHasNoSeatAdditions() throws {
+        let legacy = try Self.captureFixture()
+        #expect(!legacy.showsClaudeSeatRoles)
+        #expect(legacy.claudeSeatSummary == nil)
+        #expect(legacy.overviewNextClaudeSeat == nil)
+        #expect(legacy.claudeCardRows.allSatisfy { legacy.claudeSeat(for: $0.id) == nil })
+    }
+
+    @Test func renderTwoWorkSeats() throws {
+        guard let directory = ProcessInfo.processInfo.environment["AGENTMETER_UI_REVIEW_DIR"] else { return }
+        let root = URL(fileURLWithPath: directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var mode: ClaudeMode?
+        let seats = UsagePoolPresentation(overflowConfiguration: { nil }, creditCapConfiguration: { nil },
+                                          claudeMode: { mode })
+        let fixture = "usage-pool-two-seats-synthetic"
+        func useSeats(activeSlot: Int) throws -> UsagePoolPresentation {
+            try Self.captureFixture(fixture, activeSlot: activeSlot) { value in
+                mode = value
+                return seats
+            }
+        }
+        _ = try useSeats(activeSlot: 2)
+        let legacy = try Self.captureFixture()
+        let warmup = root.appendingPathComponent(".warmup.png")
+        try Self.capture(UsagePoolPopoverView(state: seats).environment(\.colorScheme, .light),
+                         size: NSSize(width: 380, height: 680), dark: false, to: warmup)
+        try FileManager.default.removeItem(at: warmup)
+        for (name, slot) in [("work-1-active", 2), ("legacy", 0), ("work-2-active", 3), ("personal-active", 1)] {
+            let state = slot == 0 ? legacy : try useSeats(activeSlot: slot)
+            let output = root.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            for tab in [UsagePoolViewModel.Tab.overview, .claude] {
+                state.tab = tab
+                for dark in [false, true] {
+                    for height: CGFloat in [680, 1400] {
+                        let view = UsagePoolPopoverView(state: state, maxHeight: height)
+                            .environment(\.colorScheme, dark ? .dark : .light)
+                        let appearance = dark ? "dark" : "light"
+                        let size = height == 680 ? "" : "-full"
+                        let file = "\(tab.rawValue.lowercased())-\(appearance)\(size).png"
+                        try Self.capture(view, size: NSSize(width: 380, height: height), dark: dark,
+                                         to: output.appendingPathComponent(file))
+                    }
+                }
+            }
+        }
     }
 
     @Test func renderAllTabs() throws {

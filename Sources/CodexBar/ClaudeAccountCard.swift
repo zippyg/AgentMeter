@@ -5,6 +5,8 @@ struct ClaudeAccountCard: View {
     let row: UsagePoolAccountRow
     let tint: Color
     let now: Date
+    var seat: UsagePoolPresentation.ClaudeMode.WorkSeat?
+    var showsSeatRoles = false
     @Environment(\.colorScheme) private var colorScheme
 
     private let labelWidth: CGFloat = 42
@@ -64,7 +66,8 @@ struct ClaudeAccountCard: View {
         .accessibilityElement(children: .contain)
     }
 
-    private var pillText: String? {
+    var pillText: String? {
+        if let seat = self.seat { return seat.tag(now: self.now) }
         switch self.row.readingStatus {
         case .noSeat: return "No seat"
         case .signInNeeded: return "Sign in"
@@ -72,19 +75,20 @@ struct ClaudeAccountCard: View {
         case .live, .stale, .rateLimited, .unreadable: break
         }
         if self.row.isActiveLogin { return "Active" }
-        return self.row.isCurrentWork ? "Work seat" : nil
+        return !self.showsSeatRoles && self.row.isCurrentWork ? "Work seat" : nil
     }
 
     private func header(trailing: String, tone: Tone) -> some View {
         let freshness = self.freshness
+        let noSeat = self.seat?.unavailable == true || (self.showsSeatRoles && self.row.readingStatus == .noSeat)
         let active = self.row.isActiveLogin && self.group != .unreadable
         let dotTone: Tone = self.group == .unreadable ? .grey : self.group == .usedUp ? .amber : freshness.tone
         return HStack(spacing: 6) {
             Circle()
-                .fill(self.color(dotTone))
+                .fill(noSeat ? Color.red.opacity(0.75) : self.color(dotTone))
                 .frame(width: 7, height: 7)
-                .help(freshness.help)
-                .accessibilityLabel(freshness.help)
+                .help(self.seat?.unavailable == true ? "No seat" : freshness.help)
+                .accessibilityLabel(self.seat?.unavailable == true ? "No seat" : freshness.help)
             Text(self.row.name)
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)

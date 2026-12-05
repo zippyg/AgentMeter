@@ -136,10 +136,12 @@ struct UsagePoolPopoverView: View {
     @ViewBuilder private var claude: some View {
         self.fleetHeader(.claude)
         if !self.state.accounts.isEmpty {
-            let fleet = self.state.claudeFleet
-            let selected = self.state.claudeOverviewRows
-            let otherRows = fleet.rows.filter { row in !selected.contains { $0.id == row.id } }
-            self.loginGroups(selected + otherRows, tint: self.claudeColor)
+            if let summary = self.state.claudeSeatSummary {
+                Text(summary).font(.system(size: 12)).foregroundStyle(self.secondaryText)
+                    .lineLimit(1).minimumScaleFactor(0.85).padding(.horizontal, 4)
+            }
+            self.loginGroups(self.state.claudeCardRows, tint: self.claudeColor,
+                             showsSeatRoles: self.state.showsClaudeSeatRoles)
             VStack(alignment: .leading, spacing: 10) {
                 self.bankedResetsTitle(self.model.claudeBankedResetTotal,
                                        help: "Read-only grants; refill scope varies by reset kind.")
@@ -161,27 +163,49 @@ struct UsagePoolPopoverView: View {
 
     /// Logins grouped as on the Claude and Codex tabs: usable ones in full, used-up ones with their
     /// return time, and unreadable ones one line each with what was last seen.
-    @ViewBuilder private func loginGroups(_ rows: [UsagePoolAccountRow], tint: Color) -> some View {
-        let cards = rows.map { ClaudeAccountCard(row: $0, tint: tint, now: self.model.now) }
-        let usable = cards.filter { $0.group == .usable }
-        let usedUp = cards.filter { $0.group == .usedUp }
-        let unreadable = cards.filter { $0.group == .unreadable }
-        if !usable.isEmpty {
+    @ViewBuilder private func loginGroups(
+        _ rows: [UsagePoolAccountRow], tint: Color, showsSeatRoles: Bool = false
+    ) -> some View {
+        let cards = rows.map {
+            ClaudeAccountCard(row: $0, tint: tint, now: self.model.now,
+                              seat: showsSeatRoles ? self.state.claudeSeat(for: $0.id) : nil,
+                              showsSeatRoles: showsSeatRoles)
+        }
+        if showsSeatRoles {
+            // Keep the card order through a handoff, even when a card changes section.
+            let groups = cards.reduce(into: [[ClaudeAccountCard]]()) { groups, card in
+                if groups.last?.last?.group == card.group {
+                    groups[groups.count - 1].append(card)
+                } else {
+                    groups.append([card])
+                }
+            }
+            ForEach(groups, id: \.first?.row.id) { self.loginSection($0) }
+        } else {
+            self.loginSection(cards.filter { $0.group == .usable })
+            self.loginSection(cards.filter { $0.group == .usedUp })
+            self.loginSection(cards.filter { $0.group == .unreadable })
+        }
+    }
+
+    @ViewBuilder private func loginSection(_ cards: [ClaudeAccountCard]) -> some View {
+        switch cards.first?.group {
+        case .usable:
             self.loginSectionTitle("Usable")
-            ForEach(usable, id: \.row.id) { $0.poolCard() }
-        }
-        if !usedUp.isEmpty {
+            ForEach(cards, id: \.row.id) { $0.poolCard() }
+        case .usedUp:
             self.loginSectionTitle("Used up")
-            ForEach(usedUp, id: \.row.id) { $0.poolCard() }
-        }
-        if !unreadable.isEmpty {
+            ForEach(cards, id: \.row.id) { $0.poolCard() }
+        case .unreadable:
             self.loginSectionTitle("Can't read")
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(unreadable.enumerated()), id: \.element.row.id) { index, card in
+                ForEach(Array(cards.enumerated()), id: \.element.row.id) { index, card in
                     if index > 0 { Divider() }
                     card
                 }
             }.poolCard()
+        case nil:
+            EmptyView()
         }
     }
 
@@ -311,6 +335,10 @@ struct UsagePoolPopoverView: View {
                 }
             }
             .frame(minHeight: 22)
+            if isClaude, let next = self.state.overviewNextClaudeSeat {
+                Text(next).font(.system(size: 12)).foregroundStyle(self.secondaryText)
+                    .lineLimit(1).minimumScaleFactor(0.85)
+            }
             if let login {
                 let barTint = UsagePoolFleet.isStale(login.account, now: self.model.now) ? tint.opacity(0.55) : tint
                 if let session = login.session {

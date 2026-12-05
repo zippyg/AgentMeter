@@ -1,0 +1,202 @@
+{
+  "capturedAt": 1793788200.0,
+  "usage": {
+    "schemaVersion": 2,
+    "accounts": {
+      "1": {
+        "fetchedAt": 1793788080.0,
+        "lastAttemptAt": 1793788080.0,
+        "lastError": null,
+        "lastGood": {
+          "five_hour": {
+            "pct": 0
+          },
+          "seven_day": {
+            "pct": 85,
+            "resets_at": "2026-11-08T10:30:00+00:00"
+          }
+        }
+      },
+      "2": {
+        "fetchedAt": 1793788080.0,
+        "lastAttemptAt": 1793788080.0,
+        "lastError": null,
+        "lastGood": {
+          "five_hour": {
+            "pct": 54,
+            "resets_at": "2026-11-04T14:30:00+00:00"
+          },
+          "seven_day": {
+            "pct": 57,
+            "resets_at": "2026-11-06T22:30:00+00:00"
+          }
+        }
+      },
+      "3": {
+        "fetchedAt": 1793788080.0,
+        "lastAttemptAt": 1793788080.0,
+        "lastError": null,
+        "lastGood": {
+          "five_hour": {
+            "pct": 0
+          },
+          "seven_day": {
+            "pct": 10,
+            "resets_at": "2026-11-10T10:30:00+00:00"
+          }
+        }
+      },
+      "4": {
+        "fetchedAt": 1793716200.0,
+        "lastAttemptAt": 1793788080.0,
+        "lastError": "http-403",
+        "lastGood": {
+          "five_hour": {
+            "pct": 0
+          },
+          "seven_day": {
+            "pct": 93,
+            "resets_at": "2026-11-06T10:30:00+00:00"
+          }
+        }
+      },
+      "5": {
+        "fetchedAt": 1793716200.0,
+        "lastAttemptAt": 1793788080.0,
+        "lastError": "http-403",
+        "lastGood": {
+          "five_hour": {
+            "pct": 0
+          },
+          "seven_day": {
+            "pct": 72,
+            "resets_at": "2026-11-08T10:30:00+00:00"
+          }
+        }
+      },
+      "6": {
+        "fetchedAt": 1793716200.0,
+        "lastAttemptAt": 1793788080.0,
+        "lastError": "http-403",
+        "lastGood": {
+          "five_hour": {
+            "pct": 0
+          },
+          "seven_day": {
+            "pct": 46,
+            "resets_at": "2026-11-09T10:30:00+00:00"
+          }
+        }
+      }
+    }
+  },
+  "sequence": {
+    "activeAccountNumber": 2,
+    "accounts": {
+      "1": {
+        "email": "agentmeter-fixture-1@example.invalid",
+        "alias": "Personal"
+      },
+      "2": {
+        "email": "agentmeter-fixture-2@example.invalid",
+        "alias": "work-1"
+      },
+      "3": {
+        "email": "agentmeter-fixture-3@example.invalid",
+        "alias": "work-2"
+      },
+      "4": {
+        "email": "agentmeter-fixture-4@example.invalid",
+        "alias": "work-3"
+      },
+      "5": {
+        "email": "agentmeter-fixture-5@example.invalid",
+        "alias": "work-4"
+      },
+      "6": {
+        "email": "agentmeter-fixture-6@example.invalid",
+        "alias": "work-5"
+      }
+    }
+  },
+  "umbrella": {
+    "enabled": true,
+    "personal": "agentmeter-fixture-1@example.invalid"
+  },
+  "umbrellaState": {
+    "chosen_work": [
+      "agentmeter-fixture-2@example.invalid",
+      "synthetic-org"
+    ]
+  },
+  "umbrellaMode": {
+    "schema": 2,
+    "mode": "work",
+    "active_account": 2,
+    "work_account": 2,
+    "updated_at": 1793788200.0,
+    "work_seats": [
+      {
+        "account": 2,
+        "role": "active",
+        "five_hour": 54,
+        "weekly": 57,
+        "resets": {
+          "fiveHour": 1793802600.0,
+          "sevenDay": 1794004200.0
+        },
+        "reading_age_seconds": 120.0,
+        "back_at": null
+      },
+      {
+        "account": 3,
+        "role": "next",
+        "five_hour": 0,
+        "weekly": 10,
+        "resets": {
+          "fiveHour": null,
+          "sevenDay": 1794306600.0
+        },
+        "reading_age_seconds": 120.0,
+        "back_at": null
+      },
+      {
+        "account": 4,
+        "role": "lost",
+        "five_hour": 0,
+        "weekly": 93,
+        "resets": {
+          "fiveHour": null,
+          "sevenDay": 1793961000.0
+        },
+        "reading_age_seconds": 72000.0,
+        "back_at": null
+      },
+      {
+        "account": 5,
+        "role": "lost",
+        "five_hour": 0,
+        "weekly": 72,
+        "resets": {
+          "fiveHour": null,
+          "sevenDay": 1794133800.0
+        },
+        "reading_age_seconds": 72000.0,
+        "back_at": null
+      },
+      {
+        "account": 6,
+        "role": "lost",
+        "five_hour": 0,
+        "weekly": 46,
+        "resets": {
+          "fiveHour": null,
+          "sevenDay": 1794220200.0
+        },
+        "reading_age_seconds": 72000.0,
+        "back_at": null
+      }
+    ],
+    "next_seat": 3
+  }
+}

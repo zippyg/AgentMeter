@@ -20,7 +20,7 @@ final class PoolAlertNotifier {
         presentation: UsagePoolPresentation, enabled: Bool, providers: [UsageProvider], codexReadFailed: Bool,
         isCurrent: @escaping (UsageProvider) -> Bool)
     {
-        let mode = presentation.claudeMode()
+        let mode = presentation.currentClaudeMode
         let logins = Dictionary(uniqueKeysWithValues: providers.map {
             ($0, presentation.alertLogins(for: $0, codexReadFailed: codexReadFailed))
         })

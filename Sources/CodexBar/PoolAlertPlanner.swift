@@ -117,9 +117,23 @@ struct PoolAlertPlanner {
                 switch event.decision {
                 case "overflow-to-personal":
                     let time = mode.nextResetAt.map { self.time(Date(timeIntervalSince1970: $0)) }
+                    let seats = mode.workSeats ?? []
+                    let bothSpent = seats.filter { $0.role == .spent }.count >= 2
+                        && !seats.contains { $0.role == .active || $0.role == .next }
                     self.post(
                         .init(id: id, provider: .claude, title: "Claude moved to \(to)",
-                              body: self.overflowBody(event, from: from, time: time), level: .active), in: &plan)
+                              body: self.overflowBody(event, from: from, time: time, bothSpent: bothSpent),
+                              level: .active), in: &plan)
+                case "work-handoff":
+                    let seat = mode.workSeats?.first { $0.account == event.from }
+                    let reset = seat?.backAt ?? (window == "sevenDay" ? seat?.resets?.sevenDay : seat?.resets?.fiveHour)
+                    let time = reset.map { self.time(Date(timeIntervalSince1970: $0)) }
+                    let weekly = window == "sevenDay" || (seat?.weekly ?? 0) >= 95
+                    let allowance = weekly ? "weekly allowance" : "5 hours"
+                    let back = time.map { " Back at \($0)." } ?? ""
+                    self.post(
+                        .init(id: id, provider: .claude, title: "Claude on \(to)",
+                              body: "\(from) used its \(allowance)." + back, level: .passive), in: &plan)
                 case "recover-work":
                     self.post(
                         .init(id: id, provider: .claude, title: "Claude moved to \(to)",
@@ -157,6 +171,23 @@ struct PoolAlertPlanner {
         }
 
         guard self.logins[.claude] != nil else { return }
+        for notice in mode.notices ?? [] where notice.kind == "weekly-spent" {
+            let slot = notice.account
+            let seat = mode.workSeats?.first { $0.account == slot }
+            let login = logins.first { $0.id == "claude:cswap:\(slot)" }
+            guard let reset = seat?.resets?.sevenDay ?? login?.weekly?.resetsAt?.timeIntervalSince1970,
+                  reset > self.now.timeIntervalSince1970 else { continue }
+            let id = "claude-weekly-spent-\(slot)-\(Self.timestamp(reset))"
+            guard !plan.receipts.seen.contains(id) else { continue }
+            let move = notice.suggestedAccount.map { " Move its seat to \(name($0)) (fresh)." } ?? " No spare login to move its seat to."
+            let body = "\(name(slot)) used its weekly allowance." + move
+            if self.post(.init(id: id, provider: .claude, title: "Move a work seat", body: body,
+                               level: .active), in: &plan)
+            {
+                plan.receipts.seen.append(id)
+            }
+        }
+
         let activeID = "claude:cswap:\(mode.activeAccount)"
         let active = logins.first { $0.id == activeID }
         if plan.receipts.signInAccount != activeID || active?.reading == .live {
@@ -192,7 +223,9 @@ struct PoolAlertPlanner {
         return true
     }
 
-    private func overflowBody(_ event: UsagePoolPresentation.ClaudeMode.Switch, from: String, time: String?) -> String {
+    private func overflowBody(
+        _ event: UsagePoolPresentation.ClaudeMode.Switch, from: String, time: String?, bothSpent: Bool
+    ) -> String {
         let source = event.windows.first
         let window = switch source {
         case "fiveHour": "5h"
@@ -201,7 +234,9 @@ struct PoolAlertPlanner {
         }
         let percent = source.flatMap { (event.workPct?[$0] ?? nil).flatMap(Self.percent) }
         let reason: String
-        if let window, let percent {
+        if bothSpent {
+            reason = source == "sevenDay" ? "Both work seats are used up." : "Both work seats used their 5 hours."
+        } else if let window, let percent {
             switch event.trigger {
             case "stuck":
                 reason = "\(from) stopped updating at \(percent)% (\(window)), so it is treated as full."

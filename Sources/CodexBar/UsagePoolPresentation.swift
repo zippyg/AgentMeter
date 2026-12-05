@@ -48,6 +48,9 @@ final class UsagePoolPresentation {
     var refreshing = false
     var liveAgentCount: LiveAgentCount?
     private(set) var accounts: [UsagePoolForecast.Account] = []
+    private(set) var currentClaudeMode: ClaudeMode?
+    private var claudeCardOrder: [String] = []
+    private var claudeCardSeats: Set<Int> = []
     private var codexSnapshot: UsageSnapshot?
     private var codexInputs: [CodexAccountUsageSnapshot] = []
     private(set) var codexAccounts: [UsagePoolForecast.Account] = []
@@ -68,6 +71,71 @@ final class UsagePoolPresentation {
             guard let index = self.accounts.firstIndex(where: { $0.id == account.id }) else { return nil }
             return UsagePoolFleet.row(account, name: self.name(account, index: index), now: self.model.now)
         }
+    }
+
+    private var seatedMode: ClaudeMode? {
+        guard let mode = self.currentClaudeMode, mode.workSeats != nil,
+              (0...900).contains(self.model.now.timeIntervalSince1970 - mode.updatedAt),
+              self.activeClaudeAccount?.id == "claude:cswap:\(mode.activeAccount)" else { return nil }
+        return mode
+    }
+
+    private func claudeName(slot: Int) -> String? {
+        guard let index = self.accounts.firstIndex(where: { $0.id == "claude:cswap:\(slot)" }) else { return nil }
+        return self.name(self.accounts[index], index: index)
+    }
+
+    private var legacyClaudeCardRows: [UsagePoolAccountRow] {
+        let selected = self.claudeOverviewRows
+        return selected + self.claudeFleet.rows.filter { row in !selected.contains { $0.id == row.id } }
+    }
+
+    var claudeCardRows: [UsagePoolAccountRow] {
+        let rows = self.legacyClaudeCardRows
+        guard self.showsClaudeSeatRoles else { return rows }
+        return self.claudeCardOrder.compactMap { id in rows.first { $0.id == id } }
+    }
+
+    func claudeSeat(for id: String) -> ClaudeMode.WorkSeat? {
+        self.seatedMode?.workSeats?.first { "claude:cswap:\($0.account)" == id }
+    }
+
+    var showsClaudeSeatRoles: Bool { self.currentClaudeMode?.workSeats != nil }
+
+    var claudeSeatSummary: String? {
+        guard let mode = self.seatedMode, let active = self.claudeName(slot: mode.activeAccount) else { return nil }
+        if self.activeClaudeAccount?.isPersonal == true {
+            let personal = self.hideNames ? active : "personal"
+            let back = mode.workSeats?.filter { $0.role == .spent && ($0.backAt ?? 0) > self.model.now.timeIntervalSince1970 }
+                .min { ($0.backAt ?? 0, $0.account) < ($1.backAt ?? 0, $1.account) }
+            guard let back, let name = self.claudeName(slot: back.account), let time = back.backAt else {
+                return "On \(personal)"
+            }
+            let reset = UsagePoolViewModel.dateText(Date(timeIntervalSince1970: time), now: self.model.now)
+            return "On \(personal) · \(name) back \(reset)"
+        }
+        if let next = self.nextClaudeSeat, let name = self.claudeName(slot: next.account) {
+            return "On \(active) · next \(name) · then personal"
+        }
+        return "On \(active) · next personal"
+    }
+
+    var overviewNextClaudeSeat: String? {
+        guard let next = self.nextClaudeSeat, let name = self.claudeName(slot: next.account) else { return nil }
+        let now = self.model.now.timeIntervalSince1970
+        let percent = next.fiveHour ?? 0
+        let notStarted = next.resets?.fiveHour.map { $0 <= now } ?? (percent == 0)
+        let usage = notStarted ? "not started" : "\(Int(percent.rounded()))% used"
+        return "Next: \(name) · 5h \(usage)"
+    }
+
+    private var nextClaudeSeat: ClaudeMode.WorkSeat? {
+        guard let mode = self.seatedMode, let next = mode.nextSeat, next != mode.activeAccount,
+              let seat = mode.workSeats?.first(where: { $0.account == next && $0.role == .next }),
+              seat.weekly.map({ (0..<UsagePoolFleet.emptyPercent).contains($0) }) == true,
+              (0..<UsagePoolFleet.emptyPercent).contains(seat.fiveHour ?? 0),
+              self.activeClaudeAccount?.isPersonal == false else { return nil }
+        return seat
     }
 
     struct OverviewLogin {
@@ -101,7 +169,7 @@ final class UsagePoolPresentation {
     var overviewClaudeOverflow: OverviewOverflow? {
         guard let personal = self.activeClaudeAccount, personal.isPersonal else { return nil }
         let now = self.model.now
-        let mode = self.claudeMode().flatMap { mode in
+        let mode = self.currentClaudeMode.flatMap { mode in
             let age = now.timeIntervalSince1970 - mode.updatedAt
             return (0...900).contains(age) && personal.id == "claude:cswap:\(mode.activeAccount)" ? mode : nil
         }
@@ -125,6 +193,45 @@ final class UsagePoolPresentation {
     }
 
     struct ClaudeMode: Decodable {
+        struct WorkSeat: Decodable {
+            enum Role: String, Decodable {
+                case active, next, spent, lost, unreadable
+            }
+
+            struct Resets: Decodable {
+                let fiveHour: TimeInterval?
+                let sevenDay: TimeInterval?
+            }
+
+            let account: Int
+            let role: Role
+            let fiveHour: Double?
+            let weekly: Double?
+            let resets: Resets?
+            let readingAgeSeconds: TimeInterval?
+            let backAt: TimeInterval?
+
+            func tag(now: Date) -> String {
+                switch self.role {
+                case .active: "Active"
+                case .next: "Next"
+                case .spent:
+                    self.backAt.map {
+                        "Spent · back " + UsagePoolViewModel.dateText(Date(timeIntervalSince1970: $0), now: now)
+                    } ?? "Spent"
+                case .lost, .unreadable: "No seat"
+                }
+            }
+
+            var unavailable: Bool { self.role == .lost || self.role == .unreadable }
+        }
+
+        struct Notice: Decodable {
+            let kind: String
+            let account: Int
+            let suggestedAccount: Int?
+        }
+
         struct Switch: Decodable {
             let at: TimeInterval
             let decision: String
@@ -153,6 +260,11 @@ final class UsagePoolPresentation {
         var lastSwitch: Switch?
         var lastFailure: Failure?
         var resets: [String: [String: TimeInterval?]?]?
+
+        var schema: Int?
+        @LossyList var workSeats: [WorkSeat]?
+        var nextSeat: Int?
+        @LossyList var notices: [Notice]?
 
         static func load(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Self? {
             let path = home.appendingPathComponent(".claude-swap-backup/umbrella-mode.json")
@@ -216,6 +328,7 @@ final class UsagePoolPresentation {
     {
         self.creditCap = self.creditCapConfiguration()
         self.accounts = accounts
+        self.currentClaudeMode = self.claudeMode()
         self.codexSnapshot = codex
         self.codexInputs = codexAccounts
         self.codexCredits = codexCredits
@@ -241,6 +354,21 @@ final class UsagePoolPresentation {
         self.sources = sources
         self.accountKeyGroups = accountKeyGroups
         self.recompute(now: now)
+        if self.showsClaudeSeatRoles {
+            // Seed from the visible legacy order and append newly registered accounts.
+            let cards = self.legacyClaudeCardRows.map { ClaudeAccountCard(row: $0, tint: .clear, now: now) }
+            let ordered = [ClaudeAccountCard.Group.usable, .usedUp, .unreadable].flatMap { group in
+                cards.filter { $0.group == group }.map(\.row.id)
+            }
+            // Re-seed when the seated logins change, for example after a seat moves in the admin console.
+            let seats = Set(self.currentClaudeMode?.workSeats?.map(\.account) ?? [])
+            if seats != self.claudeCardSeats {
+                self.claudeCardSeats = seats
+                self.claudeCardOrder = []
+            }
+            self.claudeCardOrder = self.claudeCardOrder.filter(ordered.contains)
+            self.claudeCardOrder += ordered.filter { !self.claudeCardOrder.contains($0) }
+        }
         self.rebuildAnalytics()
         self.refreshScanStatus(now: now)
         self.providerCosts = [:]
@@ -398,5 +526,38 @@ final class UsagePoolPresentation {
     func name(_ account: UsagePoolForecast.Account, index: Int) -> String {
         let accounts = self.codexAccounts.contains { $0.id == account.id } ? self.codexAccounts : self.accounts
         return self.hideNames ? "Login \((accounts.firstIndex { $0.id == account.id } ?? index) + 1)" : Self.displayName(account.displayName, index: index)
+    }
+}
+
+/// Decodes an optional array element by element, dropping elements that fail,
+/// so one unexpected value from the switcher cannot empty the whole mode file.
+@propertyWrapper
+struct LossyList<Element: Decodable>: Decodable {
+    var wrappedValue: [Element]?
+
+    init(wrappedValue: [Element]?) { self.wrappedValue = wrappedValue }
+
+    init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if single.decodeNil() { self.wrappedValue = nil; return }
+        var container = try decoder.unkeyedContainer()
+        var elements: [Element] = []
+        while !container.isAtEnd {
+            if let element = try? container.decode(Element.self) {
+                elements.append(element)
+            } else {
+                _ = try? container.decode(Skip.self)
+            }
+        }
+        self.wrappedValue = elements
+    }
+
+    private struct Skip: Decodable {}
+}
+
+extension KeyedDecodingContainer {
+    func decode<Element>(_ type: LossyList<Element>.Type, forKey key: Key) throws -> LossyList<Element> {
+        guard let list = try? self.decodeIfPresent(type, forKey: key) else { return .init(wrappedValue: nil) }
+        return list
     }
 }
