@@ -38,14 +38,10 @@ struct LiveAgentCountTests {
         1 0 /sbin/launchd
         10 1 /Applications/T3 Code.app/Contents/MacOS/T3 Code
         11 10 /opt/homebrew/bin/codex app-server
-        12 10 /bin/claude --resume abc
-        13 10 /bin/claude --resume def
         14 1 /bin/claude --chrome-native-host
         """
         let executables = [
             11: "/opt/homebrew/Caskroom/codex/0.170.0/bin/codex",
-            12: "/bin/claude",
-            13: "/bin/claude",
             14: "/bin/claude",
         ]
         let count = LiveAgentCount.read(processes: processes, t3PID: 10, database: database) { executables[$0] }
@@ -110,36 +106,50 @@ struct LiveAgentCountTests {
     }
 
     @Test
-    func countsFiveWrappedCodexLanesAndSixT3ClaudeSessions() {
-        let claude = "/Users/test/.local/bin/claude"
-        let codex = "/opt/homebrew/bin/codex"
-        let cx = "/Users/test/.local/bin/cx"
-        let pool = "/Users/test/agent-os/shared/.claude/scripts/lane-pool"
+    func countsAgentsInSanitizedMacProcessListing() {
+        let claude = "/Users/fixture/bin/claude"
+        let cx = "/Users/fixture/bin/cx"
         let processes = """
         1 0 /sbin/launchd
-        10 1 /Applications/T3 Code.app/Contents/MacOS/T3 Code
-        20 10 \(claude) --output-format stream-json
-        21 10 \(claude) --output-format stream-json
-        22 10 \(claude) --output-format stream-json
-        23 10 \(claude) --output-format stream-json
-        24 10 \(claude) --output-format stream-json
-        25 10 \(claude) --output-format stream-json
-        26 20 /bin/sh -c claude
-        27 10 \(claude) --chrome-native-host
-        28 20 \(claude) mcp serve
-        29 20 /bin/sh -c /opt/homebrew/bin/mcp-server
-        30 10 bash \(cx) ro read @brief
-        31 1 bash \(cx) rw write @brief
-        32 1 python3 \(pool) exec --repo /Users/test/repo --slot 1
-        33 1 python3 \(pool) exec --repo /Users/test/repo --slot 2
-        34 20 bash \(cx) ro nested @brief
-        40 30 \(codex) exec --json
-        41 31 \(codex) exec --json
-        42 32 \(codex) exec --json
-        43 33 \(codex) exec --json
-        44 34 \(codex) exec --json
-        45 1 \(codex)
-        46 40 \(codex) mcp-server
+        10 1 /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)
+        11 10 /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta) --require /fixture/cache.cjs
+        20 11 \(claude) --output-format stream-json
+        21 11 \(claude) --output-format stream-json
+        22 11 \(claude) --output-format stream-json
+        23 11 \(claude) --output-format stream-json
+        24 11 \(claude) --output-format stream-json
+        25 11 \(claude) --output-format stream-json
+        26 11 \(claude) --output-format stream-json
+        27 11 \(claude) --output-format stream-json
+        28 11 \(claude) --output-format=stream-json
+        30 28 /bin/zsh -c fixture
+        31 28 /bin/zsh -c fixture
+        32 1 bash \(cx) rw lane @/fixture/brief.md
+        33 30 bash \(cx) rw lane @/fixture/brief.md
+        34 31 bash \(cx) rw lane @/fixture/brief.md
+        35 1 /opt/homebrew/bin/python3 -I -X dev /fixture/bin/lane-pool exec --repo /fixture/repo
+        36 1 /bin/zsh cx rw
+        37 1 /bin/bash -e cx --flag ro
+        40 32 codex exec --json
+        41 33 codex exec --json
+        42 34 codex exec --json
+        43 35 codex exec --json
+        44 36 codex exec --json
+        45 37 codex exec --json
+        46 1 codex
+        47 40 /opt/homebrew/bin/codex-code-mode-host --listen grpc+stdio://
+        48 40 codex mcp-server
+        50 11 /bin/zsh -l
+        51 50 \(claude)
+        52 51 /bin/zsh -l
+        53 52 \(claude)
+        54 50 \(claude) --chrome-native-host
+        55 50 /Users/fixture/bin/ChatGPT for Chrome chrome-extension://fixture/
+        56 50 /bin/zsh -c echo cx rw
+        57 56 codex exec
+        58 20 \(claude) mcp serve
+        59 50 bash /fixture/other-script cx rw
+        60 59 codex exec
         """
         let count = LiveAgentCount.read(
             processes: processes,
@@ -147,13 +157,16 @@ struct LiveAgentCountTests {
             database: URL(fileURLWithPath: "/nonexistent"),
             executablePath: { pid in
                 switch pid {
-                case 20 ... 25, 27, 28: "/Users/test/.local/share/claude/versions/2.1.333"
-                case 40 ... 46: codex
+                case 20 ... 28, 51, 53, 54, 58: "/fixture/claude/versions/2.1.333"
+                case 40 ... 46, 48, 57, 60: "/opt/homebrew/bin/codex"
+                case 47: "/opt/homebrew/bin/codex-code-mode-host"
+                case 55: "/Users/fixture/bin/ChatGPT for Chrome"
                 default: nil
                 }
             })
-        #expect(count.claude == .init(sessions: 6, subagents: 0))
-        #expect(count.codex == .init(sessions: 1, subagents: 5))
+        #expect(count.claude == .init(sessions: 10, subagents: 1))
+        #expect(count.codex == .init(sessions: 3, subagents: 6))
+        #expect(count.total == 20)
         #expect(count.partial)
     }
 

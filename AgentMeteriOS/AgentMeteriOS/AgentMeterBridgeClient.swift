@@ -282,6 +282,7 @@ enum AgentMeterBridgeError: Error, LocalizedError, Equatable {
     case keychainUnavailable
     case pairingCodeMismatch
     case pairingUnavailable
+    case pairingDidNotFinish
 
     var errorDescription: String? {
         switch self {
@@ -305,6 +306,8 @@ enum AgentMeterBridgeError: Error, LocalizedError, Equatable {
             "Pairing code was not accepted"
         case .pairingUnavailable:
             "Start a new pairing code on the Mac"
+        case .pairingDidNotFinish:
+            "Pairing did not finish. Make a new code on the Mac."
         }
     }
 }
@@ -449,9 +452,16 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
             URLQueryItem(name: "attempt", value: reply.attempt),
             URLQueryItem(name: "proof", value: proof.agentMeterBase64URLEncodedString()),
         ])
-        let data = try await self.finishPairing(endpoint: endpoint, request: finish, timeout: timeout)
         let payloadKey = AgentMeterPairingCodeExchange.derive(key, purpose: "payload", context: context)
-        return try Self.decodePairing(data, session: session, payloadKey: payloadKey, context: context)
+        do {
+            let data = try await self.finishPairing(endpoint: endpoint, request: finish, timeout: timeout)
+            return try Self.decodePairing(data, session: session, payloadKey: payloadKey, context: context)
+        } catch AgentMeterBridgeError.pairingCodeMismatch {
+            throw AgentMeterBridgeError.pairingCodeMismatch
+        } catch {
+            try Task.checkCancellation()
+            throw AgentMeterBridgeError.pairingDidNotFinish
+        }
     }
 
     func completePairing(

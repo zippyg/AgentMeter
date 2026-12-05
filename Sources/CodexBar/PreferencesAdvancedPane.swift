@@ -167,11 +167,17 @@ struct AgentMeterPhonePairingSheet: View {
             Text("Pair iPhone with AgentMeter").font(.headline)
             Text("On your iPhone, tap Pair with Mac, select this Mac, and enter this code.")
                 .foregroundStyle(.secondary)
-            Text(self.invitation.displayCode)
+            Text(self.invitation.code)
                 .font(.system(size: 44, weight: .semibold, design: .monospaced))
                 .textSelection(.enabled)
-            Text("Expires in 5 minutes or after 5 attempts. Close this window to get a new code.")
-                .foregroundStyle(.secondary)
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                if AgentMeterBridgePairingCoordinator.shared.isCodeUsedUp(sessionID: self.invitation.sessionID) {
+                    Text("This code was used up. Make a new one.")
+                } else {
+                    Text("Expires in 5 minutes or after 5 attempts. Close this window to get a new code.")
+                        .foregroundStyle(.secondary)
+                }
+            }
             if let port = self.invitation.directPort {
                 ForEach([self.invitation.directHost, self.invitation.tailscaleHost].compactMap { $0 }, id: \.self) { host in
                     Text("\(host):\(port)").font(.footnote.monospaced()).textSelection(.enabled)

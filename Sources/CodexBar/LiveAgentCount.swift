@@ -79,19 +79,32 @@ struct LiveAgentCount: Equatable, Sendable {
         }
 
         var isT3App: Bool {
-            self.command.contains("/T3 Code.app/Contents/")
+            self.command.contains("/T3 Code.app/Contents/") ||
+                self.command.contains("/T3 Code (Beta).app/Contents/")
         }
 
         var launchesCodexLane: Bool {
-            let words = self.words
-            guard let executable = words.first?.split(separator: "/").last else { return false }
-            let script = executable == "bash" || executable == "sh" ||
-                executable.lowercased().hasPrefix("python") ? words.dropFirst() : words[...]
-            switch script.first?.split(separator: "/").last {
-            case "cx": return script.dropFirst().first == "ro" || script.dropFirst().first == "rw"
-            case "lane-pool": return script.dropFirst().first == "exec"
-            default: return false
+            func isWrapper(_ command: ArraySlice<Substring>) -> Bool {
+                let mode = command.dropFirst().first { !$0.hasPrefix("-") }
+                switch command.first?.split(separator: "/").last {
+                case "cx": return mode == "ro" || mode == "rw"
+                case "lane-pool": return mode == "exec"
+                default: return false
+                }
             }
+            let words = self.words
+            if isWrapper(words[...]) { return true }
+            // A script can follow interpreter options and their values in ps output.
+            let arguments = words.dropFirst()
+            var optionMayTakeValue = false
+            for index in arguments.indices {
+                let word = arguments[index]
+                if word == "-c" { break }
+                if isWrapper(arguments[index...]) { return true }
+                if !word.hasPrefix("-"), !optionMayTakeValue { break }
+                optionMayTakeValue = word.hasPrefix("-") && !word.contains("=")
+            }
+            return false
         }
     }
 
@@ -244,18 +257,19 @@ struct LiveAgentCount: Equatable, Sendable {
         for process in hostProcesses {
             guard let engine = sessions[process.pid] else { continue }
             let ancestors = Self.ancestors(of: process, in: byPID)
-            let first = process.words.dropFirst().first
-            let wrapped = engine == .codex && (first == "exec" || first == "e") &&
+            let args = process.words.dropFirst()
+            let wrapped = engine == .codex && (args.first == "exec" || args.first == "e") &&
                 ancestors.contains(where: \.launchesCodexLane)
-            let child = wrapped || ancestors.contains { sessions[$0.pid] != nil }
             let inT3 = ancestors.contains(where: isT3)
-            if inT3, !child {
-                count.partial = count.partial || t3 == nil
-                if engine == .claude, process.words.dropFirst().contains(where: {
-                    $0 == "--output-format" || $0.hasPrefix("--output-format=")
-                }) {
-                    t3ClaudeSessions += 1
-                }
+            let child = wrapped || ancestors.contains { ancestor in
+                if inT3, engine == .claude { return sessions[ancestor.pid] == .claude }
+                return sessions[ancestor.pid] != nil
+            }
+            if inT3, !child, engine == .claude,
+               args.contains("--output-format=stream-json") ||
+               zip(args, args.dropFirst()).contains(where: { $0 == "--output-format" && $1 == "stream-json" })
+            {
+                t3ClaudeSessions += 1
                 continue
             }
             count.partial = true

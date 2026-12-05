@@ -54,8 +54,7 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
             serviceName: self.serviceName,
             directHost: hosts.lan,
             tailscaleHost: hosts.tailscale,
-            directPort: port,
-            oneTimeCode: true)
+            directPort: port)
     }
 
     var isRunning: Bool {
@@ -313,12 +312,15 @@ final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
             self.send(.json(["invitation": url.absoluteString]))
         case "/pair/exchange":
             guard let session = request.queryItems["session"],
-                  let share = request.queryItems["share"].flatMap(Data.init(agentMeterBase64URL:))
+                  let share = request.queryItems["share"].flatMap(Data.init(agentMeterBase64URL:)),
+                  let remoteAddress = self.remoteAddress
             else {
                 self.send(.badRequest("Invalid pairing exchange"))
                 return
             }
-            switch self.pairingCoordinator.exchangeCodeShare(sessionID: session, phoneShare: share) {
+            switch self.pairingCoordinator.exchangeCodeShare(
+                sessionID: session, phoneShare: share, remoteAddress: remoteAddress)
+            {
             case let .success(response): self.send(.json(response))
             case let .failure(error): self.sendPairingResult(.failure(error))
             }
@@ -367,19 +369,30 @@ final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
         }
     }
 
+    private var remoteAddress: Data? {
+        guard case let .hostPort(host, _) = self.connection.endpoint else { return nil }
+        switch host {
+        case let .ipv4(address):
+            return address.rawValue
+        case let .ipv6(address):
+            let bytes = address.rawValue
+            // IPv4-mapped IPv6 addresses share the same limit as native IPv4.
+            let mappedPrefix = Data(repeating: 0, count: 10) + Data([0xff, 0xff])
+            return bytes.starts(with: mappedPrefix) ? Data(bytes.suffix(4)) : bytes
+        default:
+            return nil
+        }
+    }
+
     private func sendPairingFinish(request: AgentMeterLiveSyncHTTPRequest) {
-        if let attempt = request.queryItems["attempt"],
-           let session = request.queryItems["session"], let proof = request.queryItems["proof"] {
-            self.sendPairingResult(self.pairingCoordinator.finishCodePairing(
-                sessionID: session, attempt: attempt, proof: proof, defaults: self.defaults, store: self.credentials))
+        guard let attempt = request.queryItems["attempt"],
+              let session = request.queryItems["session"], let proof = request.queryItems["proof"]
+        else {
+            self.send(.badRequest("Invalid pairing request"))
             return
         }
-        self.sendPairingResult(self.pairingCoordinator.complete(
-            sessionID: request.queryItems["session"],
-            clientPublicKey: request.queryItems["clientKey"],
-            proof: request.queryItems["proof"],
-            defaults: self.defaults,
-            store: self.credentials))
+        self.sendPairingResult(self.pairingCoordinator.finishCodePairing(
+            sessionID: session, attempt: attempt, proof: proof, defaults: self.defaults, store: self.credentials))
     }
 
     private func sendPairingResult(_ result: Result<Data, AgentMeterBridgePairingError>) {
@@ -390,7 +403,7 @@ final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
             self.send(.badRequest("Invalid pairing request"))
         case .failure(.sessionNotFound), .failure(.sessionExpired):
             self.send(.notFound("Start a new pairing code on the Mac"))
-        case .failure(.tooManyAttempts):
+        case .failure(.tooManyAttempts), .failure(.addressLimitReached):
             self.send(.notFound("Start a new pairing code on the Mac"))
         case .failure(.badProof):
             self.send(.unauthorized("Pairing code rejected"))

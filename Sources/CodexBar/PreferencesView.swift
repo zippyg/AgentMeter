@@ -121,6 +121,9 @@ struct PreferencesView: View {
         }
         .sheet(item: self.$selection.phonePairingInvitation) { invitation in
             AgentMeterPhonePairingSheet(invitation: invitation)
+                .onDisappear {
+                    AgentMeterBridgePairingCoordinator.shared.invalidateCode(sessionID: invitation.sessionID)
+                }
         }
         .onAppear {
             self.updateLayout(for: self.selection.tab, animate: false)

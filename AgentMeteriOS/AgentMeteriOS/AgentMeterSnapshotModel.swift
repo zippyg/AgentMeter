@@ -133,7 +133,11 @@ final class AgentMeterSnapshotModel {
                     guard let endpoint else { return }
                     pairing = try await self.bridgeClient.completeCodePairing(endpoint: endpoint, code: code)
                 }
-                try AgentMeterBridgePairingStore.save(pairing)
+                do {
+                    try AgentMeterBridgePairingStore.save(pairing)
+                } catch {
+                    throw AgentMeterBridgeError.pairingDidNotFinish
+                }
                 self.isCompletingPairing = false
                 self.cancelPendingPairing()
                 self.bridgeMessage = "Paired to \(pairing.serviceName)"
@@ -239,7 +243,7 @@ final class AgentMeterSnapshotModel {
             return "Snapshot rejected"
         case .keychainUnavailable:
             return "Keychain unavailable"
-        case .pairingCodeMismatch, .pairingUnavailable:
+        case .pairingCodeMismatch, .pairingUnavailable, .pairingDidNotFinish:
             return bridgeError.localizedDescription
         }
     }

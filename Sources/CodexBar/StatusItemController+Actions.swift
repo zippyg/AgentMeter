@@ -403,8 +403,7 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
             serviceName: AgentMeterBridgeTokenStore.serviceName(),
             directHost: hosts.lan,
             tailscaleHost: hosts.tailscale,
-            directPort: activePort,
-            oneTimeCode: true)
+            directPort: activePort)
         else {
             self.presentLoginAlert(
                 title: "Could not start phone pairing",

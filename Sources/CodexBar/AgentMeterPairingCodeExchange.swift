@@ -1,3 +1,4 @@
+// SPAKE2 is only exposed by this internal target. Both builds pin swift-crypto to an exact version.
 import CCryptoBoringSSL
 import CryptoKit
 import Foundation
