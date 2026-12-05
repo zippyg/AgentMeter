@@ -111,11 +111,11 @@ public struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
         self.generatedAt = try container.decode(Date.self, forKey: .generatedAt)
         self.producer = try container.decodeIfPresent(AgentMeterSnapshotProducer.self, forKey: .producer)
         self.providers = try container.decode([AgentMeterPhoneProvider].self, forKey: .providers)
-        self.agents = try container.decodeIfPresent(AgentMeterPhoneAgents.self, forKey: .agents)
-            ?? decoder.container(keyedBy: LegacyKeys.self).decodeIfPresent(AgentMeterPhoneAgents.self, forKey: .agents)
-        self.workSeats = try container.decodeIfPresent([AgentMeterPhoneWorkSeat].self, forKey: .workSeats)
-        self.nextSeat = try container.decodeIfPresent(Int.self, forKey: .nextSeat)
-        self.lastSwitch = try container.decodeIfPresent(AgentMeterPhoneSwitch.self, forKey: .lastSwitch)
+        self.agents = (try? container.decode(AgentMeterPhoneAgents.self, forKey: .agents))
+            ?? (try? decoder.container(keyedBy: LegacyKeys.self).decode(AgentMeterPhoneAgents.self, forKey: .agents))
+        self.workSeats = try? container.decode([AgentMeterPhoneWorkSeat].self, forKey: .workSeats)
+        self.nextSeat = try? container.decode(Int.self, forKey: .nextSeat)
+        self.lastSwitch = try? container.decode(AgentMeterPhoneSwitch.self, forKey: .lastSwitch)
     }
 }
 
@@ -169,7 +169,12 @@ public struct AgentMeterPhoneProvider: Codable, Equatable, Identifiable, Sendabl
         self.spend = spend
         self.creditsUsed = creditsUsed
         self.creditsRemaining = creditsRemaining
-        self.accountLabel = accountLabel
+        if let accountLabel, accountLabel.contains("@") {
+            let slot = id.hasPrefix("claude:cswap:") ? Int(id.dropFirst("claude:cswap:".count)) : nil
+            self.accountLabel = "Login \(max(1, slot ?? 1))"
+        } else {
+            self.accountLabel = accountLabel
+        }
         self.plan = plan
         self.windows = windows
         self.tokenUsage = tokenUsage
@@ -377,6 +382,11 @@ public enum AgentMeterPhoneSourceConfidence: String, Codable, Equatable, Sendabl
     case derived
     case unknown
 
+    public init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: value) ?? .unknown
+    }
+
     public init(_ confidence: AgentMeterSourceConfidence) {
         switch confidence {
         case .official:
@@ -399,6 +409,12 @@ public enum AgentMeterPhoneProviderStatus: String, Codable, Equatable, Sendable 
     case unavailable
     case unauthenticated
     case error
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: value) ?? .unknown
+    }
 
     public init(_ status: AgentMeterProviderStatus) {
         switch status {
@@ -494,6 +510,8 @@ public enum AgentMeterPhoneSnapshotStore {
             "password",
             "sk-",
             "ghp_",
+            "@",
+            "\\u0040",
         ]
         return markers.contains { text.contains($0) }
     }

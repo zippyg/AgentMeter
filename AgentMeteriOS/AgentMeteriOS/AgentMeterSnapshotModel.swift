@@ -51,7 +51,9 @@ final class AgentMeterSnapshotModel: ObservableObject {
         let result = AgentMeterPhoneSnapshotStore.loadOrSample(fileURL: self.fileURL)
         self.snapshot = result.snapshot
         self.sourceMessage = Self.message(for: result.source)
-        self.observeSwitch()
+        if case .cache = result.source {
+            self.observeSwitch()
+        }
         self.restartBridgeSync()
     }
 
@@ -171,7 +173,8 @@ final class AgentMeterSnapshotModel: ObservableObject {
     }
 
     private func observeSwitch() {
-        guard self.isForeground, let event = self.snapshot.lastSwitch, event.markSeen(in: .standard) else { return }
+        let event = self.snapshot.lastSwitch
+        guard self.isForeground, AgentMeterPhoneSwitch.markSeen(event, in: .standard), let event else { return }
         Task {
             let center = UNUserNotificationCenter.current()
             guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }

@@ -84,7 +84,7 @@ struct AgentMeterBridgeRuntimeStoreTests {
     }
 
     @Test
-    func `preferred port survives a clean stop and updates after fallback`() throws {
+    func `preferred port survives a clean stop and fallback`() throws {
         let suite = "AgentMeterBridgeRuntimeStoreTests-restart-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -102,25 +102,43 @@ struct AgentMeterBridgeRuntimeStoreTests {
         AgentMeterBridgeRuntimeStore.save(port: 54043, processID: 5678, defaults: restarted)
         AgentMeterBridgeRuntimeStore.clearOwned(port: 54042, processID: 1234, defaults: defaults)
         #expect(AgentMeterBridgeRuntimeStore.currentPort(defaults: restarted) == 54043)
-        #expect(AgentMeterBridgeRuntimeStore.preferredPort(defaults: restarted) == 54043)
+        #expect(AgentMeterBridgeRuntimeStore.preferredPort(defaults: restarted) == 54042)
+        AgentMeterBridgeRuntimeStore.clearOwned(port: 54043, processID: 5678, defaults: restarted)
+        #expect(AgentMeterBridgeRuntimeStore.currentPort(defaults: restarted) == nil)
+        #expect(AgentMeterBridgeRuntimeStore.preferredPort(defaults: restarted) == 54042)
+    }
+
+    @Test
+    func `fallback preserves the legacy port on upgrade`() throws {
+        let defaults = try self.makeDefaults("fallback-preserves-legacy")
+        defaults.set(54042, forKey: "agentMeterBridgePort")
+
+        AgentMeterBridgeRuntimeStore.save(port: 54043, defaults: defaults)
+
+        #expect(AgentMeterBridgeRuntimeStore.currentPort(defaults: defaults) == 54043)
+        #expect(AgentMeterBridgeRuntimeStore.preferredPort(defaults: defaults) == 54042)
     }
 
     @Test
     func `selects the LAN and Tailscale hosts independently`() {
-        let hosts = AgentMeterBridgeRuntimeStore.selectHosts(from: ["169.254.3.4", "100.64.12.3", "192.168.1.9"])
+        let hosts = AgentMeterBridgeRuntimeStore.selectHosts(from: [
+            ("en0", "169.254.3.4"), ("utun3", "100.64.12.3"), ("en0", "192.168.1.9"),
+        ])
         #expect(hosts.lan == "192.168.1.9")
         #expect(hosts.tailscale == "100.64.12.3")
-        #expect(AgentMeterBridgeRuntimeStore.selectHosts(from: ["100.100.1.1"]).lan == nil)
-        #expect(AgentMeterBridgeRuntimeStore.selectHosts(from: ["192.168.1.9"]).tailscale == nil)
+        #expect(AgentMeterBridgeRuntimeStore.selectHosts(from: [("utun3", "100.100.1.1")]).lan == nil)
+        let carrier = AgentMeterBridgeRuntimeStore.selectHosts(from: [("en0", "100.100.1.1")])
+        #expect(carrier.lan == "100.100.1.1")
+        #expect(carrier.tailscale == nil)
     }
 
     @Test
     func `Tailscale address range includes both endpoints`() {
         for host in ["100.64.0.0", "100.127.255.255"] {
-            #expect(AgentMeterBridgeRuntimeStore.isTailscaleAddress(host))
+            #expect(AgentMeterBridgeRuntimeStore.isTailscaleAddress(host, on: "utun3"))
         }
         for host in ["100.63.255.255", "100.128.0.0", "192.168.1.4", "100.64.0.0.example", "::1"] {
-            #expect(!AgentMeterBridgeRuntimeStore.isTailscaleAddress(host))
+            #expect(!AgentMeterBridgeRuntimeStore.isTailscaleAddress(host, on: "utun3"))
         }
     }
 

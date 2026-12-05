@@ -7,8 +7,10 @@ enum AgentMeterBridgeRuntimeStore {
     private static let ownerPIDKey = "agentMeterBridgeOwnerPID"
 
     static func save(port: UInt16, processID: pid_t = getpid(), defaults: UserDefaults = .standard) {
+        if self.validPort(defaults.integer(forKey: self.preferredPortKey)) == nil {
+            defaults.set(Int(self.preferredPort(defaults: defaults) ?? port), forKey: self.preferredPortKey)
+        }
         defaults.set(Int(port), forKey: self.portKey)
-        defaults.set(Int(port), forKey: self.preferredPortKey)
         defaults.set(Int(processID), forKey: self.ownerPIDKey)
     }
 
@@ -68,24 +70,24 @@ enum AgentMeterBridgeRuntimeStore {
         self.selectHosts(from: self.interfaceAddresses())
     }
 
-    static func selectHosts(from addresses: [String]) -> (lan: String?, tailscale: String?) {
+    static func selectHosts(from addresses: [(interface: String, host: String)]) -> (lan: String?, tailscale: String?) {
         (
-            addresses.first { !$0.hasPrefix("169.254.") && !self.isTailscaleAddress($0) },
-            addresses.first(where: self.isTailscaleAddress))
+            addresses.first { !$0.host.hasPrefix("169.254.") && !self.isTailscaleAddress($0.host, on: $0.interface) }?.host,
+            addresses.first { self.isTailscaleAddress($0.host, on: $0.interface) }?.host)
     }
 
-    static func isTailscaleAddress(_ host: String) -> Bool {
+    static func isTailscaleAddress(_ host: String, on interface: String) -> Bool {
         var address = in_addr()
-        guard inet_pton(AF_INET, host, &address) == 1 else { return false }
+        guard interface.hasPrefix("utun"), inet_pton(AF_INET, host, &address) == 1 else { return false }
         return UInt32(bigEndian: address.s_addr) & 0xFFC0_0000 == 0x6440_0000
     }
 
-    private static func interfaceAddresses() -> [String] {
+    private static func interfaceAddresses() -> [(interface: String, host: String)] {
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0, let first = list else { return [] }
         defer { freeifaddrs(list) }
 
-        var addresses: [String] = []
+        var addresses: [(interface: String, host: String)] = []
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let current = cursor {
             defer { cursor = current.pointee.ifa_next }
@@ -111,7 +113,7 @@ enum AgentMeterBridgeRuntimeStore {
             let endIndex = host.firstIndex(of: 0) ?? host.endIndex
             let bytes = host[..<endIndex].map { UInt8(bitPattern: $0) }
             guard let candidate = String(bytes: bytes, encoding: .utf8) else { continue }
-            addresses.append(candidate)
+            addresses.append((String(cString: current.pointee.ifa_name), candidate))
         }
         return addresses
     }

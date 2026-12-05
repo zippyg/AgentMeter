@@ -332,6 +332,7 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
         return try await Self.withReachableRoute(
             lan: Self.endpoint(host: pairing.directHost, port: pairing.directPort),
             tailscale: Self.endpoint(host: pairing.tailscaleHost, port: pairing.directPort),
+            lastRoute: lastRoute,
             discover: {
                 try await self.discoverEndpoint(
                     serviceName: pairing.serviceName, serviceType: pairing.serviceType, timeout: homeTimeout)
@@ -371,6 +372,7 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
     static func withReachableRoute<Value>(
         lan: NWEndpoint?,
         tailscale: NWEndpoint?,
+        lastRoute: AgentMeterBridgeRoute? = nil,
         discover: () async throws -> NWEndpoint,
         request: (NWEndpoint, AgentMeterBridgeRoute) async throws -> Value)
         async throws -> (Value, AgentMeterBridgeRoute)
@@ -395,6 +397,9 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
         }
 
         try Task.checkCancellation()
+        if lastRoute == .tailscale, let tailscale, let value = try await attempt(tailscale, route: .tailscale) {
+            return (value, .tailscale)
+        }
         let bonjour: NWEndpoint?
         do {
             bonjour = try await discover()
@@ -408,7 +413,7 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
         if let lan, lan != bonjour, let value = try await attempt(lan, route: .home) {
             return (value, .home)
         }
-        if let tailscale, let value = try await attempt(tailscale, route: .tailscale) {
+        if lastRoute != .tailscale, let tailscale, let value = try await attempt(tailscale, route: .tailscale) {
             return (value, .tailscale)
         }
         throw responseError ?? AgentMeterBridgeError.unreachable

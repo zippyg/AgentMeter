@@ -788,6 +788,26 @@ extension AgentMeterPhoneSnapshotTests {
         XCTAssertNil(snapshot.lastSwitch)
     }
 
+    func testFutureLiveDetailsPreserveUsage() throws {
+        let json = #"""
+        {"generatedAt":"2027-01-15T08:00:00Z",
+         "providers":[{"id":"claude","displayName":"Claude","updatedAt":"2027-01-15T08:00:00Z",
+                       "status":"future","source":{"confidence":"future","label":"Claude"},
+                       "windows":[{"id":"session","title":"Session","usedPercent":32}]}],
+         "agentCount":"future","nextSeat":"future","lastSwitch":"future",
+         "workSeats":[{"account":2,"name":"Work-1","role":"future","fiveHour":35}]}
+        """#
+        let snapshot = try JSONDecoder.agentMeter.decode(AgentMeterPhoneSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snapshot.providers.first?.windows.first?.usedPercent, 32)
+        XCTAssertEqual(snapshot.providers.first?.status, .unknown)
+        XCTAssertEqual(snapshot.providers.first?.source.confidence, .unknown)
+        XCTAssertEqual(snapshot.workSeats?.first?.role, .unknown)
+        XCTAssertEqual(snapshot.workSeats?.first?.fiveHour, 35)
+        XCTAssertNil(snapshot.agents)
+        XCTAssertNil(snapshot.nextSeat)
+        XCTAssertNil(snapshot.lastSwitch)
+    }
+
     @MainActor
     func testSnapshotModelReloadsCacheOnForegroundOnly() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -836,10 +856,16 @@ extension AgentMeterPhoneSnapshotTests {
         func event(_ time: TimeInterval) -> AgentMeterPhoneSwitch {
             .init(at: time, from: "Work-1", to: "Work-2", reason: "Work seat reached its allowance")
         }
-        XCTAssertTrue(event(100.25).markSeen(in: defaults))
-        XCTAssertFalse(event(100.25).markSeen(in: defaults))
-        XCTAssertFalse(event(99.75).markSeen(in: defaults))
-        XCTAssertTrue(event(100.5).markSeen(in: defaults))
+        XCTAssertFalse(AgentMeterPhoneSwitch.markSeen(event(100.25), in: defaults))
+        XCTAssertFalse(AgentMeterPhoneSwitch.markSeen(event(100.25), in: defaults))
+        XCTAssertFalse(AgentMeterPhoneSwitch.markSeen(event(99.75), in: defaults))
+        XCTAssertTrue(AgentMeterPhoneSwitch.markSeen(event(100.5), in: defaults))
+        XCTAssertFalse(AgentMeterPhoneSwitch.markSeen(nil, in: defaults))
+        XCTAssertFalse(AgentMeterPhoneSwitch.markSeen(event(100.5), in: defaults))
+
+        defaults.removePersistentDomain(forName: suite)
+        XCTAssertFalse(AgentMeterPhoneSwitch.markSeen(nil, in: defaults))
+        XCTAssertTrue(AgentMeterPhoneSwitch.markSeen(event(100.25), in: defaults))
     }
 
     func testQuotaResetAndSeatLabelsUseMacClockWording() {
@@ -858,6 +884,29 @@ extension AgentMeterPhoneSnapshotTests {
 }
 
 extension AgentMeterPhoneSnapshotTests {
+    func testBridgeTriesRememberedTailscaleBeforeBonjourAndLAN() async throws {
+        let bonjour = NWEndpoint.service(name: "Test", type: "_agentmeter._tcp", domain: "local.", interface: nil)
+        let lan = NWEndpoint.hostPort(host: "192.0.2.10", port: 54042)
+        let tailscale = NWEndpoint.hostPort(host: "100.64.12.3", port: 54042)
+        for working in [tailscale, lan] {
+            var attempts: [NWEndpoint] = []
+            let (endpoint, route) = try await AgentMeterBridgeClient.withReachableRoute(
+                lan: lan, tailscale: tailscale, lastRoute: .tailscale,
+                discover: {
+                    XCTAssertEqual(attempts, [tailscale])
+                    return bonjour
+                },
+                request: { endpoint, _ in
+                    attempts.append(endpoint)
+                    guard endpoint == working else { throw AgentMeterBridgeError.connectionFailed }
+                    return endpoint
+                })
+            XCTAssertEqual(endpoint, working)
+            XCTAssertEqual(route, working == tailscale ? .tailscale : .home)
+            XCTAssertEqual(attempts, working == tailscale ? [tailscale] : [tailscale, bonjour, lan])
+        }
+    }
+
     func testBridgeFallsBackFromBonjourToLANToTailscale() async throws {
         let bonjour = NWEndpoint.service(name: "Test", type: "_agentmeter._tcp", domain: "local.", interface: nil)
         let lan = NWEndpoint.hostPort(host: "192.0.2.10", port: 54042)

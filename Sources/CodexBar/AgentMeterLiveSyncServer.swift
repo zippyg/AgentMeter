@@ -5,6 +5,7 @@ import Network
 final class AgentMeterLiveSyncServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.zain.agentmeter.live-sync")
     private let fileURL: URL
+    private let snapshotReader: AgentMeterLiveSnapshotReader
     private let serviceName: String
     private let logger = CodexBarLog.logger(LogCategories.agentMeterBridge)
     private let stateLock = NSLock()
@@ -21,6 +22,7 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         pairingCoordinator: AgentMeterBridgePairingCoordinator = .shared)
     {
         self.fileURL = fileURL
+        self.snapshotReader = AgentMeterLiveSnapshotReader(fileURL: fileURL)
         self.serviceName = serviceName
         self.pairingCoordinator = pairingCoordinator
     }
@@ -78,7 +80,9 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
 
     private func startListener(on port: NWEndpoint.Port) {
         do {
-            let listener = try NWListener(using: .tcp, on: port)
+            let parameters = NWParameters.tcp
+            parameters.allowLocalEndpointReuse = true
+            let listener = try NWListener(using: parameters, on: port)
             listener.service = NWListener.Service(name: self.serviceName, type: AgentMeterBridgeTokenStore.serviceType)
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self, let listener, self.listener === listener else { return }
@@ -161,7 +165,9 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
     private func accept(_ connection: NWConnection) {
         let handler = AgentMeterLiveSyncHTTPConnection(
             connection: connection,
+            queue: self.queue,
             fileURL: self.fileURL,
+            snapshotReader: self.snapshotReader,
             tokenProvider: { [weak self] deviceID in self?.tokenForRequest(deviceID: deviceID) },
             authorizer: self.authorizer,
             pairingCoordinator: self.pairingCoordinator,
@@ -169,7 +175,7 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
                 self?.connections.removeValue(forKey: id)
             })
         self.connections[handler.id] = handler
-        handler.start(queue: self.queue)
+        handler.start()
     }
 }
 
@@ -179,7 +185,9 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
     }
 
     private let connection: NWConnection
+    private let queue: DispatchQueue
     private let fileURL: URL
+    private let snapshotReader: AgentMeterLiveSnapshotReader
     private let tokenProvider: @Sendable (String?) -> String?
     private let authorizer: AgentMeterBridgeRequestAuthorizer
     private let pairingCoordinator: AgentMeterBridgePairingCoordinator
@@ -189,21 +197,25 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
 
     init(
         connection: NWConnection,
+        queue: DispatchQueue,
         fileURL: URL,
+        snapshotReader: AgentMeterLiveSnapshotReader,
         tokenProvider: @escaping @Sendable (String?) -> String?,
         authorizer: AgentMeterBridgeRequestAuthorizer,
         pairingCoordinator: AgentMeterBridgePairingCoordinator,
         onComplete: @escaping @Sendable (ObjectIdentifier) -> Void)
     {
         self.connection = connection
+        self.queue = queue
         self.fileURL = fileURL
+        self.snapshotReader = snapshotReader
         self.tokenProvider = tokenProvider
         self.authorizer = authorizer
         self.pairingCoordinator = pairingCoordinator
         self.onComplete = onComplete
     }
 
-    func start(queue: DispatchQueue) {
+    func start() {
         self.connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
@@ -216,7 +228,7 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
                 break
             }
         }
-        self.connection.start(queue: queue)
+        self.connection.start(queue: self.queue)
     }
 
     func cancel() {
@@ -402,31 +414,8 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
     }
 
     private func sendSnapshot() {
-        do {
-            let data = try Data(contentsOf: self.fileURL)
-            guard !AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(data) else {
-                self.send(.serverError("Snapshot failed the AgentMeter secret scan"))
-                return
-            }
-            var snapshot = try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: data)
-            let now = Date()
-            let mode = UsagePoolPresentation.ClaudeMode.load()
-            let activeClaudeID: String? = if mode?.isFresh(at: now) == true {
-                (try? UsagePoolClaudeCache.accounts(home: FileManager.default.homeDirectoryForCurrentUser, now: now))?
-                    .first(where: UsagePoolViewModel.isInUse)?.id
-            } else {
-                nil
-            }
-            snapshot.updateLiveDetails(
-                count: LiveAgentCount.read(), mode: mode, now: now, activeClaudeID: activeClaudeID)
-            let liveData = try AgentMeterPhoneSnapshotStore.encoder.encode(snapshot)
-            guard !AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(liveData) else {
-                self.send(.serverError("Snapshot failed the AgentMeter secret scan"))
-                return
-            }
-            self.send(.ok(liveData, contentType: "application/json; charset=utf-8"))
-        } catch {
-            self.send(.serverError("No sanitized AgentMeter snapshot is available yet"))
+        self.snapshotReader.read(on: self.queue) { [weak self] response in
+            self?.send(response)
         }
     }
 
@@ -442,6 +431,58 @@ private final class AgentMeterLiveSyncHTTPConnection: @unchecked Sendable {
         if self.finished { return }
         self.finished = true
         self.onComplete(self.id)
+    }
+}
+
+private final class AgentMeterLiveSnapshotReader: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.zain.agentmeter.live-sync.snapshot", qos: .utility)
+    private let fileURL: URL
+    private let clock = ContinuousClock()
+    private var count: LiveAgentCount?
+    private var countExpiresAt: ContinuousClock.Instant?
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    func read(
+        on replyQueue: DispatchQueue,
+        completion: @escaping @Sendable (AgentMeterLiveSyncHTTPResponse) -> Void)
+    {
+        self.queue.async {
+            let response = self.response()
+            replyQueue.async { completion(response) }
+        }
+    }
+
+    private func response() -> AgentMeterLiveSyncHTTPResponse {
+        do {
+            let data = try Data(contentsOf: self.fileURL)
+            guard !AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(data) else {
+                return .serverError("Snapshot failed the AgentMeter secret scan")
+            }
+            var snapshot = try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: data)
+            if self.countExpiresAt.map({ self.clock.now >= $0 }) ?? true {
+                self.count = LiveAgentCount.read()
+                self.countExpiresAt = self.clock.now + .seconds(2)
+            }
+            let now = Date()
+            let mode = UsagePoolPresentation.ClaudeMode.load()
+            let activeClaudeID: String? = if mode?.isFresh(at: now) == true {
+                (try? UsagePoolClaudeCache.accounts(home: FileManager.default.homeDirectoryForCurrentUser, now: now))?
+                    .first(where: UsagePoolViewModel.isInUse)?.id
+            } else {
+                nil
+            }
+            snapshot.updateLiveDetails(count: self.count, mode: mode, now: now, activeClaudeID: activeClaudeID)
+            let liveData = try AgentMeterPhoneSnapshotStore.encoder.encode(snapshot)
+            guard !AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(liveData) else {
+                return .serverError("Snapshot failed the AgentMeter secret scan")
+            }
+            return .ok(liveData, contentType: "application/json; charset=utf-8")
+        } catch {
+            return .serverError("No sanitized AgentMeter snapshot is available yet")
+        }
     }
 }
 
@@ -495,7 +536,7 @@ private enum AgentMeterLiveSyncHTTPRequestError: Error {
     case invalid
 }
 
-private struct AgentMeterLiveSyncHTTPResponse {
+private struct AgentMeterLiveSyncHTTPResponse: Sendable {
     let data: Data
 
     static func ok(_ body: Data, contentType: String) -> AgentMeterLiveSyncHTTPResponse {

@@ -108,11 +108,11 @@ struct AgentMeterPhoneSnapshot: Codable, Equatable, Sendable {
         self.snapshotSequence = try container.decodeIfPresent(Int.self, forKey: .snapshotSequence) ?? 0
         self.generatedAt = try container.decode(Date.self, forKey: .generatedAt)
         self.providers = try container.decode([AgentMeterPhoneProvider].self, forKey: .providers)
-        self.agents = try container.decodeIfPresent(AgentMeterPhoneAgents.self, forKey: .agents)
-            ?? decoder.container(keyedBy: LegacyKeys.self).decodeIfPresent(AgentMeterPhoneAgents.self, forKey: .agents)
-        self.workSeats = try container.decodeIfPresent([AgentMeterPhoneWorkSeat].self, forKey: .workSeats)
-        self.nextSeat = try container.decodeIfPresent(Int.self, forKey: .nextSeat)
-        self.lastSwitch = try container.decodeIfPresent(AgentMeterPhoneSwitch.self, forKey: .lastSwitch)
+        self.agents = (try? container.decode(AgentMeterPhoneAgents.self, forKey: .agents))
+            ?? (try? decoder.container(keyedBy: LegacyKeys.self).decode(AgentMeterPhoneAgents.self, forKey: .agents))
+        self.workSeats = try? container.decode([AgentMeterPhoneWorkSeat].self, forKey: .workSeats)
+        self.nextSeat = try? container.decode(Int.self, forKey: .nextSeat)
+        self.lastSwitch = try? container.decode(AgentMeterPhoneSwitch.self, forKey: .lastSwitch)
     }
 }
 
@@ -331,6 +331,11 @@ enum AgentMeterPhoneSourceConfidence: String, Codable, Equatable, Sendable {
     case `private`
     case derived
     case unknown
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: value) ?? .unknown
+    }
 }
 
 enum AgentMeterPhoneProviderStatus: String, Codable, Equatable, Sendable {
@@ -339,6 +344,12 @@ enum AgentMeterPhoneProviderStatus: String, Codable, Equatable, Sendable {
     case unavailable
     case unauthenticated
     case error
+    case unknown
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: value) ?? .unknown
+    }
 }
 
 enum AgentMeterPhoneSettings {

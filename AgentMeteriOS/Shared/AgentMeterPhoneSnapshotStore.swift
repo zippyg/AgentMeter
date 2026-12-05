@@ -116,6 +116,8 @@ enum AgentMeterPhoneSnapshotStore {
             "password",
             "sk-",
             "ghp_",
+            "@",
+            "\\u0040",
         ]
         return markers.contains { text.contains($0) }
     }

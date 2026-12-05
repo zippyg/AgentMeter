@@ -161,6 +161,30 @@ extension LiveAgentCountTests {
     }
 
     @Test
+    func auditFileResetsAtSizeLimitWhileOpen() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("AgentMeter.log")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data().write(to: file)
+        let handle = try FileHandle(forWritingTo: file)
+        let limit: UInt64 = 10 * 1024 * 1024
+        try handle.truncate(atOffset: limit - 1)
+        try handle.close()
+
+        let sink = FileLogSink()
+        sink.setEnabled(true, fileURL: file)
+        sink.write("x", audit: true)
+        _ = sink.currentURL()
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        #expect((attributes[.size] as? NSNumber)?.uint64Value == limit)
+
+        sink.write("latest\n", audit: true)
+        _ = sink.currentURL()
+        #expect(try String(contentsOf: file, encoding: .utf8) == "latest\n")
+    }
+
+    @Test
     func phoneSnapshotEncodesLiveDetailsAndExpiresWorkSeats() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let raw = #"""
@@ -196,6 +220,8 @@ extension LiveAgentCountTests {
         #expect(snapshot.lastSwitch?.to == "Work-1")
         #expect(snapshot.lastSwitch?.reason == "Work seat reached its 5-hour allowance")
         let encoded = try AgentMeterPhoneSnapshotStore.encoder.encode(snapshot)
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("@"))
+        #expect(!AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(encoded))
         #expect(try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: encoded) == snapshot)
         let json = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         let agents = try #require(json["agentCount"] as? [String: Any])

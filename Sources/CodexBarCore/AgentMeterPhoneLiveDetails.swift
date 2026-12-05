@@ -52,7 +52,12 @@ public struct AgentMeterPhoneAgents: Codable, Equatable, Sendable {
 
 public struct AgentMeterPhoneWorkSeat: Codable, Equatable, Identifiable, Sendable {
     public enum Role: String, Codable, Sendable {
-        case active, next, spent, noSeat
+        case active, next, spent, noSeat, unknown
+
+        public init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: value) ?? .unknown
+        }
     }
 
     public var id: Int { self.account }
