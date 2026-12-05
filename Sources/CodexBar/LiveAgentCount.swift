@@ -77,6 +77,22 @@ struct LiveAgentCount: Equatable, Sendable {
         var words: [Substring] {
             self.command.split(whereSeparator: \.isWhitespace)
         }
+
+        var isT3App: Bool {
+            self.command.contains("/T3 Code.app/Contents/")
+        }
+
+        var launchesCodexLane: Bool {
+            let words = self.words
+            guard let executable = words.first?.split(separator: "/").last else { return false }
+            let script = executable == "bash" || executable == "sh" ||
+                executable.lowercased().hasPrefix("python") ? words.dropFirst() : words[...]
+            switch script.first?.split(separator: "/").last {
+            case "cx": return script.dropFirst().first == "ro" || script.dropFirst().first == "rw"
+            case "lane-pool": return script.dropFirst().first == "exec"
+            default: return false
+            }
+        }
     }
 
     private static func executableEngine(_ path: String) -> Engine? {
@@ -146,7 +162,6 @@ struct LiveAgentCount: Equatable, Sendable {
             processes: processes,
             t3PID: runtime?.pid,
             database: t3Data.appendingPathComponent("statev2.sqlite"),
-            cxOwners: self.readCxOwners(in: home.appendingPathComponent(".claude/codex-lanes")),
             claudeSessions: home.appendingPathComponent(".claude/sessions"),
             executablePath: self.executablePath)
     }
@@ -155,7 +170,6 @@ struct LiveAgentCount: Equatable, Sendable {
         processes: String,
         t3PID: Int?,
         database: URL,
-        cxOwners: Set<Int> = [],
         claudeSessions: URL? = nil,
         executablePath: (Int) -> String?) -> Self
     {
@@ -165,39 +179,46 @@ struct LiveAgentCount: Equatable, Sendable {
             return HostProcess(pid: pid, parent: parent, command: String(fields[2]))
         }
         let byPID = Dictionary(hostProcesses.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
-        let server = t3PID.flatMap { byPID[$0] }
-        let verifiedServer = server.flatMap { process in
-            process.command.contains("/T3 Code") || process.command.contains("/t3code")
-                ? process.pid
-                : nil
+        let verifiedServer = t3PID.flatMap { pid -> Int? in
+            guard let command = byPID[pid]?.command,
+                  command.contains("/T3 Code") || command.contains("/t3code") else { return nil }
+            return pid
+        }
+        func isT3(_ process: HostProcess) -> Bool {
+            process.pid == verifiedServer || process.isT3App
         }
 
-        // A ready process can be idle or run many agents. T3 owns turn and child lifecycle.
-        var count = verifiedServer == nil ? Self() : self.readT3(database: database) ?? Self(partial: true)
-        var standalone: [Int: Engine] = [:]
+        let t3 = verifiedServer == nil ? nil : self.readT3(database: database)
+        var count = t3?.count ?? Self(partial: verifiedServer != nil)
+        var sessions: [Int: Engine] = [:]
         var codexApps: Set<Int> = []
         for process in hostProcesses {
             let words = process.words
+            let codexAppExecutable = "/Codex.app/Contents/MacOS/Codex"
+            if process.command.contains(codexAppExecutable),
+               executablePath(process.pid)?.hasSuffix(codexAppExecutable) == true,
+               codexApps.insert(process.pid).inserted
+            {
+                count.add(1, engine: .codex, child: false)
+                count.partial = true
+            }
             // A script can look like an agent in ps while its executable is Python or a shell.
             guard let argv0 = words.first.map(String.init), let engine = self.executableEngine(argv0),
-                  !self.isTemporaryExecutable(argv0), let path = executablePath(process.pid),
-                  self.executableEngine(path) == engine, !self.isTemporaryExecutable(path)
-            else { continue }
+                  !self.isTemporaryExecutable(argv0) else { continue }
             let args = words.dropFirst()
             if args.contains("--chrome-native-host") { continue }
-            var ancestor = byPID[process.parent]
-            var isT3 = false
-            while let current = ancestor {
-                if current.pid == verifiedServer {
-                    isT3 = true
-                    break
-                }
-                guard current.parent > 1, current.parent != current.pid else { break }
-                ancestor = byPID[current.parent]
+            guard let path = executablePath(process.pid) else {
+                count.partial = true
+                continue
             }
-            if isT3 { continue }
+            guard self.executableEngine(path) == engine, !self.isTemporaryExecutable(path) else { continue }
 
             if engine == .codex, args.first == "app-server" {
+                // T3 supplies thread and subagent counts for its app servers through SQLite.
+                if Self.ancestors(of: process, in: byPID).contains(where: isT3) {
+                    count.partial = count.partial || t3 == nil
+                    continue
+                }
                 count.partial = true
                 // Desktop app servers can multiplex threads. Count the visible app session once.
                 if let bundle = path.range(of: "/Codex.app/Contents/"),
@@ -217,32 +238,52 @@ struct LiveAgentCount: Equatable, Sendable {
                 (first.isEmpty || first.hasPrefix("-") ||
                     (engine == .claude && !administrative.contains(first)) ||
                     (engine == .codex && codexSessions.contains(first)))
-            if session {
-                standalone[process.pid] = engine
-                count.partial = true
-            }
+            if session { sessions[process.pid] = engine }
         }
-        for (pid, engine) in standalone {
-            if engine == .claude, let claudeSessions, let status = self.claudeStatus(pid: pid, in: claudeSessions),
-               status != "busy"
+        var t3ClaudeSessions = 0
+        for process in hostProcesses {
+            guard let engine = sessions[process.pid] else { continue }
+            let ancestors = Self.ancestors(of: process, in: byPID)
+            let first = process.words.dropFirst().first
+            let wrapped = engine == .codex && (first == "exec" || first == "e") &&
+                ancestors.contains(where: \.launchesCodexLane)
+            let child = wrapped || ancestors.contains { sessions[$0.pid] != nil }
+            let inT3 = ancestors.contains(where: isT3)
+            if inT3, !child {
+                count.partial = count.partial || t3 == nil
+                if engine == .claude, process.words.dropFirst().contains(where: {
+                    $0 == "--output-format" || $0.hasPrefix("--output-format=")
+                }) {
+                    t3ClaudeSessions += 1
+                }
+                continue
+            }
+            count.partial = true
+            if !inT3, engine == .claude, let claudeSessions,
+               let status = self.claudeStatus(pid: process.pid, in: claudeSessions), status != "busy"
             {
                 continue
             }
-            var ancestor = byPID[pid]?.parent
-            var child = false
-            while let current = ancestor, current > 1 {
-                let ownedCx = engine == .codex && cxOwners.contains(current) &&
-                    byPID[current]?.words.prefix(2).contains(where: { $0.split(separator: "/").last == "cx" }) == true
-                if standalone[current] != nil || ownedCx {
-                    child = true
-                    break
-                }
-                guard let parent = byPID[current]?.parent, parent != current else { break }
-                ancestor = parent
-            }
             count.add(1, engine: engine, child: child)
         }
+        // Live T3 Claude workers include sessions between turns. Use a floor because the
+        // database already counts running workers, including app-owned Claude children.
+        let runningT3Claude = (t3?.count.claude.sessions ?? 0) + (t3?.appOwnedClaude ?? 0)
+        let additionalT3Claude = max(0, t3ClaudeSessions - runningT3Claude)
+        count.claude.sessions += additionalT3Claude
+        count.partial = count.partial || additionalT3Claude > 0
         return count
+    }
+
+    private static func ancestors(of process: HostProcess, in byPID: [Int: HostProcess]) -> [HostProcess] {
+        var result: [HostProcess] = []
+        var seen: Set<Int> = [process.pid]
+        var parent = process.parent
+        while parent > 1, let ancestor = byPID[parent], seen.insert(parent).inserted {
+            result.append(ancestor)
+            parent = ancestor.parent
+        }
+        return result
     }
 
     private static func claudeStatus(pid: Int, in directory: URL) -> String? {
@@ -258,25 +299,7 @@ struct LiveAgentCount: Equatable, Sendable {
         return session.status
     }
 
-    private static func readCxOwners(in directory: URL) -> Set<Int> {
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil,
-            options: .skipsHiddenFiles)
-        else { return [] }
-
-        // A registry entry can outlive its lane. The caller also requires a live cx ancestor.
-        return Set(files.compactMap { file in
-            guard file.pathExtension == "lane",
-                  let data = try? String(contentsOf: file, encoding: .utf8) else { return nil }
-            let fields = data.split(separator: "|", maxSplits: 11, omittingEmptySubsequences: false)
-            guard fields.count >= 12, fields[0] == "2" || fields[0] == "3", fields[4] == "run",
-                  !fields[10].isEmpty, fields[10] != "-" else { return nil }
-            return Int(fields[1])
-        })
-    }
-
-    private static func readT3(database: URL) -> Self? {
+    private static func readT3(database: URL) -> (count: Self, appOwnedClaude: Int)? {
         var db: OpaquePointer?
         let opened = sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY, nil)
         defer { sqlite3_close(db) }
@@ -288,31 +311,32 @@ struct LiveAgentCount: Equatable, Sendable {
             SELECT p.driver, EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_subagents s
                 WHERE s.origin = 'app_owned' AND s.child_thread_id = r.thread_id
-            ) AS child
+            ) AS ownership
             FROM orchestration_v2_projection_runs r
             JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id = r.provider_thread_id
             WHERE r.status = 'running' AND r.completed_at IS NULL
             UNION ALL
-            SELECT driver, 1 FROM orchestration_v2_projection_subagents
+            SELECT driver, 2 FROM orchestration_v2_projection_subagents
             WHERE status = 'running' AND completed_at IS NULL AND origin = 'provider_native'
         )
-        SELECT driver, child, COUNT(*) FROM live GROUP BY driver, child
+        SELECT driver, ownership, COUNT(*) FROM live GROUP BY driver, ownership
         """
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(statement) }
 
         var count = Self()
+        var appOwnedClaude = 0
         var result = sqlite3_step(statement)
         while result == SQLITE_ROW {
             if let driver = sqlite3_column_text(statement, 0), let engine = Engine(driver: String(cString: driver)) {
-                count.add(
-                    Int(sqlite3_column_int(statement, 2)),
-                    engine: engine,
-                    child: sqlite3_column_int(statement, 1) != 0)
+                let ownership = sqlite3_column_int(statement, 1)
+                let total = Int(sqlite3_column_int(statement, 2))
+                count.add(total, engine: engine, child: ownership != 0)
+                if engine == .claude, ownership == 1 { appOwnedClaude = total }
             }
             result = sqlite3_step(statement)
         }
-        return result == SQLITE_DONE ? count : nil
+        return result == SQLITE_DONE ? (count, appOwnedClaude) : nil
     }
 }

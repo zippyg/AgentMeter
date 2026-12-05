@@ -125,7 +125,8 @@ struct AgentMeterApp: App {
                 codexAccountPromotionCoordinator: self.codexAccountPromotionCoordinator,
                 runProviderLoginFlow: { provider in
                     await self.appDelegate.runProviderLoginFlow(provider)
-                })
+                },
+                phoneActionController: { self.appDelegate.phoneActionController() })
         }
         .defaultSize(width: PreferencesTab.general.preferredWidth, height: PreferencesTab.general.preferredHeight)
         .windowResizability(.contentSize)
@@ -465,6 +466,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.ensureStatusController()
         guard let statusController else { return }
         await statusController.runLoginFlowFromSettings(provider: provider)
+    }
+
+    func phoneActionController() -> StatusItemController? {
+        self.ensureStatusController()
+        return self.statusController as? StatusItemController
     }
 
     @objc private func handleWeeklyLimitResetNotification(_ notification: Notification) {

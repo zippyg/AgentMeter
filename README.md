@@ -156,8 +156,8 @@ directly, add the flag yourself.
 1. Open `AgentMeteriOS/AgentMeteriOS.xcodeproj` in Xcode.
 2. Sign with the configured Sainty Hird team, or use your own team and identifiers for a fork.
 3. Build the `AgentMeteriOS` scheme to your iPhone.
-4. On the Mac, open AgentMeter and choose the iPhone snapshot/pairing action.
-5. Open the pairing link or QR on the phone.
+4. On the Mac, choose **Pair iPhone** in the AgentMeter menu bar panel or **Start Phone Pairing** in Settings under Advanced.
+5. Scan the QR code or open the copied pairing link on your iPhone, then enter the 12-character code from the Mac.
 
 The phone stores a per-device token in the iOS Keychain and tries Bonjour and the Mac's LAN address first. macOS may ask for Local Network access on first use.
 

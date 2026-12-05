@@ -79,7 +79,7 @@ struct LiveAgentCountTests {
         15 1 bash /bin/cx ro
         16 15 /bin/codex exec
         17 1 /bin/bash
-        18 17 /bin/codex exec
+        18 17 /bin/codex
         19 1 /bin/claude
         20 10 bash /bin/cx rw
         21 20 /bin/codex exec
@@ -91,20 +91,102 @@ struct LiveAgentCountTests {
         27 25 /Applications/Codex.app/Contents/Resources/codex app-server --listen stdio://
         28 1 /Applications/Codex.app/Contents/Resources/codex app-server --listen stdio://
         29 10 /bin/claude --print
+        30 1 /Applications/Codex.app/Contents/MacOS/Codex
         """
         let count = LiveAgentCount.read(
             processes: processes,
             t3PID: nil,
             database: URL(fileURLWithPath: "/nonexistent"),
-            cxOwners: [15, 17, 20],
             claudeSessions: sessions,
             executablePath: { pid in
                 if [10, 19, 29].contains(pid) { return "/bin/claude" }
                 if [26, 27, 28].contains(pid) { return "/Applications/Codex.app/Contents/Resources/codex" }
+                if pid == 30 { return "/Applications/Codex.app/Contents/MacOS/Codex" }
                 return "/bin/codex"
             })
         #expect(count.claude == .init(sessions: 1, subagents: 1))
-        #expect(count.codex == .init(sessions: 2, subagents: 5))
+        #expect(count.codex == .init(sessions: 3, subagents: 5))
+        #expect(count.partial)
+    }
+
+    @Test
+    func countsFiveWrappedCodexLanesAndSixT3ClaudeSessions() {
+        let claude = "/Users/test/.local/bin/claude"
+        let codex = "/opt/homebrew/bin/codex"
+        let cx = "/Users/test/.local/bin/cx"
+        let pool = "/Users/test/agent-os/shared/.claude/scripts/lane-pool"
+        let processes = """
+        1 0 /sbin/launchd
+        10 1 /Applications/T3 Code.app/Contents/MacOS/T3 Code
+        20 10 \(claude) --output-format stream-json
+        21 10 \(claude) --output-format stream-json
+        22 10 \(claude) --output-format stream-json
+        23 10 \(claude) --output-format stream-json
+        24 10 \(claude) --output-format stream-json
+        25 10 \(claude) --output-format stream-json
+        26 20 /bin/sh -c claude
+        27 10 \(claude) --chrome-native-host
+        28 20 \(claude) mcp serve
+        29 20 /bin/sh -c /opt/homebrew/bin/mcp-server
+        30 10 bash \(cx) ro read @brief
+        31 1 bash \(cx) rw write @brief
+        32 1 python3 \(pool) exec --repo /Users/test/repo --slot 1
+        33 1 python3 \(pool) exec --repo /Users/test/repo --slot 2
+        34 20 bash \(cx) ro nested @brief
+        40 30 \(codex) exec --json
+        41 31 \(codex) exec --json
+        42 32 \(codex) exec --json
+        43 33 \(codex) exec --json
+        44 34 \(codex) exec --json
+        45 1 \(codex)
+        46 40 \(codex) mcp-server
+        """
+        let count = LiveAgentCount.read(
+            processes: processes,
+            t3PID: nil,
+            database: URL(fileURLWithPath: "/nonexistent"),
+            executablePath: { pid in
+                switch pid {
+                case 20 ... 25, 27, 28: "/Users/test/.local/share/claude/versions/2.1.333"
+                case 40 ... 46: codex
+                default: nil
+                }
+            })
+        #expect(count.claude == .init(sessions: 6, subagents: 0))
+        #expect(count.codex == .init(sessions: 1, subagents: 5))
+        #expect(count.partial)
+    }
+
+    @Test
+    func visibleT3ClaudeSessionsSupplementRunningTurns() throws {
+        let database = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: database) }
+        var db: OpaquePointer?
+        try #require(sqlite3_open(database.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let schema = """
+        CREATE TABLE orchestration_v2_projection_runs
+            (thread_id TEXT, provider_thread_id TEXT, status TEXT, completed_at TEXT);
+        CREATE TABLE orchestration_v2_projection_provider_threads
+            (provider_thread_id TEXT, driver TEXT);
+        CREATE TABLE orchestration_v2_projection_subagents
+            (driver TEXT, origin TEXT, child_thread_id TEXT, status TEXT, completed_at TEXT);
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES ('claude-thread', 'claudeAgent');
+        INSERT INTO orchestration_v2_projection_runs VALUES
+            ('root', 'claude-thread', 'running', NULL), ('child', 'claude-thread', 'running', NULL);
+        INSERT INTO orchestration_v2_projection_subagents VALUES
+            ('claudeAgent', 'app_owned', 'child', 'running', NULL),
+            ('claudeAgent', 'provider_native', NULL, 'running', NULL);
+        """
+        try #require(sqlite3_exec(db, schema, nil, nil, nil) == SQLITE_OK)
+        let processes = """
+        10 1 /Applications/T3 Code.app/Contents/MacOS/T3 Code
+        11 10 /bin/claude --output-format stream-json
+        12 10 /bin/claude --output-format stream-json
+        13 10 /bin/claude --output-format stream-json
+        """
+        let count = LiveAgentCount.read(processes: processes, t3PID: 10, database: database) { _ in "/bin/claude" }
+        #expect(count.claude == .init(sessions: 2, subagents: 2))
         #expect(count.partial)
     }
 

@@ -5,4 +5,5 @@ import Observation
 @Observable
 final class PreferencesSelection {
     var tab: PreferencesTab = .general
+    var phonePairingInvitation: AgentMeterBridgePairingInvitation?
 }

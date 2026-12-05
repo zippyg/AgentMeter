@@ -43,6 +43,7 @@ struct PreferencesView: View {
     let managedCodexAccountCoordinator: ManagedCodexAccountCoordinator
     let codexAccountPromotionCoordinator: CodexAccountPromotionCoordinator
     let runProviderLoginFlow: @MainActor (UsageProvider) async -> Void
+    let phoneActionController: @MainActor () -> StatusItemController?
     @Environment(\.colorScheme) private var colorScheme
     @State private var contentWidth: CGFloat = PreferencesTab.general.preferredWidth
     @State private var contentHeight: CGFloat = PreferencesTab.general.preferredHeight
@@ -54,7 +55,8 @@ struct PreferencesView: View {
         selection: PreferencesSelection,
         managedCodexAccountCoordinator: ManagedCodexAccountCoordinator = ManagedCodexAccountCoordinator(),
         codexAccountPromotionCoordinator: CodexAccountPromotionCoordinator? = nil,
-        runProviderLoginFlow: @escaping @MainActor (UsageProvider) async -> Void = { _ in })
+        runProviderLoginFlow: @escaping @MainActor (UsageProvider) async -> Void = { _ in },
+        phoneActionController: @escaping @MainActor () -> StatusItemController? = { nil })
     {
         self.settings = settings
         self.store = store
@@ -67,6 +69,7 @@ struct PreferencesView: View {
                 usageStore: store,
                 managedAccountCoordinator: managedCodexAccountCoordinator)
         self.runProviderLoginFlow = runProviderLoginFlow
+        self.phoneActionController = phoneActionController
     }
 
     var body: some View {
@@ -88,7 +91,7 @@ struct PreferencesView: View {
                 .tabItem { Label(L("tab_display"), systemImage: "eye") }
                 .tag(PreferencesTab.display)
 
-            AdvancedPane(settings: self.settings)
+            AdvancedPane(settings: self.settings, phoneActionController: self.phoneActionController)
                 .tabItem { Label(L("tab_advanced"), systemImage: "slider.horizontal.3") }
                 .tag(PreferencesTab.advanced)
 
@@ -109,6 +112,9 @@ struct PreferencesView: View {
         .background {
             SettingsWindowAppearanceBridge(colorScheme: self.colorScheme)
                 .allowsHitTesting(false)
+        }
+        .sheet(item: self.$selection.phonePairingInvitation) { invitation in
+            AgentMeterPhonePairingSheet(invitation: invitation)
         }
         .onAppear {
             self.updateLayout(for: self.selection.tab, animate: false)

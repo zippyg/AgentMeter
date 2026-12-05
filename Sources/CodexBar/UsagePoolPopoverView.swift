@@ -10,6 +10,7 @@ struct UsagePoolPopoverView: View {
     var maxHeight: CGFloat = 680
     var refresh: () -> Void = {}
     var settings: () -> Void = {}
+    var pairPhone: () -> Void = {}
     var privacyChanged: (Bool) -> Void = { _ in }
     var readLiveAgents: (@Sendable () -> LiveAgentCount?)?
     @State private var didReadLiveAgents = false
@@ -70,6 +71,7 @@ struct UsagePoolPopoverView: View {
             HStack {
                 Button("Settings…", action: self.settings)
                     .help("Settings, Command comma")
+                Button("Pair iPhone", action: self.pairPhone).font(.subheadline)
                 Spacer()
                 Text("Updated \(self.time(self.model.now))").font(.subheadline).foregroundStyle(self.secondaryText)
             }.buttonStyle(.plain).padding(.horizontal, 16).padding(.vertical, 10)

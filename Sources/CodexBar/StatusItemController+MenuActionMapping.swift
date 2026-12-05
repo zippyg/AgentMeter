@@ -28,20 +28,20 @@ extension StatusItemController {
              .resetPhonePairings,
              .exportPhoneSnapshot,
              .revealPhoneSnapshot:
-            (#selector(self.copyPhoneSnapshotPath(_:)), nil)
+            (#selector(self.copyPhoneSnapshotPath), nil)
         }
     }
 
     private func phoneBridgeSelector(for action: MenuDescriptor.MenuAction) -> (Selector, Any?)? {
         switch action {
         case .copyPhoneSnapshotPath:
-            (#selector(self.copyPhoneSnapshotPath(_:)), nil)
+            (#selector(self.copyPhoneSnapshotPath), nil)
         case .copyPhonePairingURL:
-            (#selector(self.copyPhonePairingURL(_:)), nil)
+            (#selector(self.startPhonePairing), nil)
         case .resetPhonePairings:
-            (#selector(self.resetPhonePairings(_:)), nil)
+            (#selector(self.resetPhonePairings), nil)
         case .exportPhoneSnapshot:
-            (#selector(self.exportPhoneSnapshot(_:)), nil)
+            (#selector(self.exportPhoneSnapshot), nil)
         case .revealPhoneSnapshot:
             (#selector(self.revealPhoneSnapshot(_:)), nil)
         default:

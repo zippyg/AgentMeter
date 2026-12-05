@@ -3,7 +3,7 @@ import CryptoKit
 import Foundation
 import Security
 
-struct AgentMeterBridgePairingInvitation: Equatable, Sendable {
+struct AgentMeterBridgePairingInvitation: Equatable, Identifiable, Sendable {
     let serviceName: String
     let serviceType: String
     let sessionID: String
@@ -13,6 +13,8 @@ struct AgentMeterBridgePairingInvitation: Equatable, Sendable {
     let tailscaleHost: String?
     let directPort: UInt16?
     let url: URL
+
+    var id: String { self.sessionID }
 
     var displayCode: String {
         self.code
