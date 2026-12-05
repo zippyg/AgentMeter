@@ -81,6 +81,7 @@ final class AgentMeterSnapshotModel {
     @discardableResult
     func handlePairingURL(_ url: URL) -> Bool {
         if let invitation = AgentMeterBridgePairingInvitation(url: url) {
+            guard !self.isCompletingPairing else { return true }
             self.cancelPendingPairing()
             self.pendingPairingInvitation = invitation
             return true
@@ -103,6 +104,7 @@ final class AgentMeterSnapshotModel {
     }
 
     func selectMac(name: String, endpoint: NWEndpoint) {
+        guard !self.isCompletingPairing else { return }
         self.cancelPendingPairing()
         self.pairingMacName = name
         self.pairingEndpoint = endpoint

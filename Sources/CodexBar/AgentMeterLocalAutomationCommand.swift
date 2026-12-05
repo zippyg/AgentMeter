@@ -101,9 +101,11 @@ enum AgentMeterLocalAutomationCommand {
     }
 
     private static func runTestBridge(snapshot: URL, tailscaleOnly: Bool) -> Int32 {
-        let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        let temp = ProcessInfo.processInfo.environment["TMPDIR"].map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        } ?? FileManager.default.temporaryDirectory
         let snapshot = snapshot.resolvingSymlinksInPath()
-        guard snapshot.deletingLastPathComponent().path.hasPrefix(temp.path + "/"),
+        guard snapshot.deletingLastPathComponent().path.hasPrefix(temp.resolvingSymlinksInPath().path + "/"),
               FileManager.default.isReadableFile(atPath: snapshot.path),
               let defaults = UserDefaults(suiteName: "com.zain.agentmeter.fixture.\(UUID().uuidString)")
         else { return 64 }

@@ -160,11 +160,11 @@ struct AgentMeterBridgePairingCoordinatorTests {
         let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
         let store = InMemoryPairingCredentialStore()
         let wrongCode = invitation.code == "000000" ? "000001" : "000000"
-        for _ in 0..<5 {
+        for index in 1...5 {
             let client = try Self.tryCode(wrongCode, invitation: invitation, coordinator: coordinator)
             #expect(coordinator.finishCodePairing(
                 sessionID: invitation.sessionID, attempt: client.attempt, proof: client.proof,
-                defaults: defaults, store: store) == .failure(.badProof))
+                defaults: defaults, store: store) == .failure(index == 5 ? .tooManyAttempts : .badProof))
             #expect(coordinator.finishCodePairing(
                 sessionID: invitation.sessionID, attempt: client.attempt, proof: client.proof,
                 defaults: defaults, store: store) == .failure(.invalidRequest))

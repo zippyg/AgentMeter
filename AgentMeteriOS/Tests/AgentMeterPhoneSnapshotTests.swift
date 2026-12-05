@@ -62,6 +62,9 @@ final class AgentMeterPhoneSnapshotTests: XCTestCase {
         XCTAssertEqual(endpoint, .hostPort(host: "100.64.12.3", port: 54042))
         XCTAssertEqual(AgentMeterBridgeClient.manualPairingEndpoint("100.64.12.3"),
                        .hostPort(host: "100.64.12.3", port: 60975))
+        XCTAssertEqual(AgentMeterBridgeClient.manualPairingEndpoint("[::1]:54042"),
+                       .hostPort(host: "::1", port: 54042))
+        XCTAssertNil(AgentMeterBridgeClient.manualPairingEndpoint("mac.local:"))
         XCTAssertNil(AgentMeterBridgeClient.manualPairingEndpoint("100.64.12.3:0"))
         XCTAssertNil(AgentMeterBridgeClient.manualPairingEndpoint("100.64.12.3/other"))
     }

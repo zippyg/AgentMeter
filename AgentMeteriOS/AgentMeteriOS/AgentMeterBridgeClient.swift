@@ -395,11 +395,15 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
     static func manualPairingEndpoint(_ address: String) -> NWEndpoint? {
         let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let components = URLComponents(string: "http://\(trimmed)"),
-              let host = components.host, !host.isEmpty,
+              let rawHost = components.host, !rawHost.isEmpty,
+              rawHost.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              !trimmed.hasSuffix(":"),
               components.user == nil, components.password == nil,
               components.path.isEmpty, components.query == nil, components.fragment == nil,
               let port = UInt16(exactly: components.port ?? 60975)
         else { return nil }
+        let host = rawHost.hasPrefix("[") && rawHost.hasSuffix("]")
+            ? String(rawHost.dropFirst().dropLast()) : rawHost
         return Self.endpoint(host: host, port: port)
     }
 

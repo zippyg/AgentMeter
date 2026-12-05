@@ -78,7 +78,8 @@ while IFS= read -r object; do
   [[ "${object}" == */resource_bundle_accessor.swift.o ]] || continue
   accessor="$(dirname "${object}")/DerivedSources/resource_bundle_accessor.swift"
   bundle="$(sed -n 's/.*let resourceBundle = .*appendingPathComponent("\([^"]*\.bundle\)").*/\1/p' "${accessor}")"
-  if [[ -z "${bundle}" || ! -d "${BUILD_DIR}/${bundle}" ]]; then
+  if [[ -z "${bundle}" || ! -d "${BUILD_DIR}/${bundle}" ]] ||
+    ! /usr/bin/grep -Fq 'let preferredBundle = resourceBundle ?? Bundle(path: mainPath)' "${accessor}"; then
     echo "ERROR: Missing packaged resource lookup or bundle for ${accessor}. Run the package build." >&2
     exit 1
   fi

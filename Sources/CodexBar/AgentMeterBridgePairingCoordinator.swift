@@ -282,7 +282,7 @@ final class AgentMeterBridgePairingCoordinator: @unchecked Sendable {
             guard AgentMeterBridgeRequestAuth.constantTimeEquals(proof, expected.agentMeterBase64URLEncodedString())
             else {
                 self.sessions[sessionID] = session
-                return .failure(.badProof)
+                return .failure(session.attempts == self.maxAttempts ? .tooManyAttempts : .badProof)
             }
             self.sessions.removeValue(forKey: sessionID)
             return .success((session, key))
