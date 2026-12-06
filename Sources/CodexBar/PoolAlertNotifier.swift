@@ -86,12 +86,13 @@ final class PoolAlertNotifier {
             soundEnabled: post.level == .timeSensitive, identifier: post.id, interruptionLevel: delivery.0,
             threadIdentifier: post.provider.rawValue, relevanceScore: delivery.1,
             userInfo: ["provider": post.provider.rawValue], attachmentProvider: post.provider,
-            pushKind: post.pushKind, pushBody: post.pushBody, isCurrent: isCurrent)
+            pushKind: post.pushKind, pushBody: post.pushBody, pushEventID: post.isUrgent ? post.id : nil,
+            isCurrent: isCurrent)
     }
 
     private func tracks(_ id: String) -> Bool {
         self.receipts.overflow?.id == id || self.receipts.failureID == id || self.receipts.signInID == id
-            || self.receipts.outages.values.contains { $0.id == id }
+            || self.receipts.outages.values.contains { $0.id == id || $0.advisoryID == id }
     }
 }
 

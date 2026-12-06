@@ -135,12 +135,12 @@ actor AgentMeterPushSender {
 
     func send(
         kind: String, title: String, body: String, sound: Bool = true,
-        defaultsSuite: String? = nil, instant: ContinuousClock.Instant = .now)
+        eventID: String? = nil, defaultsSuite: String? = nil, instant: ContinuousClock.Instant = .now)
         async
     {
         let defaults = defaultsSuite.flatMap(UserDefaults.init(suiteName:)) ?? .standard
         let devices = AgentMeterBridgeRuntimeStore.pushDevices(defaults: defaults)
-        let alert = AlertKey(kind: kind, title: title)
+        let alert = AlertKey(kind: kind, title: eventID ?? title)
         guard !devices.isEmpty,
               self.lastSent[alert].map({ $0.duration(to: instant) >= .seconds(60) }) ?? true,
               let payload = Self.payload(title: title, body: body, sound: sound)
@@ -166,7 +166,7 @@ actor AgentMeterPushSender {
             request.setValue("application/json", forHTTPHeaderField: "content-type")
             request.setValue(Self.topic, forHTTPHeaderField: "apns-topic")
             request.setValue("alert", forHTTPHeaderField: "apns-push-type")
-            request.setValue(kind, forHTTPHeaderField: "apns-collapse-id")
+            request.setValue(eventID ?? kind, forHTTPHeaderField: "apns-collapse-id")
             request.setValue(String(Int(now.timeIntervalSince1970) + 3600), forHTTPHeaderField: "apns-expiration")
             for attempt in 0...1 {
                 guard AgentMeterBridgeRuntimeStore.pushDevices(defaults: defaults)[id] == device else { break }

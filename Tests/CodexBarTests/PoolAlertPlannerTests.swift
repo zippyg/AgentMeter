@@ -139,7 +139,8 @@ struct PoolAlertPlannerTests {
         let unseated = Planner.Login(id: "codex:three", name: "Other", reading: .noSeat, weekly: self.window(15))
         let start = self.evaluate(codex: [first, second, unseated], first: true)
         let id = "codex-use-reset-29934090"
-        #expect(start.posts == [
+        #expect(start.posts.first?.kind == "codex-all-used-up")
+        #expect(Array(start.posts.dropFirst()) == [
             .init(id: id, kind: "codex-use-reset", provider: .codex, title: "Codex out: use a banked reset?",
                   body: "Pro and Plus used up until 13:30 (3h 30m). Plus has 2 resets saved.", level: .timeSensitive),
         ])
@@ -157,17 +158,17 @@ struct PoolAlertPlannerTests {
         second.weekly = self.window(17, reset: self.hours(29))
         second.session = nil
         let recovered = self.evaluate(codex: [first, second], receipts: stored)
-        #expect(recovered.removals == [id])
+        #expect(recovered.removals == ["codex-all-used-up-29934090", id])
         #expect(recovered.posts.isEmpty)
         #expect(recovered.receipts.outages.isEmpty)
         second.weekly = self.window(100, reset: self.hours(29))
         #expect(self.evaluate(codex: [drifted, second], receipts: recovered.receipts).posts.isEmpty)
         drifted.session = self.window(100, reset: self.hours(9))
         let next = self.evaluate(codex: [drifted, second], receipts: recovered.receipts)
-        #expect(next.posts.map(\.kind) == ["codex-use-reset"])
+        #expect(next.posts.map(\.kind) == ["codex-all-used-up", "pool-alerts-paused"])
         let missedRecovery = self.evaluate(codex: [drifted, second], now: self.hours(4), receipts: stored)
-        #expect(missedRecovery.posts.map(\.kind) == ["codex-use-reset"])
-        #expect(missedRecovery.removals == [id])
+        #expect(missedRecovery.posts.map(\.kind) == ["codex-all-used-up", "codex-use-reset"])
+        #expect(missedRecovery.removals == ["codex-all-used-up-29934090", id])
     }
 
     @Test
@@ -240,14 +241,14 @@ struct PoolAlertPlannerTests {
             .init(id: "claude-switch-failed-1796032800", kind: "claude-switch-failed", provider: .claude, title: "Claude switch failed",
                   body: "work-5 is out but the move to Personal failed (\(String(repeating: "x", count: 60))). Switch by hand.",
                   level: .timeSensitive),
-            .init(id: "claude-sign-in-5", kind: "claude-sign-in", provider: .claude, title: "Claude needs sign-in",
+            .init(id: "claude-sign-in-5-1796032800", kind: "claude-sign-in", provider: .claude, title: "Claude needs sign-in",
                   body: "work-5 is the active work login and needs /login.", level: .timeSensitive),
         ])
         #expect(self.evaluate(mode, claude: [work, self.personal], first: true, receipts: start.receipts).posts.isEmpty)
         #expect(self.evaluate(mode, first: true).posts.isEmpty)
         #expect(self.evaluate(mode, claude: [work, self.personal], first: true).posts.map(\.title) == ["Claude needs sign-in"])
         let signedIn = self.evaluate(mode, receipts: start.receipts)
-        #expect(signedIn.removals == ["claude-sign-in-5"])
+        #expect(signedIn.removals == ["claude-sign-in-5-1796032800"])
         let switched = self.evaluate(
             self.mode(self.switched(at: 60), failure: failure, active: 1),
             now: self.now.addingTimeInterval(60), receipts: signedIn.receipts)
@@ -268,42 +269,73 @@ struct PoolAlertPlannerTests {
     }
 
     @Test
-    func capIsSharedAcrossProvidersAndResetsAtLocalMidnight() {
-        let codex = Planner.Login(
-            id: "codex:one", name: "Pro", weekly: self.window(50),
-            resets: (1...10).map { .init(id: "credit-\($0)", expiresAt: self.hours(20)) })
-        let mode = self.mode(self.switched())
-        let start = self.evaluate(mode, codex: [codex])
-        #expect(start.posts.count == 9)
-        #expect(start.receipts.dailyCount == 8)
-        #expect(start.posts.last?.title == "AgentMeter paused alerts for today")
-        #expect(start.posts.last?.body == "Too many changes today. Open AgentMeter to see the latest.")
-        #expect(start.posts.last?.level == .passive)
-        #expect(self.evaluate(mode, codex: [codex], now: self.hours(1), receipts: start.receipts).posts.isEmpty)
-        let tomorrow = self.evaluate(codex: [codex], now: self.hours(15), receipts: start.receipts)
-        #expect(tomorrow.posts.count == 3)
-        #expect(tomorrow.receipts.dailyCount == 3)
+    func advisoryCeilingResetsAtLondonMidnightAndCriticalAlertsBypassIt() {
+        let codex = (1...41).map { index in
+            Planner.Login(id: "codex:\(index)", name: "Pro", weekly: self.window(50),
+                          resets: [.init(id: "credit-\(index)", expiresAt: self.hours(16))])
+        }
+        let eight = self.evaluate(codex: Array(codex.prefix(8)))
+        #expect(eight.posts.count == 8)
+        let switched = self.evaluate(self.mode(self.switched()), receipts: eight.receipts)
+        #expect(switched.posts.map(\.pushKind) == ["claude-switch"])
+        #expect(switched.receipts.dailyCount == 8)
+
+        let forty = self.evaluate(codex: Array(codex.prefix(40)), receipts: switched.receipts)
+        #expect(forty.receipts.dailyCount == 40)
+        #expect(forty.posts.count == 32)
+        let held = self.evaluate(codex: codex, receipts: forty.receipts)
+        #expect(held.posts.map(\.kind) == ["pool-alerts-paused"])
+        #expect(self.evaluate(codex: codex, receipts: held.receipts).posts.isEmpty)
+
+        var work = self.work
+        work.reading = .signInNeeded
+        let event = self.switched("return-to-work", at: 100, from: 1, to: 5)
+        let failure = Mode.Failure(at: event.at + 1, decision: "work-handoff", from: 5, to: 2, errors: [])
+        let dry = Planner.Login(id: "codex:dry", name: "Pro", weekly: self.window(100, reset: self.hours(4)),
+                                resets: [.init(id: "banked", expiresAt: nil)])
+        let critical = self.evaluate(self.mode(event, failure: failure), claude: [work, self.personal], codex: [dry],
+                                     now: self.now.addingTimeInterval(101), receipts: held.receipts)
+        #expect(critical.posts.map(\.pushKind) == [
+            "claude-switch", "claude-switch-failed", "claude-sign-in", "codex-all-used-up",
+        ])
+        #expect(critical.receipts.dailyCount == 40)
+
+        let tomorrow = self.evaluate(codex: codex, now: self.hours(14), receipts: critical.receipts)
+        #expect(tomorrow.posts.map(\.kind) == ["codex-reset-expiry"])
+        #expect(tomorrow.receipts.dailyCount == 1)
     }
 
     @Test
-    func thirdSwitchWarnsOnceAndFurtherSwitchesAreSuppressed() {
+    func repeatedAdvisoriesForOneLoginAreHeldForAnHour() {
+        let codex = Planner.Login(
+            id: "codex:one", name: "Pro", weekly: self.window(50),
+            resets: (1...3).map { .init(id: "credit-\($0)", expiresAt: self.hours(4)) })
+        let first = self.evaluate(codex: [codex])
+        #expect(first.posts.map(\.kind) == ["codex-reset-expiry"])
+        let early = self.evaluate(codex: [codex], now: self.hours(0.9), receipts: first.receipts)
+        #expect(early.posts.isEmpty)
+        let later = self.evaluate(codex: [codex], now: self.hours(1), receipts: early.receipts)
+        #expect(later.posts.map(\.kind) == ["codex-reset-expiry"])
+    }
+
+    @Test
+    func switchFloodPostsOncePerTransitionPerHour() {
         let first = self.evaluate(self.mode(self.switched()))
-        let second = self.evaluate(
-            self.mode(self.switched("return-to-work", at: 300, from: 1, to: 5)),
-            now: self.now.addingTimeInterval(300), receipts: first.receipts)
-        let third = self.evaluate(self.mode(self.switched(at: 600)), now: self.now.addingTimeInterval(600),
-                                  receipts: second.receipts)
-        #expect(third.posts == [
-            .init(id: "claude-flapping-1796033400", kind: "claude-flapping", provider: .claude, title: "Claude switcher is flapping",
-                  body: "3 switches in 30 minutes. Check the Claude tab.", level: .passive),
-        ])
-        let fourth = self.evaluate(
-            self.mode(self.switched("return-to-work", at: 900, from: 1, to: 5)),
-            now: self.now.addingTimeInterval(900), receipts: third.receipts)
-        #expect(fourth.posts.isEmpty)
-        let later = self.evaluate(self.mode(self.switched(at: 2500)), now: self.now.addingTimeInterval(2500),
-                                  receipts: fourth.receipts)
-        #expect(later.posts.first?.title == "Claude moved to Personal")
+        var receipts = first.receipts
+        for offset in [10.0, 20, 30, 300, 900] {
+            let repeatSwitch = self.evaluate(self.mode(self.switched(at: offset)),
+                                             now: self.now.addingTimeInterval(offset), receipts: receipts)
+            #expect(repeatSwitch.posts.isEmpty)
+            receipts = repeatSwitch.receipts
+        }
+        let different = self.evaluate(
+            self.mode(self.switched("work-handoff", at: 901, from: 2, to: 1)),
+            now: self.now.addingTimeInterval(901), receipts: receipts)
+        #expect(different.posts.map(\.kind) == ["claude-switch"])
+        let later = self.evaluate(self.mode(self.switched(at: 3600)), now: self.hours(1), receipts: different.receipts)
+        #expect(later.posts.map(\.kind) == ["claude-switch"])
+        #expect(later.receipts.dailyCount == 0)
+        #expect(later.receipts.recentPosts?.count == 2)
     }
 
     @Test
@@ -439,8 +471,8 @@ struct PoolAlertPlannerTests {
         #expect(other.posts.map(\.id) == ["claude-weekly-spent-3-1796551200"])
 
         var capped = restored
-        capped.dailyCount = 8
-        #expect(self.evaluate(mode, claude: self.seatLogins, receipts: capped).posts.isEmpty)
+        capped.dailyCount = 40
+        #expect(self.evaluate(mode, claude: self.seatLogins, receipts: capped).posts.map(\.kind) == ["pool-alerts-paused"])
         #expect(self.evaluate(mode, claude: self.seatLogins, enabled: false).posts.isEmpty)
 
         let next = self.hours(9 * 24).timeIntervalSince1970

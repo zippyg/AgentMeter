@@ -77,7 +77,8 @@ struct AgentMeterDashboardView: View {
         let insights = AgentMeterPhoneInsights(snapshot: self.snapshot, referenceDate: referenceDate)
         return NavigationStack {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                // Live cards can change height above the viewport. Measure the small dashboard in one pass.
+                VStack(alignment: .leading, spacing: 14) {
                     AgentMeterSyncHeader(model: self.model)
                     self.pairingControls
                     self.liveDetails(referenceDate: referenceDate)
@@ -682,38 +683,32 @@ private struct CompactQuotaRow: View {
 private struct DailyUsageChart: View {
     let provider: AgentMeterPhoneProvider
 
-    private var model: AgentMeterDailyUsageChartModel {
-        AgentMeterDailyUsageChartModel(dailyUsage: self.provider.dailyUsage)
-    }
-
     var body: some View {
-        if self.model.hasData {
+        let model = AgentMeterDailyUsageChartModel(dailyUsage: self.provider.dailyUsage)
+        if model.hasData {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("Daily tokens")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text(AgentMeterFormat.compactNumber(self.model.totalTokens))
+                    Text(AgentMeterFormat.compactNumber(model.totalTokens))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                GeometryReader { proxy in
-                    let chartHeight = max(1, proxy.size.height - 16)
-                    HStack(alignment: .bottom, spacing: 6) {
-                        ForEach(self.model.points) { point in
-                            VStack(spacing: 4) {
-                                Spacer(minLength: 0)
-                                RoundedRectangle(cornerRadius: 3)
-                                    .fill(Color.accentColor.opacity(0.25 + (0.6 * point.normalizedHeight)))
-                                    .frame(height: max(3, chartHeight * point.normalizedHeight))
-                                Text(point.shortLabel)
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                            }
-                            .frame(maxWidth: .infinity)
+                HStack(alignment: .bottom, spacing: 6) {
+                    ForEach(model.points) { point in
+                        VStack(spacing: 4) {
+                            Spacer(minLength: 0)
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(Color.accentColor.opacity(0.25 + (0.6 * point.normalizedHeight)))
+                                .frame(height: max(3, 48 * point.normalizedHeight))
+                            Text(point.shortLabel)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         }
+                        .frame(maxWidth: .infinity)
                     }
                 }
                 .frame(height: 64)

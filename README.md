@@ -160,9 +160,9 @@ directly, add the flag yourself.
 5. On the iPhone, tap **Pair with Mac**, choose the Mac, and enter the six-digit code. The code expires after five minutes or five attempts.
 6. If the Mac does not appear, use the address and port shown on the Mac. The Mac also offers a link and QR code for opening the pairing form.
 
-The phone stores a per-device token in the iOS Keychain and tries Bonjour and the Mac's LAN address first. macOS may ask for Local Network access on first use.
+The phone stores a per-device token in the iOS Keychain. Bonjour finds Macs on the local network during pairing. macOS may ask for Local Network access on first use.
 
-For access away from home, connect the Mac and iPhone to the same Tailscale tailnet before pairing. Pair again if your existing pairing predates Tailscale support or the Mac's Tailscale address changes. The app shows which connection it is using.
+For access away from home, connect the two devices to the same Tailscale tailnet. If the original pairing omitted the Mac's Tailscale address, open the paired app once while it can still reach the Mac on the local network. The phone saves the Tailscale address from that live connection and tries it first on cellular. The app shows which connection it is using.
 
 ## Phone alerts and TestFlight
 

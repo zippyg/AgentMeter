@@ -18,20 +18,31 @@ final class AgentMeterSnapshotModel {
 
     private let fileURL: URL
     private let loadPairing: () -> AgentMeterBridgePairing?
+    typealias SnapshotFetch = (AgentMeterBridgePairing, AgentMeterBridgeRoute?, Bool) async throws
+        -> (AgentMeterPhoneSnapshot, AgentMeterBridgeRoute, NWEndpoint, String?)
+
     private let bridgeClient = AgentMeterBridgeClient()
+    private let fetchSnapshot: SnapshotFetch
+    private var pathMonitor: NWPathMonitor?
+    private var prefersTailscale = false
     private var bridgeTask: Task<Void, Never>?
     private(set) var isForeground = false
     private var lastWidgetReloadAt: Date?
 
     init(
         fileURL: URL = AgentMeterPhoneSnapshotStore.defaultURL(),
-        loadPairing: @escaping () -> AgentMeterBridgePairing? = { AgentMeterBridgePairingStore.load() })
+        loadPairing: @escaping () -> AgentMeterBridgePairing? = { AgentMeterBridgePairingStore.load() },
+        fetchSnapshot: SnapshotFetch? = nil)
     {
         #if targetEnvironment(simulator)
         AgentMeterSimulatorPairingBootstrap.applyIfPresent()
         #endif
         self.fileURL = fileURL
         self.loadPairing = loadPairing
+        let client = self.bridgeClient
+        self.fetchSnapshot = fetchSnapshot ?? { pairing, route, prefersTailscale in
+            try await client.fetchSnapshot(pairing: pairing, lastRoute: route, prefersTailscale: prefersTailscale)
+        }
         let result = AgentMeterPhoneSnapshotStore.loadOrSample(fileURL: fileURL)
         self.snapshot = result.snapshot
         self.sourceMessage = Self.message(for: result.source)
@@ -40,14 +51,38 @@ final class AgentMeterSnapshotModel {
             : "Mac bridge paired"
     }
 
-    func setForeground(_ isForeground: Bool) {
+    func setForeground(_ isForeground: Bool, makePathMonitor: () -> NWPathMonitor? = { NWPathMonitor() }) {
         guard self.isForeground != isForeground else { return }
         self.isForeground = isForeground
         if isForeground {
-            self.refreshFromBridgeOrCache()
+            guard let monitor = makePathMonitor() else { return }
+            self.pathMonitor = monitor
+            monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+                let reachable = path.status == .satisfied
+                let cellular = path.usesInterfaceType(.cellular)
+                Task { @MainActor in
+                    guard let self, let monitor, self.pathMonitor === monitor else { return }
+                    self.networkPathChanged(reachable: reachable, cellular: cellular)
+                }
+            }
+            monitor.start(queue: .global(qos: .utility))
+        } else {
+            self.pathMonitor?.cancel()
+            self.pathMonitor = nil
+            self.bridgeTask?.cancel()
+            self.bridgeTask = nil
+        }
+    }
+
+    func networkPathChanged(reachable: Bool, cellular: Bool) {
+        guard self.isForeground else { return }
+        self.prefersTailscale = cellular
+        if reachable {
+            self.restartBridgeSync()
         } else {
             self.bridgeTask?.cancel()
             self.bridgeTask = nil
+            if self.loadPairing() != nil { self.bridgeMessage = "Bridge connection failed" }
         }
     }
 
@@ -64,7 +99,7 @@ final class AgentMeterSnapshotModel {
     private func restartBridgeSync() {
         guard self.isForeground else { return }
         self.bridgeTask?.cancel()
-        guard let pairing = self.loadPairing() else {
+        guard var pairing = self.loadPairing() else {
             self.bridgeTask = nil
             self.bridgeMessage = "Mac bridge not paired"
             return
@@ -72,7 +107,7 @@ final class AgentMeterSnapshotModel {
         AgentMeterPhonePushRegistration.requestPermission()
         self.bridgeTask = Task { [weak self] in
             while !Task.isCancelled {
-                guard let delay = await self?.syncFromBridge(pairing: pairing) else { return }
+                guard let delay = await self?.syncFromBridge(pairing: &pairing) else { return }
                 try? await Task.sleep(for: delay)
             }
         }
@@ -169,11 +204,15 @@ final class AgentMeterSnapshotModel {
         }
     }
 
-    private func syncFromBridge(pairing: AgentMeterBridgePairing) async -> Duration {
+    private func syncFromBridge(pairing: inout AgentMeterBridgePairing) async -> Duration {
         do {
-            let (snapshot, route, endpoint) = try await self.bridgeClient.fetchSnapshot(
-                pairing: pairing, lastRoute: AgentMeterBridgePairingStore.lastRoute())
+            let (snapshot, route, endpoint, tailscaleHost) = try await self.fetchSnapshot(
+                pairing, AgentMeterBridgePairingStore.lastRoute(), self.prefersTailscale)
             try Task.checkCancellation()
+            if let tailscaleHost, tailscaleHost != pairing.tailscaleHost {
+                AgentMeterBridgePairingStore.rememberTailscaleHost(tailscaleHost)
+                pairing.tailscaleHost = tailscaleHost
+            }
             if snapshot != self.snapshot {
                 try AgentMeterPhoneSnapshotStore.save(snapshot, fileURL: self.fileURL)
                 self.snapshot = snapshot
@@ -208,7 +247,8 @@ final class AgentMeterSnapshotModel {
                 self.bridgeMessage = Self.bridgeMessage(for: error)
             }
         }
-        return self.bridgeStatus.pollDelay
+        // A split tunnel can appear without changing the default path reported by NWPathMonitor.
+        return pairing.tailscaleHost == nil ? self.bridgeStatus.pollDelay : .seconds(5)
     }
 
     private static func message(for source: AgentMeterPhoneSnapshotSource) -> String {

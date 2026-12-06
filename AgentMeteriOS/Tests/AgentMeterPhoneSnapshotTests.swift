@@ -877,7 +877,7 @@ extension AgentMeterPhoneSnapshotTests {
 }
 
 extension AgentMeterPhoneSnapshotTests {
-    func testBridgeTriesRememberedTailscaleBeforeBonjourAndLAN() async throws {
+    func testBridgeTriesRememberedTailscaleBeforeLANAndBonjour() async throws {
         let bonjour = NWEndpoint.service(name: "Test", type: "_agentmeter._tcp", domain: "local.", interface: nil)
         let lan = NWEndpoint.hostPort(host: "192.0.2.10", port: 54042)
         let tailscale = NWEndpoint.hostPort(host: "100.64.12.3", port: 54042)
@@ -886,7 +886,7 @@ extension AgentMeterPhoneSnapshotTests {
             let (endpoint, route) = try await AgentMeterBridgeClient.withReachableRoute(
                 lan: lan, tailscale: tailscale, lastRoute: .tailscale,
                 discover: {
-                    XCTAssertEqual(attempts, [tailscale])
+                    XCTFail("A working direct route should skip discovery")
                     return bonjour
                 },
                 request: { endpoint, _ in
@@ -896,15 +896,15 @@ extension AgentMeterPhoneSnapshotTests {
                 })
             XCTAssertEqual(endpoint, working)
             XCTAssertEqual(route, working == tailscale ? .tailscale : .home)
-            XCTAssertEqual(attempts, working == tailscale ? [tailscale] : [tailscale, bonjour, lan])
+            XCTAssertEqual(attempts, working == tailscale ? [tailscale] : [tailscale, lan])
         }
     }
 
-    func testBridgeFallsBackFromBonjourToLANToTailscale() async throws {
+    func testBridgeFallsBackFromLANToTailscaleBeforeBonjour() async throws {
         let bonjour = NWEndpoint.service(name: "Test", type: "_agentmeter._tcp", domain: "local.", interface: nil)
         let lan = NWEndpoint.hostPort(host: "192.0.2.10", port: 54042)
         let tailscale = NWEndpoint.hostPort(host: "100.64.12.3", port: 54042)
-        let order = [bonjour, lan, tailscale]
+        let order = [lan, tailscale, bonjour]
         for working in order {
             var attempts: [NWEndpoint] = []
             let (endpoint, route) = try await AgentMeterBridgeClient.withReachableRoute(
@@ -918,6 +918,51 @@ extension AgentMeterPhoneSnapshotTests {
             XCTAssertEqual(route, working == tailscale ? .tailscale : .home)
             XCTAssertEqual(attempts, Array(order.prefix(through: try XCTUnwrap(order.firstIndex(of: working)))))
         }
+    }
+
+    func testCellularBridgePrefersTailscaleEvenWhenHomeWasLast() async throws {
+        let lan = NWEndpoint.hostPort(host: "192.0.2.10", port: 54042)
+        let tailscale = NWEndpoint.hostPort(host: "100.64.12.3", port: 54042)
+        let (endpoint, route) = try await AgentMeterBridgeClient.withReachableRoute(
+            lan: lan, tailscale: tailscale, lastRoute: .home, prefersTailscale: true,
+            discover: {
+                XCTFail("Cellular reconnection must skip Bonjour")
+                throw AgentMeterBridgeError.discoveryTimedOut
+            },
+            request: { endpoint, _ in
+                XCTAssertEqual(endpoint, tailscale)
+                return endpoint
+            })
+        XCTAssertEqual(endpoint, tailscale)
+        XCTAssertEqual(route, .tailscale)
+    }
+
+    @MainActor
+    func testUsablePathRetriesFailedSyncWithoutWaitingForBackoff() async throws {
+        let pairing = try XCTUnwrap(AgentMeterBridgePairing(
+            serviceName: "Test", token: String(repeating: "x", count: 32), tailscaleHost: "100.64.12.3",
+            directPort: 54042))
+        let first = XCTestExpectation(description: "Initial failed sync")
+        let second = XCTestExpectation(description: "Retry after the path becomes usable")
+        var attempts: [Bool] = []
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = AgentMeterSnapshotModel(fileURL: fileURL, loadPairing: { pairing }, fetchSnapshot: { _, _, prefersTailscale in
+            attempts.append(prefersTailscale)
+            (attempts.count == 1 ? first : second).fulfill()
+            throw AgentMeterBridgeError.connectionFailed
+        })
+        model.setForeground(true, makePathMonitor: { nil })
+        defer { model.setForeground(false) }
+        model.networkPathChanged(reachable: true, cellular: false)
+        let firstResult = await XCTWaiter.fulfillment(of: [first], timeout: 2)
+        XCTAssertEqual(firstResult, .completed)
+        XCTAssertEqual(model.bridgeStatus.failures, 1)
+        model.networkPathChanged(reachable: false, cellular: true)
+        model.networkPathChanged(reachable: true, cellular: true)
+        let secondResult = await XCTWaiter.fulfillment(of: [second], timeout: 2)
+        XCTAssertEqual(secondResult, .completed)
+        XCTAssertEqual(attempts, [false, true])
+        XCTAssertEqual(model.bridgeStatus.failures, 2)
     }
 
     func testBridgeReportsUnreachableAndPreservesAuthorizationFailure() async {
@@ -936,7 +981,7 @@ extension AgentMeterPhoneSnapshotTests {
             } catch {
                 let authorizationFailed = failure == .unauthorized
                 XCTAssertEqual(error as? AgentMeterBridgeError, authorizationFailed ? .unauthorized : .unreachable)
-                XCTAssertEqual(attempts, authorizationFailed ? [lan] : [lan, tailscale])
+                XCTAssertEqual(attempts, [lan, tailscale])
             }
         }
     }

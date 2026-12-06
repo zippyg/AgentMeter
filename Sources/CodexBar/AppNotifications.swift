@@ -44,9 +44,18 @@ final class AppNotifications {
         attachmentProvider: UsageProvider? = nil,
         pushKind: String? = nil,
         pushBody: String? = nil,
+        pushEventID: String? = nil,
         isCurrent: @escaping @MainActor () -> Bool = { true })
     {
         guard !Self.isRunningUnderTests else { return }
+        #if canImport(CryptoKit)
+        if let pushEventID {
+            Task {
+                await Self.sendPush(
+                    kind: pushKind, title: title, body: body, pushBody: pushBody, sound: soundEnabled, eventID: pushEventID)
+            }
+        }
+        #endif
         let center = self.centerProvider()
         let logger = self.logger
 
@@ -89,9 +98,11 @@ final class AppNotifications {
                 }
                 if isCurrent() {
                     #if canImport(CryptoKit)
-                    Task {
-                        await Self.sendPush(
-                            kind: pushKind, title: title, body: body, pushBody: pushBody, sound: soundEnabled)
+                    if pushEventID == nil {
+                        Task {
+                            await Self.sendPush(
+                                kind: pushKind, title: title, body: body, pushBody: pushBody, sound: soundEnabled)
+                        }
                     }
                     #endif
                 } else if let identifier {
@@ -107,10 +118,10 @@ final class AppNotifications {
     #if canImport(CryptoKit)
     static func sendPush(
         kind: String?, title: String, body: String, pushBody: String? = nil, sound: Bool,
-        sender: AgentMeterPushSender = .shared, defaultsSuite: String? = nil) async
+        eventID: String? = nil, sender: AgentMeterPushSender = .shared, defaultsSuite: String? = nil) async
     {
         guard let kind else { return }
-        await sender.send(kind: kind, title: title, body: pushBody ?? body, sound: sound, defaultsSuite: defaultsSuite)
+        await sender.send(kind: kind, title: title, body: pushBody ?? body, sound: sound, eventID: eventID, defaultsSuite: defaultsSuite)
     }
     #endif
 
