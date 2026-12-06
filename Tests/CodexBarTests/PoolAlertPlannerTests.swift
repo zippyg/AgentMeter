@@ -311,7 +311,7 @@ struct PoolAlertPlannerTests {
             id: "codex:one", name: "Pro", weekly: self.window(50),
             resets: (1...3).map { .init(id: "credit-\($0)", expiresAt: self.hours(4)) })
         let first = self.evaluate(codex: [codex])
-        #expect(first.posts.map(\.kind) == ["codex-reset-expiry", "pool-alerts-paused"])
+        #expect(first.posts.map(\.kind) == ["codex-reset-expiry"])
         let early = self.evaluate(codex: [codex], now: self.hours(0.9), receipts: first.receipts)
         #expect(early.posts.isEmpty)
         let later = self.evaluate(codex: [codex], now: self.hours(1), receipts: early.receipts)

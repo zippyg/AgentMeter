@@ -405,7 +405,8 @@ struct PoolAlertPlanner {
         if post.isUrgent {
             guard !repeated else { return false }
         } else {
-            guard !repeated, plan.receipts.dailyCount < 40 else {
+            guard !repeated else { return false }
+            guard plan.receipts.dailyCount < 40 else {
                 if plan.receipts.advisoryPaused != true {
                     plan.receipts.advisoryPaused = true
                     let day = plan.receipts.day ?? self.now
