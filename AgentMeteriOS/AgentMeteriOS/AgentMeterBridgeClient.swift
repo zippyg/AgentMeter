@@ -11,7 +11,7 @@ struct AgentMeterBridgePairing: Equatable {
     let token: String
     let deviceID: String?
     let directHost: String?
-    let tailscaleHost: String?
+    var tailscaleHost: String?
     let directPort: UInt16?
 
     init?(
@@ -198,6 +198,10 @@ enum AgentMeterBridgePairingStore {
         defaults.removeObject(forKey: Self.lastRouteKey)
     }
 
+    static func rememberTailscaleHost(_ host: String, defaults: UserDefaults = .standard) {
+        defaults.set(host, forKey: Self.tailscaleHostKey)
+    }
+
     static func lastRoute(defaults: UserDefaults = .standard) -> AgentMeterBridgeRoute? {
         defaults.string(forKey: Self.lastRouteKey).flatMap(AgentMeterBridgeRoute.init(rawValue:))
     }
@@ -336,24 +340,28 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
     func fetchSnapshot(
         pairing: AgentMeterBridgePairing,
         lastRoute: AgentMeterBridgeRoute?,
+        prefersTailscale: Bool,
         timeout: TimeInterval = 8)
-        async throws -> (snapshot: AgentMeterPhoneSnapshot, route: AgentMeterBridgeRoute, endpoint: NWEndpoint)
+        async throws -> (snapshot: AgentMeterPhoneSnapshot, route: AgentMeterBridgeRoute, endpoint: NWEndpoint,
+                         tailscaleHost: String?)
     {
-        let homeTimeout = pairing.tailscaleHost == nil ? timeout : min(timeout, lastRoute == .tailscale ? 1 : 2)
-        let ((snapshot, endpoint), route) = try await Self.withReachableRoute(
+        let tailscale = Self.endpoint(host: pairing.tailscaleHost, port: pairing.directPort)
+        let homeTimeout = tailscale == nil ? timeout : min(timeout, 1.25)
+        let ((snapshot, endpoint, tailscaleHost), route) = try await Self.withReachableRoute(
             lan: Self.endpoint(host: pairing.directHost, port: pairing.directPort),
-            tailscale: Self.endpoint(host: pairing.tailscaleHost, port: pairing.directPort),
+            tailscale: tailscale,
             lastRoute: lastRoute,
+            prefersTailscale: prefersTailscale,
             discover: {
                 try await self.discoverEndpoint(
                     serviceName: pairing.serviceName, serviceType: pairing.serviceType, timeout: homeTimeout)
             },
             request: { endpoint, route in
-                let data = try await self.fetchSnapshotData(
-                    endpoint: endpoint, pairing: pairing, timeout: route == .home ? homeTimeout : timeout)
-                return (try self.decodeSnapshotData(data), endpoint)
+                let response = try await self.fetchSnapshotResponse(
+                    endpoint: endpoint, pairing: pairing, timeout: route == .home ? homeTimeout : min(timeout, 3))
+                return (try self.decodeSnapshotData(response.body), endpoint, response.tailscaleHost)
             })
-        return (snapshot, route, endpoint)
+        return (snapshot, route, endpoint, tailscaleHost)
     }
 
     func registerPushToken(
@@ -497,6 +505,7 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
         lan: NWEndpoint?,
         tailscale: NWEndpoint?,
         lastRoute: AgentMeterBridgeRoute? = nil,
+        prefersTailscale: Bool = false,
         discover: () async throws -> NWEndpoint,
         request: (NWEndpoint, AgentMeterBridgeRoute) async throws -> Value)
         async throws -> (Value, AgentMeterBridgeRoute)
@@ -511,8 +520,10 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
                 switch error {
                 case AgentMeterBridgeError.connectionFailed:
                     break
-                case AgentMeterBridgeError.badResponse:
+                case AgentMeterBridgeError.unauthorized:
                     responseError = error
+                case AgentMeterBridgeError.badResponse:
+                    if responseError == nil { responseError = error }
                 default:
                     throw error
                 }
@@ -521,24 +532,27 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
         }
 
         try Task.checkCancellation()
-        if lastRoute == .tailscale, let tailscale, let value = try await attempt(tailscale, route: .tailscale) {
+        let tailscaleFirst = prefersTailscale || lastRoute == .tailscale
+        if tailscaleFirst, let tailscale, let value = try await attempt(tailscale, route: .tailscale) {
             return (value, .tailscale)
         }
-        let bonjour: NWEndpoint?
-        do {
-            bonjour = try await discover()
-        } catch {
-            try Task.checkCancellation()
-            bonjour = nil
-        }
-        if let bonjour, let value = try await attempt(bonjour, route: .home) {
+        if let lan, let value = try await attempt(lan, route: .home) {
             return (value, .home)
         }
-        if let lan, lan != bonjour, let value = try await attempt(lan, route: .home) {
-            return (value, .home)
-        }
-        if lastRoute != .tailscale, let tailscale, let value = try await attempt(tailscale, route: .tailscale) {
+        if !tailscaleFirst, let tailscale, let value = try await attempt(tailscale, route: .tailscale) {
             return (value, .tailscale)
+        }
+        if !prefersTailscale {
+            let bonjour: NWEndpoint?
+            do {
+                bonjour = try await discover()
+            } catch {
+                try Task.checkCancellation()
+                bonjour = nil
+            }
+            if let bonjour, bonjour != lan, let value = try await attempt(bonjour, route: .home) {
+                return (value, .home)
+            }
         }
         throw responseError ?? AgentMeterBridgeError.unreachable
     }
@@ -587,8 +601,8 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
         }
     }
 
-    private func fetchSnapshotData(endpoint: NWEndpoint, pairing: AgentMeterBridgePairing, timeout: TimeInterval)
-        async throws -> Data
+    private func fetchSnapshotResponse(endpoint: NWEndpoint, pairing: AgentMeterBridgePairing, timeout: TimeInterval)
+        async throws -> AgentMeterBridgeResponse
     {
         let headers = AgentMeterBridgeRequestSigner.headers(
             method: "GET",
@@ -599,7 +613,7 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
             nonce: headers.nonce,
             signature: headers.signature,
             deviceID: pairing.deviceID)
-        return try await self.fetchData(endpoint: endpoint, request: request, timeout: timeout)
+        return try await self.fetchResponse(endpoint: endpoint, request: request, timeout: timeout)
     }
 
     private func completePairing(
@@ -681,6 +695,12 @@ final class AgentMeterBridgeClient: @unchecked Sendable {
     }
 
     private func fetchData(endpoint: NWEndpoint, request: String, timeout: TimeInterval) async throws -> Data {
+        try await self.fetchResponse(endpoint: endpoint, request: request, timeout: timeout).body
+    }
+
+    private func fetchResponse(endpoint: NWEndpoint, request: String, timeout: TimeInterval)
+        async throws -> AgentMeterBridgeResponse
+    {
         let connection = NWConnection(to: endpoint, using: .tcp)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
@@ -818,10 +838,10 @@ private final class AgentMeterBridgeConnectionBox: @unchecked Sendable {
     var timeout: DispatchWorkItem?
     private let lock = NSLock()
     private var buffer = Data()
-    private var continuation: CheckedContinuation<Data, Error>?
+    private var continuation: CheckedContinuation<AgentMeterBridgeResponse, Error>?
     private let isPairing: Bool
 
-    init(continuation: CheckedContinuation<Data, Error>, isPairing: Bool) {
+    init(continuation: CheckedContinuation<AgentMeterBridgeResponse, Error>, isPairing: Bool) {
         self.continuation = continuation
         self.isPairing = isPairing
     }
@@ -833,8 +853,8 @@ private final class AgentMeterBridgeConnectionBox: @unchecked Sendable {
             }
             if let response = Self.responsePayloadIfComplete(self.buffer, isPairing: self.isPairing) {
                 switch response {
-                case let .body(body):
-                    self.succeed(body)
+                case let .response(response):
+                    self.complete { $0.resume(returning: response) }
                 case let .error(error):
                     self.fail(error)
                 }
@@ -848,19 +868,13 @@ private final class AgentMeterBridgeConnectionBox: @unchecked Sendable {
         }
     }
 
-    func succeed(_ data: Data) {
-        self.complete {
-            $0.resume(returning: data)
-        }
-    }
-
     func fail(_ error: AgentMeterBridgeError) {
         self.complete {
             $0.resume(throwing: error)
         }
     }
 
-    private func complete(_ resume: (CheckedContinuation<Data, Error>) -> Void) {
+    private func complete(_ resume: (CheckedContinuation<AgentMeterBridgeResponse, Error>) -> Void) {
         self.lock.lock()
         let continuation = self.continuation
         self.continuation = nil
@@ -900,7 +914,15 @@ private final class AgentMeterBridgeConnectionBox: @unchecked Sendable {
             return nil
         }
         if status == 200 {
-            return .body(data[bodyStart..<(bodyStart + contentLength)])
+            let host = lines.lazy.compactMap { line -> String? in
+                let parts = line.split(separator: ":", maxSplits: 1)
+                guard parts.count == 2, parts[0].lowercased() == "x-agentmeter-tailscale-host" else { return nil }
+                let value = parts[1].trimmingCharacters(in: .whitespaces)
+                guard let address = IPv4Address(value), (64...127).contains(address.rawValue[1]),
+                      address.rawValue[0] == 100 else { return nil }
+                return value
+            }.first
+            return .response(.init(body: data[bodyStart..<(bodyStart + contentLength)], tailscaleHost: host))
         }
         if status == 401 {
             return .error(.unauthorized)
@@ -910,8 +932,13 @@ private final class AgentMeterBridgeConnectionBox: @unchecked Sendable {
     }
 }
 
+private struct AgentMeterBridgeResponse: Sendable {
+    let body: Data
+    let tailscaleHost: String?
+}
+
 private enum AgentMeterBridgeHTTPPayload {
-    case body(Data)
+    case response(AgentMeterBridgeResponse)
     case error(AgentMeterBridgeError)
 }
 

@@ -110,7 +110,7 @@ struct AgentMeterPushTests {
     }
 
     @Test @MainActor
-    func phoneDeliveryRequiresOptInAndUsesFixedSwitchFailureCopy() async throws {
+    func phoneDeliveryIncludesSignInAndUsesFixedSwitchFailureCopy() async throws {
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -132,12 +132,12 @@ struct AgentMeterPushTests {
         for post in [signIn, failure] {
             await AppNotifications.sendPush(
                 kind: post.pushKind, title: post.title, body: post.body, pushBody: post.pushBody, sound: true,
-                sender: sender, defaultsSuite: suite)
+                eventID: post.id, sender: sender, defaultsSuite: suite)
         }
         let requests = await recorder.requests
-        try #require(requests.count == 1)
-        #expect(requests[0].value(forHTTPHeaderField: "apns-collapse-id") == "claude-switch-failed")
-        let payload = try #require(requests[0].httpBody)
+        try #require(requests.count == 2)
+        #expect(requests.compactMap { $0.value(forHTTPHeaderField: "apns-collapse-id") } == ["sign-in", "failure"])
+        let payload = try #require(requests[1].httpBody)
         let contents = String(decoding: payload, as: UTF8.self)
         #expect(contents.contains("Switch accounts manually on your Mac."))
         #expect(!contents.contains("keychain"))
@@ -190,6 +190,27 @@ struct AgentMeterPushTests {
         ])
         let payloads = requests.compactMap(\.httpBody).map { String(decoding: $0, as: UTF8.self) }
         #expect(payloads.map { $0.contains("Back on") } == [false, true, false, false])
+    }
+
+    @Test
+    func switchEventsWithTheSameTitleHaveIndependentPushRequests() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        AgentMeterBridgeRuntimeStore.updatePushDevices(defaults: defaults) {
+            $0["phone"] = .init(token: "aabb", environment: .sandbox)
+        }
+        let recorder = RequestRecorder()
+        let sender = AgentMeterPushSender(credentials: try self.credentials()) { request in
+            await recorder.record(request)
+            return (Data(), 200)
+        }
+        for event in ["switch-1", "switch-1", "switch-2"] {
+            await sender.send(kind: "claude-switch", title: "Claude moved to Personal", body: "Test",
+                              eventID: event, defaultsSuite: suite)
+        }
+        let requests = await recorder.requests
+        #expect(requests.compactMap { $0.value(forHTTPHeaderField: "apns-collapse-id") } == ["switch-1", "switch-2"])
     }
 
     private func decode(_ text: Substring) throws -> Data {

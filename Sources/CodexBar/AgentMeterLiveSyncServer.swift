@@ -31,7 +31,8 @@ final class AgentMeterLiveSyncServer: @unchecked Sendable {
         includeLiveDetails: Bool = true)
     {
         self.fileURL = fileURL
-        self.snapshotReader = AgentMeterLiveSnapshotReader(fileURL: fileURL, includeLiveDetails: includeLiveDetails)
+        self.snapshotReader = AgentMeterLiveSnapshotReader(
+            fileURL: fileURL, includeLiveDetails: includeLiveDetails, routeOverride: routeOverride)
         self.serviceName = serviceName
         self.pairingCoordinator = pairingCoordinator
         self.defaults = defaults
@@ -539,13 +540,15 @@ final class AgentMeterLiveSnapshotReader: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.zain.agentmeter.live-sync.snapshot", qos: .utility)
     private let fileURL: URL
     private let includeLiveDetails: Bool
+    private let routeOverride: (lan: String?, tailscale: String?)?
     private let clock = ContinuousClock()
     private var count: LiveAgentCount?
     private var countExpiresAt: ContinuousClock.Instant?
 
-    init(fileURL: URL, includeLiveDetails: Bool = true) {
+    init(fileURL: URL, includeLiveDetails: Bool = true, routeOverride: (lan: String?, tailscale: String?)? = nil) {
         self.fileURL = fileURL
         self.includeLiveDetails = includeLiveDetails
+        self.routeOverride = routeOverride
     }
 
     func read(
@@ -583,7 +586,9 @@ final class AgentMeterLiveSnapshotReader: @unchecked Sendable {
             guard !AgentMeterPhoneSnapshotStore.containsSensitiveMaterial(liveData) else {
                 return .serverError("Snapshot failed the AgentMeter secret scan")
             }
-            return .ok(liveData, contentType: "application/json; charset=utf-8")
+            // Re-advertise the current tailnet address to authenticated clients, including older pairings.
+            let hosts = self.routeOverride ?? AgentMeterBridgeRuntimeStore.hosts()
+            return .ok(liveData, contentType: "application/json; charset=utf-8", tailscaleHost: hosts.tailscale)
         } catch {
             return .serverError("No sanitized AgentMeter snapshot is available yet")
         }
@@ -657,8 +662,8 @@ private enum AgentMeterLiveSyncHTTPRequestError: Error {
 struct AgentMeterLiveSyncHTTPResponse: Sendable {
     let data: Data
 
-    static func ok(_ body: Data, contentType: String) -> AgentMeterLiveSyncHTTPResponse {
-        self.response(code: 200, reason: "OK", body: body, contentType: contentType)
+    static func ok(_ body: Data, contentType: String, tailscaleHost: String? = nil) -> AgentMeterLiveSyncHTTPResponse {
+        self.response(code: 200, reason: "OK", body: body, contentType: contentType, tailscaleHost: tailscaleHost)
     }
 
     static func json(_ values: [String: String]) -> AgentMeterLiveSyncHTTPResponse {
@@ -695,12 +700,16 @@ struct AgentMeterLiveSyncHTTPResponse: Sendable {
         code: Int,
         reason: String,
         body: Data,
-        contentType: String)
+        contentType: String,
+        tailscaleHost: String? = nil)
         -> AgentMeterLiveSyncHTTPResponse
     {
         var headers = "HTTP/1.1 \(code) \(reason)\r\n"
         headers += "Content-Type: \(contentType)\r\n"
         headers += "Content-Length: \(body.count)\r\n"
+        if let tailscaleHost {
+            headers += "X-AgentMeter-Tailscale-Host: \(tailscaleHost)\r\n"
+        }
         headers += "Cache-Control: no-store\r\n"
         headers += "Connection: close\r\n"
         headers += "\r\n"
