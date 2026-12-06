@@ -56,7 +56,7 @@ struct PoolAlertPlanner {
         struct Outage: Codable, Equatable {
             let id: String
             let minute: Int
-            let end: Date
+            var end: Date
         }
 
         var lastSwitch: TimeInterval?
@@ -188,12 +188,15 @@ struct PoolAlertPlanner {
         guard self.logins[.claude] != nil else { return }
         for notice in mode.notices ?? [] where notice.kind == "weekly-spent" {
             let slot = notice.account
-            let seat = mode.workSeats?.first { $0.account == slot }
+            guard let seat = mode.workSeats?.first(where: { $0.account == slot }), !seat.unavailable else { continue }
             let login = logins.first { $0.id == "claude:cswap:\(slot)" }
-            guard let reset = seat?.resets?.sevenDay ?? login?.weekly?.resetsAt?.timeIntervalSince1970,
+            guard login?.reading != .noSeat,
+                  let reset = seat.resets?.sevenDay ?? login?.weekly?.resetsAt?.timeIntervalSince1970,
                   reset > self.now.timeIntervalSince1970 else { continue }
-            let id = "claude-weekly-spent-\(slot)-\(Self.timestamp(reset))"
-            guard !plan.receipts.seen.contains(id) else { continue }
+            let prefix = "claude-weekly-spent-\(slot)-"
+            // Both reset sources are estimates. Match the original receipt across clock boundaries.
+            guard !Self.hasSeenReset(prefix: prefix, estimate: reset, tolerance: 86400, in: plan.receipts) else { continue }
+            let id = prefix + Self.timestamp(reset)
             let move = notice.suggestedAccount.map { " Move its seat to \(name($0)) (fresh)." } ?? " No spare login to move its seat to."
             let body = "\(name(slot)) used its weekly allowance." + move
             if self.post(.init(id: id, kind: "claude-weekly-spent", provider: .claude, title: "Move a work seat", body: body,
@@ -324,16 +327,20 @@ struct PoolAlertPlanner {
             }
             return
         }
-        // The two-hour threshold applies on entry. A posted outage stays visible until recovery.
-        let minute = Int((end.timeIntervalSince1970 / 60).rounded())
-        let receipt = "\(providerKey)-outage-\(minute)"
-        if let previous, previous.minute != minute {
+        // Reset estimates can move during a single outage. Keep the original notification until recovery.
+        if let previous {
+            if previous.end > self.now || end.timeIntervalSince(previous.end) <= 15 * 60 {
+                plan.receipts.outages[providerKey]?.end = end
+                return
+            }
             self.remove(previous.id, in: &plan)
             plan.receipts.outages[providerKey] = nil
         }
-        guard end.timeIntervalSince(self.now) > 7200, !plan.receipts.seen.contains(receipt),
-              !boundaries.isEmpty else { return }
+        guard end.timeIntervalSince(self.now) > 7200, !boundaries.isEmpty else { return }
 
+        let minute = Int((end.timeIntervalSince1970 / 60).rounded())
+        let prefix = "\(providerKey)-outage-"
+        guard !Self.hasSeenReset(prefix: prefix, estimate: Double(minute), tolerance: 15, in: plan.receipts) else { return }
         let best = boundaries.map(\.login).map { login in
             (login.name, self.savedResets(login).filter(\.usableNow).reduce(0) { $0 + $1.count })
         }.max { $0.1 < $1.1 }
@@ -355,7 +362,7 @@ struct PoolAlertPlanner {
                          level: .timeSensitive)
         }
         if self.post(post, in: &plan) {
-            plan.receipts.seen.append(receipt)
+            plan.receipts.seen.append(prefix + String(minute))
             plan.receipts.outages[providerKey] = .init(id: post.id, minute: minute, end: end)
         }
     }
@@ -421,6 +428,13 @@ struct PoolAlertPlanner {
 
     private static func percent(_ value: Double) -> Int? { Int(exactly: value.rounded()) }
     private static func minute(_ date: Date) -> Int { Int(date.timeIntervalSince1970 / 60) }
+    private static func hasSeenReset(prefix: String, estimate: Double, tolerance: Double, in receipts: Receipts) -> Bool {
+        receipts.seen.contains { id in
+            guard id.hasPrefix(prefix), let previous = Double(id.dropFirst(prefix.count)) else { return false }
+            return abs(previous - estimate) <= tolerance
+        }
+    }
+
     private static func timestamp(_ value: TimeInterval) -> String {
         Int(exactly: value).map(String.init) ?? String(value)
     }

@@ -144,11 +144,13 @@ struct PoolAlertPlannerTests {
                   body: "Pro and Plus used up until 13:30 (3h 30m). Plus has 2 resets saved.", level: .timeSensitive),
         ])
         let stored = try JSONDecoder().decode(Planner.Receipts.self, from: JSONEncoder().encode(start.receipts))
-        var sameMinute = first
-        sameMinute.session = self.window(100, reset: self.hours(3.5).addingTimeInterval(15))
-        let repeatOutage = self.evaluate(codex: [sameMinute, second], first: true, receipts: stored)
+        var drifted = first
+        let updatedEnd = self.hours(3.75)
+        drifted.session = self.window(100, reset: updatedEnd)
+        let repeatOutage = self.evaluate(codex: [drifted, second], first: true, receipts: stored)
         #expect(repeatOutage.posts.isEmpty)
         #expect(repeatOutage.removals.isEmpty)
+        #expect(repeatOutage.receipts.outages["codex"]?.end == updatedEnd)
         let withinTwoHours = self.evaluate(codex: [first, second], now: self.hours(2), receipts: stored)
         #expect(withinTwoHours.posts.isEmpty)
         #expect(withinTwoHours.removals.isEmpty)
@@ -158,6 +160,14 @@ struct PoolAlertPlannerTests {
         #expect(recovered.removals == [id])
         #expect(recovered.posts.isEmpty)
         #expect(recovered.receipts.outages.isEmpty)
+        second.weekly = self.window(100, reset: self.hours(29))
+        #expect(self.evaluate(codex: [drifted, second], receipts: recovered.receipts).posts.isEmpty)
+        drifted.session = self.window(100, reset: self.hours(9))
+        let next = self.evaluate(codex: [drifted, second], receipts: recovered.receipts)
+        #expect(next.posts.map(\.kind) == ["codex-use-reset"])
+        let missedRecovery = self.evaluate(codex: [drifted, second], now: self.hours(4), receipts: stored)
+        #expect(missedRecovery.posts.map(\.kind) == ["codex-use-reset"])
+        #expect(missedRecovery.removals == [id])
     }
 
     @Test
@@ -176,6 +186,11 @@ struct PoolAlertPlannerTests {
             .init(id: "claude-all-used-up-29934060", kind: "claude-all-used-up", provider: .claude, title: "Claude: all logins used up",
                   body: "Personal back 13:00. work-5 back 14:00. No banked resets.", level: .timeSensitive),
         ])
+        let drifted = self.evaluate(
+            self.mode(active: 1, reset: self.hours(3.25), state: "both_dry", resets: mode.resets),
+            claude: [work, personal], receipts: start.receipts)
+        #expect(drifted.posts.isEmpty)
+        #expect(drifted.removals.isEmpty)
         let recovery = self.evaluate(self.mode(), claude: [work, personal], receipts: start.receipts)
         #expect(recovery.removals == start.posts.map(\.id))
     }
@@ -433,6 +448,37 @@ struct PoolAlertPlannerTests {
                                 resets: .init(fiveHour: nil, sevenDay: next), readingAgeSeconds: 30, backAt: next)]
         #expect(self.evaluate(mode, claude: self.seatLogins, now: self.hours(7 * 24),
                               receipts: other.receipts).posts.map(\.title) == ["Move a work seat"])
+    }
+
+    @Test func weeklySpentSurvivesResetSourceDriftAcrossMidnightAndStopsAfterSeatMove() throws {
+        var mode = try self.twoSeatMode()
+        mode.lastSwitch = nil
+        let midnight = self.hours(38).timeIntervalSince1970
+        let initialReset = midnight - 5 * 60
+        mode.workSeats = [.init(account: 2, role: .spent, fiveHour: nil, weekly: 100,
+                                resets: .init(fiveHour: nil, sevenDay: initialReset),
+                                readingAgeSeconds: 30, backAt: initialReset)]
+        let start = self.evaluate(mode, claude: self.seatLogins)
+        #expect(start.posts.map(\.kind) == ["claude-weekly-spent"])
+
+        var logins = self.seatLogins
+        let index = try #require(logins.firstIndex { $0.id == "claude:cswap:2" })
+        let driftedReset = Date(timeIntervalSince1970: initialReset + 15 * 60)
+        logins[index].weekly = self.window(100, reset: driftedReset)
+        mode.workSeats = [.init(account: 2, role: .spent, fiveHour: nil, weekly: 100,
+                                resets: nil, readingAgeSeconds: 30, backAt: nil)]
+        let repeatPoll = self.evaluate(mode, claude: logins, now: self.now.addingTimeInterval(300),
+                                       receipts: start.receipts)
+        #expect(repeatPoll.posts.isEmpty)
+        #expect(repeatPoll.receipts.dailyCount == 1)
+
+        logins[index].reading = .noSeat
+        #expect(self.evaluate(mode, claude: logins).posts.isEmpty)
+        logins[index].reading = .live
+        mode.workSeats = [.init(account: 4, role: .next, fiveHour: 0, weekly: 0,
+                                resets: nil, readingAgeSeconds: 30, backAt: nil)]
+        let moved = self.evaluate(mode, claude: logins)
+        #expect(moved.posts.isEmpty)
     }
 
     @Test

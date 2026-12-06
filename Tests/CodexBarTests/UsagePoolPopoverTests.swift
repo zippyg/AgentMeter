@@ -1289,6 +1289,24 @@ struct UsagePoolPopoverTests {
         }
     }
 
+    @Test func renderLiveAgentCounts() throws {
+        guard let directory = ProcessInfo.processInfo.environment["AGENTMETER_UI_REVIEW_DIR"] else { return }
+        let output = URL(fileURLWithPath: directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let state = Self.overviewFixture()
+        let size = NSSize(width: UsagePoolPopoverView.panelWidth, height: 680)
+        let counts: [(String, LiveAgentCount)] = [
+            ("live-agent-count-large.png", .init(
+                claude: .init(sessions: 23, subagents: 12), codex: .init(sessions: 8, subagents: 14), partial: true)),
+            ("live-agent-count-zero.png", .init()),
+        ]
+        for (filename, count) in counts {
+            state.liveAgentCount = count
+            try Self.capture(UsagePoolPopoverView(state: state).environment(\.colorScheme, .light),
+                             size: size, dark: false, to: output.appendingPathComponent(filename))
+        }
+    }
+
     @Test func renderAllTabs() throws {
         guard let directory = ProcessInfo.processInfo.environment["AGENTMETER_UI_REVIEW_DIR"] else { return }
         let output = URL(fileURLWithPath: directory, isDirectory: true)
