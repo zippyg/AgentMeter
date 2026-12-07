@@ -119,7 +119,9 @@ struct LiveAgentCount: Equatable, Sendable {
     private static func launchesGXLane(_ words: [Substring]) -> Bool {
         var command = words[...]
         switch command.first?.split(separator: "/").last {
-        case "python3", "bash", "zsh", "sh":
+        case "bash", "zsh", "sh":
+            command = command.dropFirst()
+        case let interpreter? where interpreter.lowercased().hasPrefix("python"):
             command = command.dropFirst()
         default:
             break
@@ -228,6 +230,7 @@ struct LiveAgentCount: Equatable, Sendable {
         var count = t3?.count ?? Self(partial: verifiedServer != nil)
         var sessions: [Int: Engine] = [:]
         var codexApps: Set<Int> = []
+        var gxLanes: Set<Int> = []
         for process in hostProcesses {
             let words = process.words
             let codexAppExecutable = "/Codex.app/Contents/MacOS/Codex"
@@ -239,6 +242,7 @@ struct LiveAgentCount: Equatable, Sendable {
                 count.partial = true
             }
             if self.launchesGXLane(words) {
+                gxLanes.insert(process.pid)
                 sessions[process.pid] = .gemini
                 continue
             }
@@ -280,18 +284,29 @@ struct LiveAgentCount: Equatable, Sendable {
             }
             // Standalone engines can host subagents in process. Mark that work as partial.
             let first = args.first ?? ""
-            let administrative: [Substring] = ["auth", "agents", "doctor", "mcp", "plugin", "setup-token", "update"]
+            guard !args.contains("--version"), !args.contains("--help") else { continue }
+            if engine == .gemini {
+                let geminiCommands: [Substring] = ["extensions", "mcp", "skills", "hooks", "gemma"]
+                guard !geminiCommands.contains(first), !args.contains("-v"), !args.contains("-h") else { continue }
+                sessions[process.pid] = .gemini
+                continue
+            }
+            let claudeCommands: [Substring] = ["auth", "agents", "doctor", "mcp", "plugin", "setup-token", "update"]
             let codexSessions: [Substring] = ["exec", "e", "resume", "fork", "review"]
-            let session = !args.contains("--version") && !args.contains("--help") &&
-                (first.isEmpty || first.hasPrefix("-") ||
-                    (engine != .codex && !administrative.contains(first)) ||
-                    (engine == .codex && codexSessions.contains(first)))
+            let session = first.isEmpty || first.hasPrefix("-") ||
+                (engine == .claude && !claudeCommands.contains(first)) ||
+                (engine == .codex && codexSessions.contains(first))
             if session { sessions[process.pid] = engine }
         }
         var t3ClaudeSessions = 0
         for process in hostProcesses {
             guard let engine = sessions[process.pid] else { continue }
             let ancestors = Self.ancestors(of: process, in: byPID)
+            if engine == .gemini, !gxLanes.contains(process.pid) {
+                // gx owns its CLI process, and a Gemini CLI can relaunch itself under Node.
+                let nearestSession = ancestors.lazy.compactMap { sessions[$0.pid] }.first
+                if nearestSession == .gemini || ancestors.contains(where: { gxLanes.contains($0.pid) }) { continue }
+            }
             let args = process.words.dropFirst()
             let wrapped = engine == .codex && (args.first == "exec" || args.first == "e") &&
                 ancestors.contains(where: \.launchesCodexLane)

@@ -387,7 +387,7 @@ final class UsagePoolPresentation {
         self.rebuildAnalytics()
         self.refreshScanStatus(now: now)
         self.providerCosts = [:]
-        for (provider, scope) in [(UsageProvider.claude, AllAccountsDashboardModel.Scope.claude), (.codex, .codex), (.gx, .gemini)] {
+        for (provider, scope) in [(UsageProvider.claude, AllAccountsDashboardModel.Scope.claude), (.codex, .codex)] {
             self.providerCosts[provider] = AllAccountsDashboardModel.make(sources: sources, scope: scope, now: now)
         }
     }

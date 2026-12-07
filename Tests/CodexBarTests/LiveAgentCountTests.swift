@@ -65,33 +65,56 @@ struct LiveAgentCountTests {
     }
 
     @Test
-    func countsGeminiLanesAndNestedCLIProcesses() {
+    func countsGeminiLanesAndSelfRelaunches() {
         let processes = """
         1 0 /sbin/launchd
         10 1 python3 /fixture/lib/gx.py ro lane @/fixture/brief.md
         11 1 gx ro lane @/fixture/brief.md
         12 1 /fixture/bin/gx rw lane @/fixture/brief.md
-        13 1 /fixture/bin/gemini --prompt hello
+        13 1 /opt/homebrew/bin/node /opt/homebrew/bin/gemini --prompt hello
         14 13 /opt/homebrew/bin/node /opt/homebrew/bin/gemini --prompt hello
         15 1 /opt/homebrew/bin/node /opt/homebrew/lib/node_modules/@google/gemini-cli/bundle/gemini.js
         16 1 /fixture/bin/gemini-helper
         17 1 /opt/homebrew/bin/node /fixture/gemini/helper.js
         18 1 python3 /fixture/lib/gx.py spend
-        19 1 /fixture/bin/gemini --version
+        19 1 /fixture/Python.app/Contents/MacOS/Python /fixture/lib/gx.py ro lane @/fixture/brief.md
         """
         let executables = [
-            13: "/fixture/bin/gemini",
+            13: "/opt/homebrew/bin/node",
             14: "/opt/homebrew/bin/node",
             15: "/opt/homebrew/bin/node",
             16: "/fixture/bin/gemini-helper",
             17: "/opt/homebrew/bin/node",
-            19: "/fixture/bin/gemini",
         ]
         let count = LiveAgentCount.read(
             processes: processes, t3PID: nil, database: URL(fileURLWithPath: "/nonexistent")) { executables[$0] }
-        #expect(count.gemini == .init(sessions: 5, subagents: 1))
+        #expect(count.gemini == .init(sessions: 6, subagents: 0))
         #expect(count.total == 6)
         #expect(count.partial)
+    }
+
+    @Test(arguments: ["python3", "/fixture/Python.app/Contents/MacOS/Python"])
+    func countsGXLaneAndGeminiChildOnce(interpreter: String) {
+        let processes = """
+        20 1 \(interpreter) /fixture/lib/gx.py ro lane @/fixture/brief.md
+        21 20 /opt/homebrew/bin/node /opt/homebrew/bin/gemini -p hello
+        """
+        let count = LiveAgentCount.read(
+            processes: processes, t3PID: nil, database: URL(fileURLWithPath: "/nonexistent")) { pid in
+            pid == 21 ? "/opt/homebrew/bin/node" : nil
+        }
+        #expect(count.gemini == .init(sessions: 1, subagents: 0))
+        #expect(count.total == 1)
+    }
+
+    @Test(arguments: ["extensions list", "mcp list", "skills list", "hooks migrate", "gemma status",
+                      "-v", "-h", "--version", "--help"])
+    func ignoresGeminiAdministrativeCommands(arguments: String) {
+        let count = LiveAgentCount.read(
+            processes: "20 1 /opt/homebrew/bin/node /opt/homebrew/bin/gemini \(arguments)",
+            t3PID: nil,
+            database: URL(fileURLWithPath: "/nonexistent")) { _ in "/opt/homebrew/bin/node" }
+        #expect(count.total == 0)
     }
 
     @Test
