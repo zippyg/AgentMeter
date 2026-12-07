@@ -453,15 +453,18 @@ extension CostUsageScanner {
             }
         }
 
-        for path in cache.files.keys.sorted() {
+        func resolvedKey(_ row: ClaudeUsageRow) -> ClaudeRowKey? {
+            guard let key = Self.claudeCanonicalRowKey(row) else { return nil }
+            return row.requestId == nil ? sessionRequests[key] ?? key : key
+        }
+
+        let paths = cache.files.keys.sorted()
+        for path in paths {
             guard let fileRows = cache.files[path]?.claudeRows else { continue }
             for (index, row) in fileRows.enumerated() {
-                guard var canonicalKey = Self.claudeCanonicalRowKey(row) else {
+                guard let canonicalKey = resolvedKey(row) else {
                     visit(row)
                     continue
-                }
-                if row.requestId == nil, let requestKey = sessionRequests[canonicalKey] {
-                    canonicalKey = requestKey
                 }
                 if let existing = winners[canonicalKey],
                    let existingRow = cache.files[existing.path]?.claudeRows?[existing.index],
@@ -473,8 +476,14 @@ extension CostUsageScanner {
             }
         }
 
-        for key in winners.keys.sorted() {
-            if let winner = winners[key], let row = cache.files[winner.path]?.claudeRows?[winner.index] { visit(row) }
+        // Keep traversal deterministic without sorting a second copy of every message key.
+        for path in paths {
+            guard let fileRows = cache.files[path]?.claudeRows else { continue }
+            for (index, row) in fileRows.enumerated() {
+                guard let key = resolvedKey(row), let winner = winners[key],
+                      winner.path == path, winner.index == index else { continue }
+                visit(row)
+            }
         }
     }
 
@@ -843,8 +852,10 @@ extension CostUsageScanner {
         }
         let report = Self.buildClaudeReport(cache: &cache, range: range, pricing: pricing)
         if shouldRefresh {
-            try checkCancellation?()
             Self.pruneDays(cache: &cache, sinceKey: range.scanSinceKey, untilKey: range.scanUntilKey)
+        }
+        if shouldRefresh || needsMigration {
+            try checkCancellation?()
             CostUsageCacheIO.save(provider: provider, cache: cache, cacheRoot: options.cacheRoot)
         }
         return report

@@ -168,6 +168,30 @@ struct CostUsageCacheTests {
     }
 
     @Test
+    func migratesFreshLegacyCacheWithoutRescanning() throws {
+        let root = try self.makeTemporaryCacheRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(timeIntervalSince1970: 1_796_659_200)
+        let range = CostUsageScanner.CostUsageDayRange(since: now, until: now)
+        var cache = CostUsageCache()
+        cache.scanSinceKey = range.scanSinceKey
+        cache.scanUntilKey = range.scanUntilKey
+        cache.lastScanUnixMs = Int64(now.timeIntervalSince1970 * 1000)
+        cache.days = [range.sinceKey: ["claude-sonnet-4-5": [12, 0, 0, 1]]]
+
+        let legacy = CostUsageCacheIO.legacyCacheFileURL(provider: .claude, cacheRoot: root)
+        try FileManager.default.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(cache).write(to: legacy)
+        let options = CostUsageScanner.Options(claudeProjectsRoots: [], cacheRoot: root)
+        let report = CostUsageScanner.loadDailyReport(
+            provider: .claude, since: now, until: now, now: now, options: options)
+        #expect(report.summary?.totalInputTokens == 12)
+        #expect(FileManager.default.fileExists(atPath: legacy.path))
+        let compact = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        #expect(FileManager.default.fileExists(atPath: compact.path))
+    }
+
+    @Test
     func `streamed cache rejects missing delimiters after the files dictionary`() throws {
         let root = try self.makeTemporaryCacheRoot()
         defer { try? FileManager.default.removeItem(at: root) }
