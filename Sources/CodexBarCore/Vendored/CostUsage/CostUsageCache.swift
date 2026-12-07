@@ -52,7 +52,8 @@ enum CostUsageCacheIO {
     static func load(
         provider: UsageProvider,
         cacheRoot: URL? = nil,
-        producerKey: String? = nil) -> CostUsageCache
+        producerKey: String? = nil,
+        persistMigration: Bool = true) -> CostUsageCache
     {
         let url = self.cacheFileURL(provider: provider, cacheRoot: cacheRoot)
         let expectedProducerKey = producerKey ?? self.currentProducerKey(provider: provider)
@@ -73,7 +74,9 @@ enum CostUsageCacheIO {
                expectedProducerKey: expectedProducerKey,
                compatibleProducerKeys: compatibleProducerKeys)
         {
-            self.save(provider: provider, cache: migrated, cacheRoot: cacheRoot, producerKey: producerKey)
+            if persistMigration {
+                self.save(provider: provider, cache: migrated, cacheRoot: cacheRoot, producerKey: producerKey)
+            }
             return migrated
         }
         return CostUsageCache()

@@ -786,7 +786,10 @@ extension CostUsageScanner {
         options: Options,
         checkCancellation: CancellationCheck?) throws -> CostUsageDailyReport
     {
-        var cache = CostUsageCacheIO.load(provider: provider, cacheRoot: options.cacheRoot)
+        let cacheURL = CostUsageCacheIO.cacheFileURL(provider: provider, cacheRoot: options.cacheRoot)
+        var cache = options.forceRescan ? CostUsageCache() : CostUsageCacheIO.load(
+            provider: provider, cacheRoot: options.cacheRoot, persistMigration: false)
+        let needsMigration = cache.lastScanUnixMs != 0 && !FileManager.default.fileExists(atPath: cacheURL.path)
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
 
         let refreshMs = Int64(max(0, options.refreshMinIntervalSeconds) * 1000)
@@ -803,13 +806,8 @@ extension CostUsageScanner {
             catalog: CostUsagePricing.modelsDevCatalog(now: now, cacheRoot: options.cacheRoot),
             cacheRoot: options.cacheRoot)
 
-        var touched: Set<String> = []
-
         if shouldRefresh {
             try checkCancellation?()
-            if options.forceRescan {
-                cache = CostUsageCache()
-            }
             let scanState = ClaudeScanState(
                 cache: cache,
                 range: range,
@@ -817,6 +815,8 @@ extension CostUsageScanner {
                 forceFullScan: options.forceRescan || windowExpanded,
                 pricing: pricing,
                 checkCancellation: checkCancellation)
+            // Let the scan mutate the file dictionary without retaining the old backing storage.
+            cache = CostUsageCache()
 
             for root in roots {
                 try Self.scanClaudeRoot(
@@ -825,15 +825,11 @@ extension CostUsageScanner {
             }
             try checkCancellation?()
 
+            let stale = scanState.cache.files.keys.filter { !scanState.touched.contains($0) }
+            for key in stale { scanState.cache.files.removeValue(forKey: key) }
             cache = scanState.cache
-            touched = scanState.touched
             cache.roots = nil
             cache.days = [:]
-
-            for key in cache.files.keys where !touched.contains(key) {
-                cache.files.removeValue(forKey: key)
-            }
-
             cache.scanSinceKey = range.scanSinceKey
             cache.scanUntilKey = range.scanUntilKey
             cache.lastScanUnixMs = nowMs
