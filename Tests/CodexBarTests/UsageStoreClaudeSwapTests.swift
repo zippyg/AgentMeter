@@ -259,16 +259,25 @@ struct UsageStoreClaudeSwapTests {
         try await Task.sleep(for: .milliseconds(100))
 
         func writeFor(seconds: Int) async throws {
-            try await Task.detached {
-                let clock = ContinuousClock()
-                let deadline = clock.now.advanced(by: .seconds(seconds))
-                var revision = 0
-                while clock.now < deadline {
-                    try Data("{\"revision\":\(revision)}".utf8).write(to: mode, options: .atomic)
-                    revision += 1
-                    try await Task.sleep(for: .milliseconds(10))
-                }
-            }.value
+            let writer = Process()
+            writer.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            writer.arguments = ["-c", """
+            import os, sys, time
+            path = sys.argv[1]
+            end = time.monotonic() + int(sys.argv[2])
+            revision = 0
+            while time.monotonic() < end:
+                with open(path + ".pending", "w") as stream:
+                    stream.write(str(revision))
+                os.replace(path + ".pending", path)
+                revision += 1
+                time.sleep(0.01)
+            """, mode.path, String(seconds)]
+            let status = try await withCheckedThrowingContinuation { (result: CheckedContinuation<Int32, Error>) in
+                writer.terminationHandler = { result.resume(returning: $0.terminationStatus) }
+                do { try writer.run() } catch { result.resume(throwing: error) }
+            }
+            try #require(status == 0)
         }
 
         let clock = ContinuousClock()
@@ -285,7 +294,7 @@ struct UsageStoreClaudeSwapTests {
         let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
         let cpu = Double(Darwin.clock() - cpuStart) / Double(CLOCKS_PER_SEC)
         print("Claude watch churn: \(closed) closed and \(opened) open updates, "
-            + "\(100 * cpu / seconds)% process CPU including the writer")
+            + "\(100 * cpu / seconds)% watcher process CPU (separate writer)")
     }
 
     private func makeStore() throws -> UsageStore {

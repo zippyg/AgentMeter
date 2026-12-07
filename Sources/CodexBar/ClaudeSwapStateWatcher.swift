@@ -15,6 +15,7 @@ final class ClaudeSwapStateWatcher: @unchecked Sendable {
     private var directorySource: DispatchSourceFileSystemObject?
     private var fileSources: [DispatchSourceFileSystemObject] = []
     private var pending: DispatchWorkItem?
+    private var notifyAfterAttach = false
     private var retry: DispatchWorkItem?
     private var stopped = false
     private var stamps: [String: FileStamp] = [:]
@@ -59,11 +60,7 @@ final class ClaudeSwapStateWatcher: @unchecked Sendable {
             if !event.isDisjoint(with: [.rename, .delete]) {
                 self.attach(notify: true)
             } else {
-                let current = self.fileStamps()
-                guard current != self.stamps else { return }
-                self.stamps = current
-                self.openFileSources()
-                self.changed()
+                self.scheduleStampCheck()
             }
         }
         self.openFileSources()
@@ -75,7 +72,8 @@ final class ClaudeSwapStateWatcher: @unchecked Sendable {
             self.retry = work
             self.queue.asyncAfter(deadline: .now() + self.retryInterval, execute: work)
         } else if notify {
-            self.changed()
+            self.notifyAfterAttach = true
+            self.scheduleStampCheck()
         }
     }
 
@@ -107,15 +105,7 @@ final class ClaudeSwapStateWatcher: @unchecked Sendable {
         self.fileSources = ([filename] + self.relatedFiles).compactMap { name in
             self.makeSource(
                 self.directory.appendingPathComponent(name).path, mask: [.write, .extend, .rename, .delete]
-            ) { [weak self] event in
-                guard let self else { return }
-                if !event.isDisjoint(with: [.rename, .delete]) {
-                    self.openFileSources()
-                } else if let stamp = self.fileStamp(name), stamp.inode == self.stamps[name]?.inode {
-                    self.stamps[name] = stamp
-                }
-                self.changed()
-            }
+            ) { [weak self] _ in self?.scheduleStampCheck() }
         }
     }
 
@@ -153,11 +143,24 @@ final class ClaudeSwapStateWatcher: @unchecked Sendable {
         return source
     }
 
-    private func changed() {
+    private func scheduleStampCheck() {
         guard self.pending == nil else { return }
         let work = DispatchWorkItem { [weak self] in
-            self?.pending = nil
-            self?.onChange()
+            guard let self else { return }
+            self.pending = nil
+            // Check stamps once per burst. Rebind only when a tracked descriptor changed, not for
+            // every write in the directory or every in-place update of the same file.
+            let current = self.fileStamps()
+            let changed = current != self.stamps
+            if current.count != self.stamps.count ||
+                current.contains(where: { self.stamps[$0.key]?.inode != $0.value.inode })
+            {
+                self.openFileSources()
+            }
+            self.stamps = current
+            let notify = changed || self.notifyAfterAttach
+            self.notifyAfterAttach = false
+            if notify { self.onChange() }
         }
         self.pending = work
         self.queue.asyncAfter(deadline: .now() + Self.debounce, execute: work)
