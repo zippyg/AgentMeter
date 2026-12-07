@@ -418,7 +418,7 @@ struct UsagePoolPopoverView: View {
         let percent = budget.limit > 0 ? min(100, max(0, (budget.used / budget.limit) * 100)) : 100
         let local = "\(Self.gxUSD(budget.used)) of \(Self.gxUSD(budget.limit))"
             + " · \(Self.gxUSD(max(0, budget.limit - budget.used))) left"
-        let billed = billing?.monthCostUSD.map { "\nGoogle: \(Self.gxUSD($0)) billed" } ?? ""
+        let billed = billing?.monthCostUSD.map { "\nGoogle estimate: \(Self.gxUSD($0))" } ?? ""
         let reset = budget.resetsAt.map { date in
             let days = Int(date.timeIntervalSince(self.model.now) / 86400)
             let remaining = days >= 2 ? "\(days)d" : self.countdown(to: date)
