@@ -61,6 +61,11 @@ extension UsageStore {
     }
 
     func quiesceInactiveSession(reason: String) {
+        self.claudeSwapWatchRefreshTask?.cancel()
+        self.claudeSwapWatchRefreshTask = nil
+        self.claudeSwapWatchNeedsMode = false
+        self.claudeSwapWatchNeedsReload = false
+        self.claudeSwapWatchCheckGrant = false
         self.timerTask?.cancel()
         self.timerTask = nil
         self.tokenTimerTask?.cancel()

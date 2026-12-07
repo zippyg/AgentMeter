@@ -557,6 +557,10 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
         self.observeManagedCodexCoordinatorChanges()
     }
 
+    private var observedRefreshInterval: Duration {
+        self.usagePoolPanel?.isShown == true || !self.openMenus.isEmpty ? .seconds(1) : .seconds(10)
+    }
+
     private func observeStoreChanges() {
         withObservationTracking {
             _ = self.store.menuObservationToken
@@ -565,7 +569,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
                 guard let self, !self.hasPreparedForAppShutdown else { return }
                 // Observation fires once. Rearm after the coalescing interval and read the latest state.
                 self.storeMenuChangeTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.sleep(for: self?.observedRefreshInterval ?? .seconds(10))
                     guard let self, !Task.isCancelled else { return }
                     self.storeMenuChangeTask = nil
                     self.observeStoreChanges()
@@ -585,7 +589,6 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
             Task { @MainActor [weak self] in
                 guard let self, !self.hasPreparedForAppShutdown else { return }
                 self.usagePoolChangeTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(1))
                     guard let self, !Task.isCancelled else { return }
                     self.usagePoolChangeTask = nil
                     self.observeUsagePoolChanges()

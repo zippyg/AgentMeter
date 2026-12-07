@@ -167,6 +167,12 @@ final class UsageStore {
     @ObservationIgnored var claudeSwapUsageWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeSwapModeWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeStatusLineWatcher: ClaudeSwapStateWatcher?
+    @ObservationIgnored var claudeSwapWatchRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var claudeSwapWatchNeedsReload = false
+    @ObservationIgnored var claudeSwapWatchNeedsMode = false
+    @ObservationIgnored var claudeSwapWatchCheckGrant = false
+    @ObservationIgnored var claudeSwapWatchLastRefresh: ContinuousClock.Instant?
+    @ObservationIgnored var claudeSwapPopoverVisible = false
     var claudeSwapAccounts: [AgentMeterProviderSnapshot]?
     @ObservationIgnored var _test_claudeSwapFetch: (@Sendable (Bool) async throws -> [AgentMeterProviderSnapshot]?)?
     var accountSnapshots: [UsageProvider: [TokenAccountUsageSnapshot]] = [:]
@@ -819,6 +825,7 @@ final class UsageStore {
     }
 
     deinit {
+        self.claudeSwapWatchRefreshTask?.cancel()
         self.timerTask?.cancel()
         self.tokenTimerTask?.cancel()
         self.tokenRefreshSequenceTask?.cancel()

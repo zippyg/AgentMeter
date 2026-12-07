@@ -42,12 +42,13 @@ extension StatusItemController {
         guard let button = sender as? NSStatusBarButton ?? self.statusItem.button else { return }
         // Opening always reflects claude-swap's current login, even if a change event was missed.
         if !SettingsStore.isRunningTests { self.store.reloadUsagePoolClaudeCache() }
-        self.refreshUsagePoolPresentation()
+        self.refreshUsagePoolPresentation(includePanelDetails: true)
         let panel = self.makeUsagePoolPanel()
         self.usagePoolPanel = panel
         panel.onClose = { [weak self, weak panel] dismissingClick in
             guard let self, let panel, self.usagePoolPanel === panel else { return }
             self.usagePoolPanel = nil
+            self.store.setClaudeSwapPopoverVisible(false)
             self.usagePoolDismissingClick = dismissingClick
         }
         let available = UsagePoolPanel.anchor(button.bounds, in: button)
@@ -80,6 +81,7 @@ extension StatusItemController {
         panel.setContent(host, size: NSSize(width: 380, height: host.fittingSize.height))
         if !forQA { NSApp.activate(ignoringOtherApps: true) }
         panel.show(relativeTo: button.bounds, of: button, makeKey: !forQA)
+        self.store.setClaudeSwapPopoverVisible(true)
         if !forQA {
             panel.makeFirstResponder(host)
         } else {
@@ -199,23 +201,34 @@ extension StatusItemController {
         }
     }
 
-    func refreshUsagePoolPresentation(now: Date = Date()) {
+    func refreshUsagePoolPresentation(now: Date = Date(), includePanelDetails: Bool = false) {
+        let buildPanelDetails = includePanelDetails || self.usagePoolPanel?.isShown == true
+        if buildPanelDetails {
+            self.usagePoolPresentation.cachedCostDates = Dictionary(
+                self.store.cachedOwnCostSources.compactMap { source in
+                    guard let provider = UsageProvider(rawValue: source.usage.engine),
+                          self.store.isEnabled(provider), self.store.overviewTokenSnapshots[provider] == nil
+                    else { return nil }
+                    return (provider, source.usage.generatedAt)
+                }, uniquingKeysWith: max)
+        }
         self.usagePoolPresentation.hideNames = self.settings.hidePersonalInfo
         self.usagePoolPresentation.refreshing = self.store.isRefreshing
         self.usagePoolPresentation.updateGemini(
             enabled: self.store.geminiEnabled, budget: self.store.snapshot(for: .gx)?.providerCost,
-            environment: self.store.environmentBase)
+            environment: self.store.environmentBase, includeBilling: buildPanelDetails)
         self.usagePoolPresentation.update(
             accounts: self.store.isEnabled(.claude) ? self.store.usagePoolClaudeAccounts : [],
             codex: self.store.isEnabled(.codex) ? self.store.snapshot(for: .codex) : nil,
-            sources: self.store.allAccountsUsageSources(now: now),
+            sources: buildPanelDetails ? self.store.allAccountsUsageSources(now: now) : [],
             claudeSnapshot: self.store.isEnabled(.claude) ? self.store.snapshot(for: .claude) : nil,
             labels: self.store.claudeSubscriptionLabels(), accountKeyGroups: Array(ClaudeSwapUsage.accountKeys().values), now: now,
             codexCredits: self.store.isEnabled(.codex)
                 ? self.store.codexConsumerProjection(surface: .liveCard, now: now).credits?.snapshot : nil,
             creditsPurchaseURL: self.store.openAIDashboard?.creditsPurchaseURL
                 ?? self.store.metadata(for: .codex).dashboardURL,
-            codexAccounts: self.store.isEnabled(.codex) ? self.store.usagePoolCodexSnapshots() : [])
+            codexAccounts: self.store.isEnabled(.codex) ? self.store.usagePoolCodexSnapshots() : [],
+            includePanelDetails: buildPanelDetails)
         if !SettingsStore.isRunningTests {
             self.poolAlertNotifier.evaluate(
                 presentation: self.usagePoolPresentation, enabled: self.settings.poolAlertsEnabled,

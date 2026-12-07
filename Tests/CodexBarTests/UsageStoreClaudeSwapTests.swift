@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import AgentMeter
@@ -241,6 +242,50 @@ struct UsageStoreClaudeSwapTests {
         await background.value
         #expect(store.claudeGrantRefreshTask == nil)
         await store.widgetSnapshotPersistTask?.value
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTMETER_CHURN_TEST"] == "1"))
+    func coalescesSyntheticClaudeWrites() async throws {
+        let store = try self.makeStore()
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let root = home.appendingPathComponent(".claude-swap-backup")
+        for path in [root.appendingPathComponent("cache"), home.appendingPathComponent(".claude/usage-by-account")] {
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        }
+        let mode = root.appendingPathComponent("umbrella-mode.json")
+        try Data("{}".utf8).write(to: mode)
+        store.startClaudeSwapStateWatch(home: home)
+        try await Task.sleep(for: .milliseconds(100))
+
+        func writeFor(seconds: Int) async throws {
+            try await Task.detached {
+                let clock = ContinuousClock()
+                let deadline = clock.now.advanced(by: .seconds(seconds))
+                var revision = 0
+                while clock.now < deadline {
+                    try Data("{\"revision\":\(revision)}".utf8).write(to: mode, options: .atomic)
+                    revision += 1
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+            }.value
+        }
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        let cpuStart = Darwin.clock()
+        try await writeFor(seconds: 12)
+        let closed = store.claudeSwapModeRevision
+        #expect((1...2).contains(closed))
+        store.setClaudeSwapPopoverVisible(true, home: home)
+        try await writeFor(seconds: 4)
+        let opened = store.claudeSwapModeRevision - closed
+        #expect((3...5).contains(opened))
+        let elapsed = start.duration(to: clock.now)
+        let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        let cpu = Double(Darwin.clock() - cpuStart) / Double(CLOCKS_PER_SEC)
+        print("Claude watch churn: \(closed) closed and \(opened) open updates, "
+            + "\(100 * cpu / seconds)% process CPU including the writer")
     }
 
     private func makeStore() throws -> UsageStore {

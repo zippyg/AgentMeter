@@ -21,23 +21,14 @@ extension UsageStore {
     func startClaudeSwapStateWatch(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         guard self.claudeSwapStateWatcher == nil else { return }
         let reload: @Sendable () -> Void = { [weak self] in
-            Task { @MainActor [weak self] in self?.reloadUsagePoolClaudeCache(home: home, preserveOnEmpty: true) }
+            Task { @MainActor [weak self] in self?.queueClaudeSwapWatchRefresh(home: home) }
         }
         let root = home.appendingPathComponent(".claude-swap-backup")
         self.claudeSwapStateWatcher = ClaudeSwapStateWatcher(
             directory: root, relatedFiles: ["umbrella.json", "umbrella-state.json"]
         ) { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isEnabled(.claude) else { return }
-                let previous = self.usagePoolClaudeAccounts
-                self.reloadUsagePoolClaudeCache(home: home, preserveOnEmpty: true)
-                if self.usagePoolClaudeAccounts.contains(where: { account in
-                    guard let prior = previous.first(where: { $0.id == account.id }) else { return true }
-                    return prior.claudeSignInKey != account.claudeSignInKey ||
-                        prior.isCurrentLogin != account.isCurrentLogin
-                }) {
-                    self.startClaudeGrantRefresh(home: home, manual: false)
-                }
+                self?.queueClaudeSwapWatchRefresh(home: home, checkGrant: true)
             }
         }
         self.claudeSwapUsageWatcher = ClaudeSwapStateWatcher(
@@ -46,12 +37,58 @@ extension UsageStore {
             directory: root, filename: "umbrella-mode.json"
         ) { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isEnabled(.claude) else { return }
-                self.claudeSwapModeRevision &+= 1
+                self?.queueClaudeSwapWatchRefresh(home: home, modeOnly: true)
             }
         }
         self.claudeStatusLineWatcher = ClaudeSwapStateWatcher(
             directory: home.appendingPathComponent(".claude/usage-by-account"), filename: nil, onChange: reload)
+    }
+
+    func setClaudeSwapPopoverVisible(_ visible: Bool, home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        guard self.claudeSwapPopoverVisible != visible else { return }
+        self.claudeSwapPopoverVisible = visible
+        guard self.claudeSwapWatchRefreshTask != nil else { return }
+        self.claudeSwapWatchRefreshTask?.cancel()
+        self.claudeSwapWatchRefreshTask = nil
+        self.scheduleClaudeSwapWatchRefresh(home: home)
+    }
+
+    private func queueClaudeSwapWatchRefresh(home: URL, checkGrant: Bool = false, modeOnly: Bool = false) {
+        guard self.sessionIsActive, self.isEnabled(.claude) else { return }
+        self.claudeSwapWatchNeedsReload = self.claudeSwapWatchNeedsReload || !modeOnly
+        self.claudeSwapWatchNeedsMode = self.claudeSwapWatchNeedsMode || modeOnly
+        self.claudeSwapWatchCheckGrant = self.claudeSwapWatchCheckGrant || checkGrant
+        self.scheduleClaudeSwapWatchRefresh(home: home)
+    }
+
+    private func scheduleClaudeSwapWatchRefresh(home: URL) {
+        guard self.claudeSwapWatchRefreshTask == nil else { return }
+        let clock = ContinuousClock()
+        let interval: Duration = self.claudeSwapPopoverVisible ? .seconds(1) : .seconds(10)
+        let deadline = self.claudeSwapWatchLastRefresh?.advanced(by: interval) ?? clock.now
+        self.claudeSwapWatchRefreshTask = Task { @MainActor [weak self] in
+            if deadline > clock.now { try? await clock.sleep(until: deadline) }
+            guard let self, !Task.isCancelled else { return }
+            self.claudeSwapWatchRefreshTask = nil
+            let reload = self.claudeSwapWatchNeedsReload
+            let mode = self.claudeSwapWatchNeedsMode
+            let checkGrant = self.claudeSwapWatchCheckGrant
+            self.claudeSwapWatchNeedsReload = false
+            self.claudeSwapWatchNeedsMode = false
+            self.claudeSwapWatchCheckGrant = false
+            guard self.sessionIsActive, self.isEnabled(.claude) else { return }
+            self.claudeSwapWatchLastRefresh = clock.now
+            let previous = self.usagePoolClaudeAccounts
+            if reload { self.reloadUsagePoolClaudeCache(home: home, preserveOnEmpty: true) }
+            if mode { self.claudeSwapModeRevision &+= 1 }
+            if checkGrant, self.usagePoolClaudeAccounts.contains(where: { account in
+                guard let prior = previous.first(where: { $0.id == account.id }) else { return true }
+                return prior.claudeSignInKey != account.claudeSignInKey ||
+                    prior.isCurrentLogin != account.isCurrentLogin
+            }) {
+                self.startClaudeGrantRefresh(home: home, manual: false)
+            }
+        }
     }
 
     func reloadUsagePoolClaudeCache(
