@@ -98,7 +98,7 @@ struct GXSpendLedgerTests {
         #expect(cost.period == "Monthly")
         #expect(usage.secondary?.resetDescription == "Today: $20, 2 calls")
         #expect(usage.identity?.providerID == .gx)
-        #expect(usage.identity?.loginMethod == "Spend: $100 of $400 this month, 3 calls, 1 unpriced")
+        #expect(usage.identity?.loginMethod == "$100 spent, $300 left of $400 this month (3 calls, 1 unpriced)")
 
         let over = GXSpendLedger.summarize(data: Data(ledger.utf8), monthlyCapUSD: 50, now: Self.now)
         #expect(over.budgetUsedPercent == 100)
@@ -120,7 +120,7 @@ struct GXSpendLedgerTests {
             credits: nil,
             context: RenderContext(header: "Gemini API (gx)", status: nil, useColor: false, resetStyle: .absolute))
         #expect(output.contains("Today: $25, 2 calls"))
-        #expect(output.contains("Spend: $25 of $100 this month, 2 calls, 1 unpriced"))
+        #expect(output.contains("$25 spent, $75 left of $100 this month (2 calls, 1 unpriced)"))
         #expect(!output.contains("Resets Today"))
         #expect(!output.contains("Plan:"))
     }

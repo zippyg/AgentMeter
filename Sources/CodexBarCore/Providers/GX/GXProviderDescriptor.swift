@@ -27,7 +27,7 @@ public enum GXProviderDescriptor {
             branding: ProviderBranding(
                 iconStyle: .gx,
                 iconResourceName: "ProviderIcon-gx",
-                color: ProviderColor(red: 98 / 255, green: 129 / 255, blue: 167 / 255)),
+                color: ProviderColor(red: 171 / 255, green: 135 / 255, blue: 234 / 255)),
             tokenCost: ProviderTokenCostConfig(
                 supportsTokenCost: false,
                 noDataMessage: { "gx spend is read from the local gx-spend.jsonl ledger." }),

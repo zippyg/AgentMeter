@@ -58,8 +58,9 @@ public struct GXUsageSnapshot: Codable, Sendable, Equatable {
             resetsAt: self.resetsAt,
             updatedAt: self.updatedAt)
 
-        var login = "Spend: \(Self.usd(self.monthToDateUSD)) of \(Self.usd(self.monthlyCapUSD)) this month, "
-            + "\(Self.calls(self.monthCalls)), \(self.monthUnpricedCalls) unpriced"
+        var login = "\(Self.usd(self.monthToDateUSD)) spent, \(Self.usd(self.remainingUSD)) left of "
+            + "\(Self.usd(self.monthlyCapUSD)) this month (\(Self.calls(self.monthCalls)), "
+            + "\(self.monthUnpricedCalls) unpriced)"
         if self.skippedLines > 0 {
             login += ", \(self.skippedLines) bad lines skipped"
         }
