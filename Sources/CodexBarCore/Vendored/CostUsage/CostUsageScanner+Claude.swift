@@ -225,7 +225,7 @@ extension CostUsageScanner {
         // The account a row ran under: the latest account marker seen in this file, else the
         // claude-swap home the file lives in. Markers change mid-file when the login is switched.
         var currentAccount = initialAccount ?? Self.claudeSwapSlotAccount(fileURL: fileURL)
-        var keyedRows: [String: ClaudeUsageRow] = [:]
+        var keyedRows: [ClaudeRowKey: ClaudeUsageRow] = [:]
         var unkeyedRows: [ClaudeUsageRow] = []
 
         let maxLineBytes = 512 * 1024
@@ -324,7 +324,7 @@ extension CostUsageScanner {
                             account: currentAccount)
 
                         // Keep the final cumulative streaming chunk for each identified message.
-                        if let key = Self.claudeInFileKey(row) {
+                        if let key = Self.claudeCanonicalRowKey(row) {
                             keyedRows[key] = row
                         } else {
                             // Older logs omit IDs; treat each line as distinct to avoid dropping usage.
@@ -365,27 +365,43 @@ extension CostUsageScanner {
         fileURL.path.contains("/subagents/") ? .subagent : .parent
     }
 
-    private static func claudeCanonicalRowKey(_ row: ClaudeUsageRow) -> String? {
-        guard let messageId = row.messageId else { return nil }
+    private enum ClaudeRowKey: Hashable, Comparable {
+        case request(message: String, request: String)
+        case session(session: String, message: String)
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            switch (lhs, rhs) {
+            case let (.request(leftMessage, leftID), .request(rightMessage, rightID)):
+                (leftMessage, leftID) < (rightMessage, rightID)
+            case let (.session(leftID, leftMessage), .session(rightID, rightMessage)):
+                (leftID, leftMessage) < (rightID, rightMessage)
+            case (.request, .session): true
+            case (.session, .request): false
+            }
+        }
+    }
+
+    private static func claudeCanonicalRowKey(_ row: ClaudeUsageRow) -> ClaudeRowKey? {
+        guard let messageID = row.messageId else { return nil }
         // Copied fork history keeps request IDs even when the session ID changes.
-        if let requestId = row.requestId { return "request:\(messageId):\(requestId)" }
-        if let sessionId = row.sessionId { return "session:\(sessionId):\(messageId)" }
+        if let requestID = row.requestId { return .request(message: messageID, request: requestID) }
+        if let sessionID = row.sessionId { return .session(session: sessionID, message: messageID) }
         return nil
     }
 
     private static func mergeClaudeRows(existing: [ClaudeUsageRow], delta: [ClaudeUsageRow]) -> [ClaudeUsageRow] {
-        var keyedRows: [String: ClaudeUsageRow] = [:]
+        var keyedRows: [ClaudeRowKey: ClaudeUsageRow] = [:]
         var unkeyedRows: [ClaudeUsageRow] = []
 
         for row in existing {
-            if let key = Self.claudeInFileKey(row) {
+            if let key = Self.claudeCanonicalRowKey(row) {
                 keyedRows[key] = row
             } else {
                 unkeyedRows.append(row)
             }
         }
         for row in delta {
-            if let key = Self.claudeInFileKey(row) {
+            if let key = Self.claudeCanonicalRowKey(row) {
                 keyedRows[key] = row
             } else {
                 unkeyedRows.append(row)
@@ -393,10 +409,6 @@ extension CostUsageScanner {
         }
 
         return keyedRows.keys.sorted().compactMap { keyedRows[$0] } + unkeyedRows
-    }
-
-    private static func claudeInFileKey(_ row: ClaudeUsageRow) -> String? {
-        Self.claudeCanonicalRowKey(row)
     }
 
     private static func claudeRowWins(
@@ -413,21 +425,21 @@ extension CostUsageScanner {
     }
 
     private static func forEachReconciledClaudeRow(cache: CostUsageCache, visit: (ClaudeUsageRow) -> Void) {
-        var winners: [String: (path: String, index: Int)] = [:]
+        var winners: [ClaudeRowKey: (path: String, index: Int)] = [:]
         // Only request-less rows need aliases. Most current logs always include request IDs.
-        var unresolved: Set<String> = []
+        var unresolved: Set<ClaudeRowKey> = []
         for file in cache.files.values {
             for row in file.claudeRows ?? [] where row.requestId == nil {
                 if let key = Self.claudeCanonicalRowKey(row) { unresolved.insert(key) }
             }
         }
-        var sessionRequests: [String: String] = [:]
+        var sessionRequests: [ClaudeRowKey: ClaudeRowKey] = [:]
         if !unresolved.isEmpty {
             for file in cache.files.values {
                 for row in file.claudeRows ?? [] {
                     guard row.requestId != nil, let sessionID = row.sessionId, let messageID = row.messageId
                     else { continue }
-                    let sessionKey = "session:\(sessionID):\(messageID)"
+                    let sessionKey = ClaudeRowKey.session(session: sessionID, message: messageID)
                     guard unresolved.contains(sessionKey), let requestKey = Self.claudeCanonicalRowKey(row)
                     else { continue }
                     if let oldRequest = sessionRequests[sessionKey], oldRequest != requestKey {
