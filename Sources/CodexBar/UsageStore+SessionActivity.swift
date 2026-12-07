@@ -3,8 +3,15 @@ import Foundation
 
 @MainActor
 extension UsageStore {
+    func startBackgroundWorkAfterStatusItemAppears() {
+        guard !self.statusItemReadyForStartupWork else { return }
+        self.statusItemReadyForStartupWork = true
+        self.startAutomaticBackgroundWork(reason: "startup")
+    }
+
     func startAutomaticBackgroundWork(reason: String) {
-        guard self.startupBehavior.automaticallyStartsBackgroundWork, self.sessionIsActive else { return }
+        guard self.startupBehavior.automaticallyStartsBackgroundWork, self.sessionIsActive,
+              self.statusItemReadyForStartupWork else { return }
         TTYCommandRunner.resumeActiveProcessesAfterSessionActivation()
         self.hydrateCachedTokenSnapshots()
         self.detectVersions()

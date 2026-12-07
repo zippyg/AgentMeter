@@ -626,6 +626,10 @@ struct UsagePoolPopoverView: View {
             if let analytics = self.state.analytics {
                 AllAccountsUsageCard(
                     model: analytics, width: Self.analyticsCardWidth, showsDetails: true, hideNames: self.state.hideNames)
+                if let oldest = self.state.cachedCostDates.values.min() {
+                    Text("Oldest cached total: \(oldest.formatted(.relative(presentation: .named)))")
+                        .font(.caption).foregroundStyle(self.secondaryText)
+                }
             } else {
                 Text("No local usage history yet.").foregroundStyle(self.secondaryText)
             }
@@ -689,6 +693,10 @@ struct UsagePoolPopoverView: View {
                     Text("30 days: \(UsageFormatter.tokenCountString(cost.tokens)) tokens · \(UsageFormatter.usdString(cost.cost))")
                         .font(.subheadline).foregroundStyle(self.secondaryText)
                 } else { Text("No local history").font(.subheadline).foregroundStyle(self.secondaryText) }
+            }
+            if cost != nil, let date = self.state.cachedCostDates[provider] {
+                Text("Cached \(date.formatted(.relative(presentation: .named)))")
+                    .font(.caption).foregroundStyle(self.secondaryText)
             }
             if let cost, cost.cost > 0 {
                 Chart(daily, id: \.id) { day in

@@ -82,8 +82,10 @@ extension UsageStore {
                 self.observeSettingsChanges()
                 self.invalidateProviderAvailabilityCache()
                 self.probeLogs = [:]
-                guard self.startupBehavior.automaticallyStartsBackgroundWork, self.sessionIsActive else { return }
+                guard self.startupBehavior.automaticallyStartsBackgroundWork, self.sessionIsActive,
+                      self.statusItemReadyForStartupWork else { return }
                 self.startTimer()
+                self.startTokenTimer()
                 self.updateProviderRuntimes()
                 await self.refreshHistoricalDatasetIfNeeded()
                 await self.refreshForSettingsChange()
@@ -326,6 +328,7 @@ final class UsageStore {
     @ObservationIgnored var _test_tokenFetchTimeout: TimeInterval?
     @ObservationIgnored private let tokenFetchTimeout: TimeInterval = 10 * 60
     @ObservationIgnored let startupBehavior: StartupBehavior
+    @ObservationIgnored var statusItemReadyForStartupWork: Bool
     @ObservationIgnored let planUtilizationPersistenceCoordinator: PlanUtilizationHistoryPersistenceCoordinator
     @ObservationIgnored let sessionActivityMonitor: SessionActivityMonitor?
     @ObservationIgnored var sessionIsActive: Bool = true
@@ -344,6 +347,7 @@ final class UsageStore {
         codexAccountUsageSnapshotStore: (any CodexAccountUsageSnapshotStoring)? = nil,
         sessionQuotaNotifier: any SessionQuotaNotifying = SessionQuotaNotifier(),
         startupBehavior: StartupBehavior = .automatic,
+        deferBackgroundWorkUntilStatusItem: Bool = false,
         sessionActivityMonitor: SessionActivityMonitor? = nil,
         environmentBase: [String: String] = ProcessInfo.processInfo.environment)
     {
@@ -358,6 +362,7 @@ final class UsageStore {
         self.planUtilizationHistoryStore = planUtilizationHistoryStore
         self.sessionQuotaNotifier = sessionQuotaNotifier
         self.startupBehavior = startupBehavior.resolved(isRunningTests: Self.isRunningTestsProcess())
+        self.statusItemReadyForStartupWork = !deferBackgroundWorkUntilStatusItem
         self.sessionActivityMonitor = self.startupBehavior.automaticallyStartsBackgroundWork
             ? (sessionActivityMonitor ?? SessionActivityMonitor())
             : sessionActivityMonitor
