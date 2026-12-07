@@ -64,8 +64,7 @@ package enum CostUsageJsonl {
 
         func flushLine() {
             guard lineBytes > 0 else { return }
-            let line = Line(bytes: current, wasTruncated: truncated)
-            onLine(line)
+            onLine(Line(bytes: current, wasTruncated: truncated))
             current.removeAll(keepingCapacity: true)
             lineBytes = 0
             truncated = false
@@ -85,14 +84,13 @@ package enum CostUsageJsonl {
                 chunk.withUnsafeBytes { rawBuffer in
                     guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
                     var segmentStart = 0
-                    var index = 0
-                    while index < rawBuffer.count {
-                        if base[index] == 0x0A {
-                            appendSegment(base.advanced(by: segmentStart), count: index - segmentStart)
-                            flushLine()
-                            segmentStart = index + 1
-                        }
-                        index += 1
+                    while segmentStart < rawBuffer.count,
+                          let newline = memchr(base.advanced(by: segmentStart), 0x0A, rawBuffer.count - segmentStart)
+                    {
+                        let index = base.distance(to: newline.assumingMemoryBound(to: UInt8.self))
+                        appendSegment(base.advanced(by: segmentStart), count: index - segmentStart)
+                        flushLine()
+                        segmentStart = index + 1
                     }
                     if segmentStart < rawBuffer.count {
                         appendSegment(base.advanced(by: segmentStart), count: rawBuffer.count - segmentStart)
