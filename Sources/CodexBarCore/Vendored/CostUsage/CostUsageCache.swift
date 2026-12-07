@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Compression)
+import Compression
+#endif
 
 enum CostUsageCacheIO {
     private static let compatibleCodexProducerKeys: Set<String> = [
@@ -29,6 +32,16 @@ enum CostUsageCacheIO {
     }
 
     static func cacheFileURL(provider: UsageProvider, cacheRoot: URL? = nil) -> URL {
+        let legacy = self.legacyCacheFileURL(provider: provider, cacheRoot: cacheRoot)
+        #if canImport(Compression)
+        if provider == .claude || provider == .vertexai {
+            return legacy.deletingPathExtension().appendingPathExtension("json.lzfse")
+        }
+        #endif
+        return legacy
+    }
+
+    static func legacyCacheFileURL(provider: UsageProvider, cacheRoot: URL?) -> URL {
         let root = cacheRoot ?? self.defaultCacheRoot()
         let artifactVersion = self.artifactVersion(for: provider)
         return root
@@ -52,6 +65,16 @@ enum CostUsageCacheIO {
             compatibleProducerKeys: compatibleProducerKeys)
         {
             return decoded
+        }
+        let legacy = self.legacyCacheFileURL(provider: provider, cacheRoot: cacheRoot)
+        if legacy != url, !FileManager.default.fileExists(atPath: url.path),
+           let migrated = self.loadCache(
+               at: legacy,
+               expectedProducerKey: expectedProducerKey,
+               compatibleProducerKeys: compatibleProducerKeys)
+        {
+            self.save(provider: provider, cache: migrated, cacheRoot: cacheRoot, producerKey: producerKey)
+            return migrated
         }
         return CostUsageCache()
     }
@@ -100,24 +123,34 @@ enum CostUsageCacheIO {
 
         let tmp = dir.appendingPathComponent(".tmp-\(UUID().uuidString).json", isDirectory: false)
         do {
-            try self.write(cache, to: tmp)
-            if FileManager.default.fileExists(atPath: url.path) {
-                _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
-            } else {
-                try FileManager.default.moveItem(at: tmp, to: url)
-            }
+            try self.write(cache, to: tmp, compressed: url.pathExtension == "lzfse")
+            // Both paths are in the same directory. Rename replaces the cache atomically.
+            guard rename(tmp.path, url.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         } catch {
             try? FileManager.default.removeItem(at: tmp)
+            CostUsageScanner.log.warning(
+                "Could not save cost usage cache",
+                metadata: ["cache": url.lastPathComponent, "error": error.localizedDescription])
         }
     }
 
     private enum CacheError: Error { case invalidJSON }
 
-    // Keep the existing JSON format. The "files" dictionary holds almost all the data, so decode
-    // its members separately and let Foundation validate and decode each member and the header.
-    private static func read(at url: URL) throws -> CostUsageCache {
+    // Decode one files dictionary member at a time for both the legacy and compressed formats.
+    static func read(at url: URL) throws -> CostUsageCache {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
+        let chunkSize = 64 * 1024
+        #if canImport(Compression)
+        if url.pathExtension == "lzfse" {
+            let stream = try InputFilter<Data>(.decompress, using: .lzfse) { try handle.read(upToCount: $0) }
+            return try self.decode { try stream.readData(ofLength: chunkSize) }
+        }
+        #endif
+        return try self.decode { try handle.read(upToCount: chunkSize) }
+    }
+
+    private static func decode(readChunk: () throws -> Data?) throws -> CostUsageCache {
         let decoder = JSONDecoder()
         let filesKey = Data(#""files""#.utf8)
         var header = Data([0x7B])
@@ -134,8 +167,7 @@ enum CostUsageCacheIO {
             // A corrupt cache is rebuildable. Bound the pending member even if it has no delimiter.
             guard member.count + bytes.count <= 64 * 1024 * 1024 else {
                 CostUsageScanner.log.warning(
-                    "Cost usage cache entry exceeded 64 MiB, discarding cache",
-                    metadata: ["cache": url.lastPathComponent])
+                    "Cost usage cache entry exceeded 64 MiB, discarding cache")
                 throw CacheError.invalidJSON
             }
             member.append(base.advanced(by: bytes.startIndex), count: bytes.count)
@@ -157,8 +189,8 @@ enum CostUsageCacheIO {
             }
         }
 
-        func readChunk() throws -> Bool {
-            guard let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty else { return false }
+        func decodeChunk() throws -> Bool {
+            guard let chunk = try readChunk(), !chunk.isEmpty else { return false }
             try chunk.withUnsafeBytes { buffer in
                 let bytes = buffer.bindMemory(to: UInt8.self)
                 var start = 0
@@ -219,7 +251,7 @@ enum CostUsageCacheIO {
             }
             return true
         }
-        while try autoreleasepool(invoking: readChunk) {}
+        while try autoreleasepool(invoking: decodeChunk) {}
         guard finished, depth == 0 else { throw CacheError.invalidJSON }
         var cache = try decoder.decode(CostUsageCache.self, from: header)
         cache.files = files
@@ -230,27 +262,41 @@ enum CostUsageCacheIO {
         byte == 0x20 || byte == 0x0A || byte == 0x0D || byte == 0x09
     }
 
-    private static func write(_ cache: CostUsageCache, to url: URL) throws {
+    private static func write(_ cache: CostUsageCache, to url: URL, compressed: Bool) throws {
+        try Data().write(to: url, options: .withoutOverwriting)
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        #if canImport(Compression)
+        if compressed {
+            let stream = try OutputFilter(.compress, using: .lzfse) { data in
+                if let data { try handle.write(contentsOf: data) }
+            }
+            try self.encode(cache) { try stream.write($0) }
+            try stream.finalize()
+            try handle.close()
+            return
+        }
+        #endif
+        try self.encode(cache) { try handle.write(contentsOf: $0) }
+        try handle.close()
+    }
+
+    private static func encode(_ cache: CostUsageCache, write: (Data) throws -> Void) throws {
         let encoder = JSONEncoder()
         var metadata = cache
         metadata.files = [:]
         let header = try encoder.encode(metadata)
         guard let range = header.range(of: Data(#""files":{}"#.utf8)) else { throw CacheError.invalidJSON }
-        try Data().write(to: url, options: .withoutOverwriting)
-        let handle = try FileHandle(forWritingTo: url)
-        defer { try? handle.close() }
-        try handle.write(contentsOf: header[..<(range.upperBound - 1)])
-        var separator = Data()
-        for (path, usage) in cache.files {
+        try write(header[..<(range.upperBound - 1)])
+        let separator = Data([0x2C])
+        for (index, entry) in cache.files.enumerated() {
             try autoreleasepool {
-                let entry = try encoder.encode([path: usage])
-                try handle.write(contentsOf: separator)
-                try handle.write(contentsOf: entry.dropFirst().dropLast())
+                let member = try encoder.encode([entry.key: entry.value])
+                if index > 0 { try write(separator) }
+                try write(member.dropFirst().dropLast())
             }
-            separator = Data([0x2C])
         }
-        try handle.write(contentsOf: header[(range.upperBound - 1)...])
-        try handle.close()
+        try write(header[(range.upperBound - 1)...])
     }
 
     static func currentProducerKey(
