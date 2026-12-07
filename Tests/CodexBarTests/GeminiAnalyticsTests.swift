@@ -44,7 +44,7 @@ struct GeminiAnalyticsTests {
         }
         let data = try """
         {"timestamp":"\(stamp(0))","model":"gemini-pro","input_tokens":100,"cached_tokens":50,"output_tokens":25,"estimated_usd":1.25,"exit_code":0}
-        {"timestamp":"\(stamp(0))","model":"gemini-pro","input_tokens":20,"cached_tokens":10,"output_tokens":5,"estimated_usd":0.25,"unpriced_models":["gemini-utility"]}
+        {"timestamp":"\(stamp(0))","model":"gemini-pro","input_tokens":20,"cached_tokens":10,"output_tokens":5,"estimated_usd":0.25,"unpriced_models":["gemini-utility"],"source":"t3"}
         {"timestamp":"\(stamp(0))","model":"gemini-pro","input_tokens":10,"cached_tokens":4,"output_tokens":1,"estimated_usd":null}
         {"timestamp":"\(stamp(-1))","model":"gemini-flash","input_tokens":30,"cached_tokens":12,"output_tokens":8,"estimated_usd":0.5}
         {"timestamp":"\(stamp(-9))","model":"gemini-flash","input_tokens":30,"cached_tokens":12,"output_tokens":8,"estimated_usd":0.5}
@@ -80,7 +80,10 @@ struct GeminiAnalyticsTests {
             #expect(gemini.engines.map(\.id) == ["gemini"])
             #expect(gemini.sources.map(\.label) == ["\(NSUserName()) Gemini"])
             #expect(gemini.subscriptions.isEmpty)
-            #expect(gemini.providers.first?.users.first?.accounts.map(\.label) == ["Gemini API"])
+            let callers = gemini.providers.first?.users.first?.accounts ?? []
+            #expect(callers.map(\.label) == ["gx", "T3 Code (Neon)"])
+            #expect(callers.last?.tokens == 35 && callers.last?.cost == 0.25)
+            #expect(callers.reduce(0) { $0 + $1.tokens } == tokens)
             #expect(gemini.unpricedTokens == 50)
             #expect(gemini.unpriced.contains { $0.label == "gemini-failed" } == (window == .month))
             #expect(gemini.models.first { $0.label == "gemini-pro" }?.cost == 1.5)

@@ -213,7 +213,8 @@ public enum GXSpendLedger {
             else { return }
             allTokens += input + cached + output
             let key = AnalyticsKey(day: day, model: model, unpriced: row.isUnpriced)
-            daily[key, default: AnalyticsTotals()].add(input: input, cached: cached, output: output, cost: row.estimatedUSD ?? 0)
+            daily[key, default: AnalyticsTotals()].add(
+                input: input, cached: cached, output: output, cost: row.estimatedUSD ?? 0, source: row.source)
         }
         let entries = daily.keys.sorted {
             ($0.day, $0.model, $0.unpriced ? 1 : 0) < ($1.day, $1.model, $1.unpriced ? 1 : 0)
@@ -230,7 +231,15 @@ public enum GXSpendLedger {
             return CostUsageDailyReport.Entry(
                 date: key.day, inputTokens: totals.input, outputTokens: totals.output, cacheReadTokens: totals.cached,
                 totalTokens: tokens, requestCount: totals.calls, costUSD: totals.cost,
-                modelsUsed: [key.model], modelBreakdowns: models)
+                modelsUsed: [key.model], modelBreakdowns: models,
+                accountBreakdowns: totals.bySource.keys.sorted().map { source in
+                    let part = totals.bySource[source]!
+                    return .init(modelName: source, costUSD: part.cost, totalTokens: part.tokens,
+                        requestCount: part.calls, modelBreakdowns: [
+                            .init(modelName: key.model, costUSD: key.unpriced ? nil : part.cost,
+                                  totalTokens: part.tokens),
+                        ])
+                })
         }
         return CostUsageTokenSnapshot(
             sessionTokens: nil, sessionCostUSD: nil, last30DaysTokens: nil, last30DaysCostUSD: nil,
@@ -249,8 +258,12 @@ public enum GXSpendLedger {
         var output = 0
         var cost = 0.0
         var calls = 0
+        /// Per caller: "gx" for gx CLI calls, "t3" for T3 Code's Neon turns.
+        var bySource: [String: (tokens: Int, cost: Double, calls: Int)] = [:]
 
-        mutating func add(input: Int, cached: Int, output: Int, cost: Double) {
+        mutating func add(input: Int, cached: Int, output: Int, cost: Double, source: String) {
+            let part = self.bySource[source] ?? (0, 0, 0)
+            self.bySource[source] = (part.tokens + input + cached + output, part.cost + cost, part.calls + 1)
             self.input += input
             self.cached += cached
             self.output += output
@@ -321,11 +334,12 @@ public enum GXSpendLedger {
         let inputTokens: Int?
         let cachedTokens: Int?
         let outputTokens: Int?
+        let source: String
 
         var isUnpriced: Bool { self.estimatedUSD == nil || self.hasUnpricedModels }
 
         private enum CodingKeys: String, CodingKey {
-            case timestamp, model
+            case timestamp, model, source
             case inputTokens = "input_tokens"
             case cachedTokens = "cached_tokens"
             case outputTokens = "output_tokens"
@@ -353,6 +367,8 @@ public enum GXSpendLedger {
             self.inputTokens = tokens(.inputTokens)
             self.cachedTokens = tokens(.cachedTokens)
             self.outputTokens = tokens(.outputTokens)
+            let source = try? container.decodeIfPresent(String.self, forKey: .source)
+            self.source = source == "t3" ? "t3" : "gx"
             if let models = try? container.decodeIfPresent([String].self, forKey: .unpricedModels) {
                 self.hasUnpricedModels = !models.isEmpty
             } else if let model = try? container.decodeIfPresent(String.self, forKey: .unpricedModels) {

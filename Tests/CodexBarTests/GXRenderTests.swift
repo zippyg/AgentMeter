@@ -37,8 +37,9 @@ struct GXRenderTests {
     @Test func rendersGeminiAnalyticsAndOverview() throws {
         let now = try #require(ISO8601DateFormatter().date(from: "2026-12-07T12:00:00Z"))
         let ledger = Data("""
-        {"timestamp":"2026-12-07T08:00:00Z","model":"gemini-3-pro","input_tokens":16000,"cached_tokens":6000,"output_tokens":3000,"estimated_usd":81.15}
-        {"timestamp":"2026-12-06T08:00:00Z","model":"gemini-3-flash","input_tokens":10000,"cached_tokens":3000,"output_tokens":1000,"estimated_usd":7.50}
+        {"timestamp":"2026-12-07T08:00:00Z","model":"gemini-4-neon","input_tokens":30211,"cached_tokens":49180,"output_tokens":14696,"estimated_usd":0.32}
+        {"timestamp":"2026-12-07T09:00:00Z","model":"gemini-4-neon","input_tokens":37448,"cached_tokens":0,"output_tokens":147,"estimated_usd":0.11,"source":"t3"}
+        {"timestamp":"2026-12-06T08:00:00Z","model":"gemini-4-neon","input_tokens":9158,"cached_tokens":0,"output_tokens":2093,"estimated_usd":0.06}
         """.utf8)
         let session = RateWindow(usedPercent: 42, windowMinutes: 300,
                                  resetsAt: now.addingTimeInterval(261 * 60), resetDescription: nil)
@@ -58,7 +59,7 @@ struct GXRenderTests {
         try ledger.write(to: ledgerURL)
         let gx = try GXSpendLedger.summarize(ledgerURL: ledgerURL, monthlyCapUSD: 400, now: now).toUsageSnapshot()
         state.updateGemini(enabled: true, budget: gx.providerCost, environment: environment)
-        #expect(state.geminiBudget?.used == 88.65)
+        #expect(abs((state.geminiBudget?.used ?? 0) - 0.49) < 0.000001)
         #expect(state.geminiBilling == nil)
         try Data(GXBillingTests.fixture().utf8).write(to: directory.appendingPathComponent("gx-billing.json"))
         state.updateGemini(enabled: true, budget: gx.providerCost, environment: environment)
@@ -84,7 +85,7 @@ struct GXRenderTests {
         state.hideNames = true
         #expect(state.overviewLogin(.claude)?.session == session)
         #expect(state.overviewLogin(.codex)?.account.weekly == weekly)
-        #expect(state.providerCosts[.gx]?.tokens == 39000)
+        #expect(state.providerCosts[.gx]?.tokens == 142_933)
         #expect(state.analytics?.engines.map(\.id) == ["claude", "codex", "gemini"])
 
         guard let dir = ProcessInfo.processInfo.environment["AGENTMETER_RENDER_DIR"] else { return }

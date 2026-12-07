@@ -298,6 +298,11 @@ struct AllAccountsDashboardModel: Equatable {
                 .sorted { $0.tokens == $1.tokens ? $0.id < $1.id : $0.tokens > $1.tokens })
     }
 
+    /// Gemini's account rows are the callers that spent the API key, not logins.
+    static func geminiSourceLabel(_ key: String) -> String {
+        key == "t3" ? "T3 Code (Neon)" : "gx"
+    }
+
     private static func providerDetails(
         sources: [SharedCostUsage.Source], reports: [CostUsageDailyReport], engines: [Row],
         accountLabels: [String: String], accountKeyGroups: [[String]], privateAccountLabels: [String: String],
@@ -336,13 +341,15 @@ struct AllAccountsDashboardModel: Equatable {
                     let identity = keys.sorted().joined(separator: "|")
                     accountModels["\(row.id):\(identity)", default: []] += account.modelBreakdowns ?? []
                     let previous = accounts[identity]
-                    let label = canResolve ? accountLabels[key] ?? "Unattributed" :
+                    let label = engine.id == "gemini" ? Self.geminiSourceLabel(key) :
+                        canResolve ? accountLabels[key] ?? "Unattributed" :
                         key.hasPrefix("slot:") ? "\(user) slot \(key.dropFirst(5))" : "Unattributed"
                     accounts[identity] = Row(
                         id: "\(row.id):\(identity)", label: previous?.label ?? label,
                         tokens: (previous?.tokens ?? 0) + (account.totalTokens ?? 0),
                         cost: (previous?.cost ?? 0) + (account.costUSD ?? 0), engine: engine.id,
-                        privateLabel: previous?.privateLabel ?? (canResolve ? privateAccountLabels[key] : nil))
+                        privateLabel: previous?.privateLabel ?? (engine.id == "gemini" ? label :
+                            canResolve ? privateAccountLabels[key] : nil))
                 }
                 var accountRows = accounts.keys.sorted().enumerated().map { index, key in
                     let account = accounts[key]!
