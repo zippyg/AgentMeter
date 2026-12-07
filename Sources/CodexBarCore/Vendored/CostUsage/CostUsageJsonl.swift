@@ -1,13 +1,13 @@
 import Foundation
 
-enum CostUsageJsonl {
-    struct Line {
-        let bytes: Data
-        let wasTruncated: Bool
+package enum CostUsageJsonl {
+    package struct Line {
+        package let bytes: Data
+        package let wasTruncated: Bool
     }
 
     @discardableResult
-    static func scan(
+    package static func scan(
         fileURL: URL,
         offset: Int64 = 0,
         maxLineBytes: Int,

@@ -164,6 +164,8 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
     var menuRefreshTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     var liveAgentMenuTask: Task<Void, Never>?
     var manualRefreshTask: Task<Void, Never>?
+    var storeMenuChangeTask: Task<Void, Never>?
+    var usagePoolChangeTask: Task<Void, Never>?
     var closedMenuRebuildTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     var closedMenuRebuildTokens: [ObjectIdentifier: Int] = [:]
     var closedMenuRebuildTokenCounter = 0
@@ -546,6 +548,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
 
     private func wireBindings() {
         self.observeStoreChanges()
+        self.observeUsagePoolChanges()
         self.observeStoreIconChanges()
         self.observeIconPerfRefreshCycleChanges()
         self.observeDebugForceAnimation()
@@ -559,15 +562,44 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
             _ = self.store.menuObservationToken
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.handleObservedStoreMenuChange()
+                guard let self, !self.hasPreparedForAppShutdown else { return }
+                // Observation fires once. Rearm after the coalescing interval and read the latest state.
+                self.storeMenuChangeTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self, !Task.isCancelled else { return }
+                    self.storeMenuChangeTask = nil
+                    self.observeStoreChanges()
+                    self.handleObservedStoreMenuChange()
+                }
+            }
+        }
+    }
+
+    private func observeUsagePoolChanges() {
+        withObservationTracking {
+            self.store.observeUsagePoolInputs()
+            _ = self.settings.hidePersonalInfo
+            _ = self.settings.poolAlertsEnabled
+            _ = self.settings.configRevision
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.hasPreparedForAppShutdown else { return }
+                self.usagePoolChangeTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self, !Task.isCancelled else { return }
+                    self.usagePoolChangeTask = nil
+                    self.observeUsagePoolChanges()
+                    self.refreshUsagePoolPresentation()
+                    self.scheduleMenuBarCountdownRefreshIfNeeded()
+                }
             }
         }
     }
 
     func handleObservedStoreMenuChange() {
-        self.observeStoreChanges()
-        self.refreshUsagePoolPresentation()
+        if self.usagePoolPresentation.refreshing != self.store.isRefreshing {
+            self.usagePoolPresentation.refreshing = self.store.isRefreshing
+        }
         // In-place spinner sync for the persistent Refresh rows. Safe during menu tracking:
         // it mutates existing row views only and never rebuilds the menu.
         self.updatePersistentRefreshRowsInProgress()

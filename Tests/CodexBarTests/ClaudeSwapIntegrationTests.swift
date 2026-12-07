@@ -123,6 +123,54 @@ struct ClaudeSwapIntegrationTests {
         #expect(try await ClaudeSwapUsage.fetch(binary: nil, timeout: 1) == nil)
     }
 
+    @Test func liveRefreshRunsBeforeListAndUsesTheLiveReadingAge() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let binary = directory.appendingPathComponent("cswap")
+        let pin = directory.appendingPathComponent("cswap-pin")
+        try self.writeExecutable(#"""
+        #!/bin/sh
+        [ "$1" = list ] && [ "$2" = --json ] || exit 1
+        age=1200
+        [ ! -f "${0%/*}/refreshed" ] || age=0
+        printf '{"schemaVersion":1,"accounts":[{"number":1,"usageStatus":"ok","usageAgeSeconds":%s,"usage":{"sevenDay":{"pct":50}}}]}\n' "$age"
+        """#, to: binary)
+        try self.writeExecutable(#"""
+        #!/bin/sh
+        [ "$1" = refresh ] || exit 1
+        : > "${0%/*}/refreshed"
+        """#, to: pin)
+
+        let cached = try await ClaudeSwapUsage.fetch(binary: binary.path, timeout: 2)
+        #expect(Date().timeIntervalSince(try #require(cached?.first?.updatedAt)) > 1100)
+        let refreshBinary = try #require(ClaudeSwapUsage.pinExecutable(nextTo: binary.path, home: directory))
+        #expect(refreshBinary == pin.path)
+        let live = try await ClaudeSwapUsage.fetch(binary: binary.path, timeout: 2, refreshBinary: refreshBinary)
+        #expect(Date().timeIntervalSince(try #require(live?.first?.updatedAt)) < 10)
+        #expect(live?.first?.windows == cached?.first?.windows)
+    }
+
+    @Test func failedOrTimedOutLiveRefreshStillReadsTheCache() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let binary = directory.appendingPathComponent("cswap")
+        let pin = directory.appendingPathComponent("cswap-pin")
+        try self.writeExecutable("#!/bin/sh\nprintf '%s\\n' '{\"schemaVersion\":1,\"accounts\":[]}'\n", to: binary)
+        for command in ["exit 1", "exec /bin/sleep 30"] {
+            try self.writeExecutable("#!/bin/sh\n\(command)\n", to: pin)
+            let cached = try await ClaudeSwapUsage.fetch(
+                binary: binary.path, timeout: 2, refreshBinary: pin.path, refreshTimeout: 0.2)
+            #expect(cached?.isEmpty == true)
+        }
+    }
+
+    private func writeExecutable(_ script: String, to url: URL) throws {
+        try script.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+
     @Test func hangingFeedIsBounded() async throws {
         let script = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: script) }

@@ -240,6 +240,9 @@ struct UsagePoolPopoverTests {
             return false
         }
         try await Task.sleep(nanoseconds: 100_000_000)
+        try Data("unrelated".utf8).write(to: directory.appendingPathComponent("activity.log"), options: .atomic)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(counter.value == 0)
         // claude-swap style: write a new file and rename it over the old one.
         try Data(#"{"activeAccountNumber":1}"#.utf8).write(to: file, options: .atomic)
         #expect(try await waitForChange(after: 0))

@@ -24,7 +24,9 @@ extension UsageStore {
             Task { @MainActor [weak self] in self?.reloadUsagePoolClaudeCache(home: home) }
         }
         let root = home.appendingPathComponent(".claude-swap-backup")
-        self.claudeSwapStateWatcher = ClaudeSwapStateWatcher(directory: root) { [weak self] in
+        self.claudeSwapStateWatcher = ClaudeSwapStateWatcher(
+            directory: root, relatedFiles: ["umbrella.json", "umbrella-state.json"]
+        ) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.isEnabled(.claude) else { return }
                 let previous = self.usagePoolClaudeAccounts
@@ -41,7 +43,13 @@ extension UsageStore {
         self.claudeSwapUsageWatcher = ClaudeSwapStateWatcher(
             directory: root.appendingPathComponent("cache"), filename: "usage.json", onChange: reload)
         self.claudeSwapModeWatcher = ClaudeSwapStateWatcher(
-            directory: root, filename: "umbrella-mode.json", onChange: reload)
+            directory: root, filename: "umbrella-mode.json"
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isEnabled(.claude) else { return }
+                self.claudeSwapModeRevision &+= 1
+            }
+        }
         self.claudeStatusLineWatcher = ClaudeSwapStateWatcher(
             directory: home.appendingPathComponent(".claude/usage-by-account"), filename: nil, onChange: reload)
     }
@@ -57,7 +65,7 @@ extension UsageStore {
             noSeatHistory: history) { key in
             try? Data(contentsOf: statusLine.appendingPathComponent(key + ".json"))
         }
-        self.usagePoolClaudeAccounts = accounts
+        if self.usagePoolClaudeAccounts != accounts { self.usagePoolClaudeAccounts = accounts }
         guard !accounts.isEmpty else { return }
         var updated = [String: Date]()
         for account in accounts {
@@ -103,7 +111,7 @@ extension UsageStore {
             } else if SettingsStore.isRunningTests {
                 nil
             } else {
-                try await ClaudeSwapUsage.fetch()
+                try await ClaudeSwapUsage.fetch(forceLive: ProviderInteractionContext.current == .userInitiated)
             }
             guard self.isCurrentProviderRefreshGeneration(.claude, generation: generation) else { return true }
             let hadFeed = self.claudeSwapAccounts != nil

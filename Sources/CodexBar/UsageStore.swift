@@ -33,13 +33,30 @@ extension UsageStore {
         _ = self.versions
         _ = self.isRefreshing
         _ = self.refreshingProviders
-        _ = self.pathDebugInfo
         _ = self.statuses
-        _ = self.probeLogs
         _ = self.historicalPaceRevision
         _ = self.planUtilizationHistoryRevision
         _ = self.providerStorageFootprints
         return 0
+    }
+
+    func observeUsagePoolInputs() {
+        _ = self.snapshots
+        _ = self.errors
+        _ = self.claudeSwapAccounts
+        _ = self.usagePoolClaudeAccounts
+        _ = self.claudeSwapModeRevision
+        _ = self.codexAccountSnapshots
+        _ = self.overviewTokenSnapshots
+        _ = self.importedCostSources
+        _ = self.cachedOwnCostSources
+        _ = self.credits
+        _ = self.lastCreditsError
+        _ = self.openAIDashboard
+        _ = self.lastOpenAIDashboardError
+        _ = self.openAIDashboardRequiresLogin
+        _ = self.openAIDashboardAttachmentRevision
+        _ = self.planUtilizationHistoryRevision
     }
 
     var iconObservationToken: Int {
@@ -141,6 +158,7 @@ final class UsageStore {
     var lastSourceLabels: [UsageProvider: String] = [:]
     var lastFetchAttempts: [UsageProvider: [ProviderFetchAttempt]] = [:]
     var usagePoolClaudeAccounts: [UsagePoolForecast.Account] = []
+    var claudeSwapModeRevision = 0
     @ObservationIgnored var _test_claudeGrantRefresh: (@Sendable () async -> Void)?
     @ObservationIgnored var claudeGrantRefreshTask: Task<Void, Never>?
     @ObservationIgnored var claudeGrantRefreshPending = false

@@ -89,16 +89,40 @@ public enum ClaudeSwapUsage {
             .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    public static func fetch() async throws -> [AgentMeterProviderSnapshot]? {
-        try await self.fetch(binary: self.executable(), timeout: 10)
+    public static func fetch(forceLive: Bool = false) async throws -> [AgentMeterProviderSnapshot]? {
+        let binary = self.executable()
+        let refreshBinary = forceLive ? binary.flatMap { self.pinExecutable(nextTo: $0) } : nil
+        return try await self.fetch(binary: binary, timeout: 10, refreshBinary: refreshBinary)
     }
 
-    static func fetch(binary: String?, timeout: TimeInterval) async throws -> [AgentMeterProviderSnapshot]? {
+    static func pinExecutable(
+        nextTo binary: String, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String?
+    {
+        let directory = URL(fileURLWithPath: binary).deletingLastPathComponent()
+        return [directory, home.appendingPathComponent(".local/bin")]
+            .map { $0.appendingPathComponent("cswap-pin").path }
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    static func fetch(
+        binary: String?, timeout: TimeInterval, refreshBinary: String? = nil, refreshTimeout: TimeInterval = 20
+    ) async throws -> [AgentMeterProviderSnapshot]? {
         guard let binary else { return nil }
+        let environment = self.childEnvironment()
+        if let refreshBinary {
+            _ = try? await SubprocessRunner.run(
+                binary: refreshBinary,
+                arguments: ["refresh"],
+                environment: environment,
+                timeout: refreshTimeout,
+                standardInput: FileHandle.nullDevice,
+                label: "cswap-pin-refresh")
+            try Task.checkCancellation()
+        }
         let result = try await SubprocessRunner.run(
             binary: binary,
             arguments: ["list", "--json"],
-            environment: self.childEnvironment(),
+            environment: environment,
             timeout: timeout,
             standardInput: FileHandle.nullDevice,
             label: "cswap-list")

@@ -1,6 +1,9 @@
 import Foundation
 import Testing
 @testable import CodexBarCore
+#if canImport(Darwin)
+import Darwin
+#endif
 
 struct CostUsageCacheTests {
     @Test
@@ -130,6 +133,41 @@ struct CostUsageCacheTests {
     }
 
     @Test
+    func `streamed cache preserves quoted paths and the existing JSON format`() throws {
+        let root = try self.makeTemporaryCacheRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        let path = #"folder/"quoted", {file}\name.jsonl"#
+        var cache = CostUsageCache()
+        cache.files[path] = .init(mtimeUnixMs: 12, size: 34, days: [:], parsedBytes: 34)
+        cache.roots = ["folder": 12]
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(cache).write(to: url)
+
+        var streamed = CostUsageCacheIO.load(provider: .claude, cacheRoot: root)
+        #expect(streamed.files[path]?.parsedBytes == 34)
+        #expect(streamed.roots == cache.roots)
+        streamed.lastScanUnixMs = 123
+        CostUsageCacheIO.save(provider: .claude, cache: streamed, cacheRoot: root)
+        let decoded = try JSONDecoder().decode(CostUsageCache.self, from: Data(contentsOf: url))
+        #expect(decoded.files[path]?.size == 34)
+        #expect(decoded.roots == cache.roots)
+        #expect(decoded.lastScanUnixMs == 123)
+    }
+
+    @Test
+    func `streamed cache rejects missing delimiters after the files dictionary`() throws {
+        let root = try self.makeTemporaryCacheRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"version":1,"files":{}"lastScanUnixMs":123,"days":{}}"#.utf8).write(to: url)
+        #expect(CostUsageCacheIO.load(provider: .claude, cacheRoot: root).lastScanUnixMs == 0)
+    }
+
+    @Test
     func `current producer key uses generated parser hash for codex only`() {
         let codexKey = CostUsageCacheIO.currentProducerKey(
             provider: .codex,
@@ -157,3 +195,65 @@ struct CostUsageCacheTests {
         return root
     }
 }
+
+#if canImport(Darwin)
+struct CostUsageCacheMemoryTests {
+    @Test func largeClaudeCachePeakFootprint() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fileCount = 256
+        let rowsPerFile = 900
+        let row = #"""
+        {"dayKey":"2026-12-07","model":"claude-sonnet-4-5","sessionId":"1abc2345-1111-4000-8888-000000000000","requestId":"req_01aaaaaaaaaaaaaaaaaaaaaa","messageId":"msg_01bbbbbbbbbbbbbbbbbbbbbb","timestampUnixMs":1796659200000,"isSidechain":false,"pathRole":"parent","input":123,"cacheRead":456,"cacheCreate":0,"output":45,"costNanos":123456,"costPriced":true,"account":"slot:1"}
+        """#
+        // Build the fixture on disk one session at a time so its construction doesn't set the peak.
+        try Data(#"{"version":1,"lastScanUnixMs":123,"days":{},"files":{"#.utf8).write(to: url)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        let rows = Array(repeating: row, count: rowsPerFile).joined(separator: ",")
+        for index in 0..<fileCount {
+            let prefix = index == 0 ? "" : ","
+            let entry = #"\#(prefix)"file-\#(index).jsonl":{"mtimeUnixMs":1,"size":123,"days":{},"claudeRows":[\#(rows)]}"#
+            try handle.write(contentsOf: Data(entry.utf8))
+        }
+        try handle.write(contentsOf: Data("}}".utf8))
+        try handle.close()
+        let bytes = try #require(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        let before = try Self.peakFootprint()
+        let legacy = ProcessInfo.processInfo.environment["AGENTMETER_CACHE_MEMORY_BASELINE"] == "1"
+        let loaded = try autoreleasepool {
+            if legacy {
+                return try JSONDecoder().decode(CostUsageCache.self, from: Data(contentsOf: url))
+            }
+            return CostUsageCacheIO.load(provider: .claude, cacheRoot: root)
+        }
+        let loadPeak = try Self.peakFootprint()
+        #expect(loaded.files.count == fileCount)
+        #expect(loaded.files["file-255.jsonl"]?.claudeRows?.count == rowsPerFile)
+        if legacy {
+            try autoreleasepool { try JSONEncoder().encode(loaded).write(to: url, options: .atomic) }
+        } else {
+            CostUsageCacheIO.save(provider: .claude, cache: loaded, cacheRoot: root)
+        }
+        let peak = try Self.peakFootprint()
+        let mib = 1024 * 1024
+        print("Cache fixture (\(legacy ? "legacy" : "streamed")) \(bytes / mib) MiB, "
+            + "load peak +\((loadPeak - before) / mib) MiB, load and save peak +\((peak - before) / mib) MiB")
+        if !legacy { #expect(peak - before < 160 * mib) }
+    }
+
+    private static func peakFootprint() throws -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        #expect(result == KERN_SUCCESS)
+        return try #require(info.ledger_phys_footprint_peak > 0 ? Int(info.ledger_phys_footprint_peak) : nil)
+    }
+}
+#endif
