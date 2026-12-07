@@ -25,6 +25,7 @@ final class UsagePoolPresentation {
     }
 
     var tab: UsagePoolViewModel.Tab = .overview
+    var tabs: [UsagePoolViewModel.Tab] { UsagePoolViewModel.Tab.visible(geminiEnabled: self.geminiEnabled) }
     var scenarios: [String: UsagePoolForecast.Scenario] = [:]
     var hideNames = false
     var model = UsagePoolViewModel(now: Date(), claude: nil, codex: nil)
@@ -37,6 +38,9 @@ final class UsagePoolPresentation {
     private(set) var providerCosts: [UsageProvider: AllAccountsDashboardModel] = [:]
     private(set) var providerPlans: [UsageProvider: String] = [:]
     private(set) var codexCredits: CreditsSnapshot?
+    private(set) var geminiEnabled = false
+    private(set) var geminiBudget: ProviderCostSnapshot?
+    private(set) var geminiBilling: GXBilling?
     private(set) var creditsPurchaseURL: URL?
     var creditsUsageText: String? {
         guard let events = self.codexCredits?.events, !events.isEmpty else { return nil }
@@ -323,6 +327,13 @@ final class UsagePoolPresentation {
 
     private var fixturePaces: [UsagePoolForecast.Provider: UsagePoolForecast.Pace] = [:]
 
+    func updateGemini(enabled: Bool, budget: ProviderCostSnapshot?, environment: [String: String]) {
+        self.geminiEnabled = enabled
+        self.geminiBudget = enabled && GXSpendLedger.isAvailable(environment: environment) ? budget : nil
+        self.geminiBilling = enabled ? GXBilling.load(environment: environment) : nil
+        if !enabled, self.tab == .gemini { self.tab = .overview }
+    }
+
     func update(
         accounts: [UsagePoolForecast.Account], codex: UsageSnapshot?, sources: [SharedCostUsage.Source],
         claudeSnapshot: UsageSnapshot? = nil, labels: [String: String] = [:], accountKeyGroups: [[String]] = [], now: Date = Date(),
@@ -376,7 +387,7 @@ final class UsagePoolPresentation {
         self.rebuildAnalytics()
         self.refreshScanStatus(now: now)
         self.providerCosts = [:]
-        for (provider, scope) in [(UsageProvider.claude, AllAccountsDashboardModel.Scope.claude), (.codex, .codex)] {
+        for (provider, scope) in [(UsageProvider.claude, AllAccountsDashboardModel.Scope.claude), (.codex, .codex), (.gx, .gemini)] {
             self.providerCosts[provider] = AllAccountsDashboardModel.make(sources: sources, scope: scope, now: now)
         }
     }
@@ -489,24 +500,24 @@ final class UsagePoolPresentation {
             return true
         }
         if let index = StatusItemMenu.providerSelectionIndex(for: event),
-           UsagePoolViewModel.Tab.allCases.indices.contains(index)
+           self.tabs.indices.contains(index)
         {
-            self.tab = UsagePoolViewModel.Tab.allCases[index]
+            self.tab = self.tabs[index]
             return true
         }
         if let direction = StatusItemMenu.providerSwitcherTabNavigationDirection(for: event) {
-            self.tab = self.tab.moved(direction == .next ? 1 : -1)
+            self.tab = self.tab.moved(direction == .next ? 1 : -1, geminiEnabled: self.geminiEnabled)
             return true
         }
         guard modifiers.isDisjoint(with: [.command, .option, .control]) else { return false }
         switch event.keyCode {
-        case 123: self.tab = self.tab.moved(-1)
-        case 124: self.tab = self.tab.moved(1)
+        case 123: self.tab = self.tab.moved(-1, geminiEnabled: self.geminiEnabled)
+        case 124: self.tab = self.tab.moved(1, geminiEnabled: self.geminiEnabled)
         default:
             let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
             if key == "r" { refresh() }
-            else if let number = Int(key), (1...4).contains(number) {
-                self.tab = UsagePoolViewModel.Tab.allCases[number - 1]
+            else if let number = Int(key), (1...self.tabs.count).contains(number) {
+                self.tab = self.tabs[number - 1]
             } else { return false }
         }
         return true

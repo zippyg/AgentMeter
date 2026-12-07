@@ -887,7 +887,7 @@ struct UsagePoolPopoverTests {
     @Test func tabNavigationWrapsAndPaceBoundaryIsInclusive() throws {
         #expect(UsagePoolViewModel.Tab.overview.moved(-1) == .spend)
         #expect(UsagePoolViewModel.Tab.spend.moved(1) == .overview)
-        #expect(UsagePoolViewModel.Tab.allCases.count == 4)
+        #expect(UsagePoolViewModel.Tab.visible(geminiEnabled: false) == [.overview, .claude, .codex, .spend])
         for (used, expected) in [(50.0, "On pace"), (50.4, "On pace"), (40.0, "On pace −10"),
                                  (61.0, "Fast +11"), (39.0, "Slow −11")] {
             let account = UsagePoolForecast.Account(
@@ -1085,7 +1085,7 @@ struct UsagePoolPopoverTests {
             return state.handleKey(event, refresh: { refreshes += 1 }, close: { closes += 1 },
                                    settings: { settingsOpened += 1 })
         }
-        for (index, tab) in UsagePoolViewModel.Tab.allCases.enumerated() {
+        for (index, tab) in state.tabs.enumerated() {
             #expect(try send([18, 19, 20, 21][index], "\(index + 1)"))
             #expect(state.tab == tab)
         }
@@ -1100,7 +1100,7 @@ struct UsagePoolPopoverTests {
         #expect(closes == 1)
         #expect(try send(43, ",", modifiers: .command))
         #expect(closes == 2 && settingsOpened == 1)
-        for (index, tab) in UsagePoolViewModel.Tab.allCases.enumerated() {
+        for (index, tab) in state.tabs.enumerated() {
             #expect(try send([18, 19, 20, 21][index], "\(index + 1)", modifiers: [.command, .capsLock]))
             #expect(state.tab == tab)
         }
@@ -1125,6 +1125,16 @@ struct UsagePoolPopoverTests {
         #expect(try !send(7, "x"))
         #expect(try !send(15, "r", type: .keyUp))
         #expect(refreshes == 2)
+        state.updateGemini(enabled: true, budget: nil, environment: ["GX_BILLING_PATH": "/dev/null"])
+        #expect(state.tabs == [.overview, .claude, .codex, .gemini, .spend])
+        #expect(try send(124, ""))
+        #expect(state.tab == .gemini)
+        #expect(try send(23, "5", modifiers: .command))
+        #expect(state.tab == .spend)
+        #expect(try send(21, "4"))
+        #expect(state.tab == .gemini)
+        state.updateGemini(enabled: false, budget: nil, environment: [:])
+        #expect(state.tab == .overview)
     }
 
     @Test func tabsAcceptClicksAcrossTheirWholeArea() throws {
@@ -1150,7 +1160,7 @@ struct UsagePoolPopoverTests {
             }
         }
         // The tab strip sits under the header. Probe each tab's empty corners, not just its glyphs.
-        let tabs = UsagePoolViewModel.Tab.allCases
+        let tabs = state.tabs
         let width = (380.0 - 20 - 12) / 4
         for (index, tab) in tabs.enumerated().reversed() {
             let minX = 10 + Double(index) * (width + 4)
@@ -1319,7 +1329,7 @@ struct UsagePoolPopoverTests {
         try Self.capture(UsagePoolPopoverView(state: state).environment(\.colorScheme, .light),
                          size: NSSize(width: 380, height: 680), dark: false, to: warmup)
         try FileManager.default.removeItem(at: warmup)
-        for tab in UsagePoolViewModel.Tab.allCases {
+        for tab in state.tabs {
             let tabState = tab == .overview ? Self.overviewFixture() : state
             tabState.tab = tab
             for dark in [false, true] {
@@ -1556,7 +1566,7 @@ struct UsagePoolPopoverTests {
         }
     }
 
-    private static func capture(_ view: some View, size: NSSize, dark: Bool, to output: URL) throws {
+    static func capture(_ view: some View, size: NSSize, dark: Bool, to output: URL) throws {
         // The live panel's glass is AppKit chrome; offscreen reviews stand in a flat window fill.
         let controller = NSHostingController(rootView: view.background(Color(white: dark ? 0.16 : 0.94)))
         let host = controller.view

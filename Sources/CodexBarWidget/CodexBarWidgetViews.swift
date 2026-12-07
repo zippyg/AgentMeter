@@ -312,6 +312,7 @@ private struct ProviderSwitchChip: View {
         case .groq: "Groq"
         case .llmproxy: "LLM Proxy"
         case .deepgram: "Deepgram"
+        case .gx: "Gemini API (gx)"
         }
     }
 }
@@ -820,6 +821,8 @@ enum WidgetColors {
             Color(red: 36 / 255, green: 180 / 255, blue: 126 / 255)
         case .deepgram:
             Color(red: 10 / 255, green: 18 / 255, blue: 27 / 255)
+        case .gx:
+            Color(red: 98 / 255, green: 129 / 255, blue: 167 / 255)
         }
     }
 }

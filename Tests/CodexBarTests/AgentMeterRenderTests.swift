@@ -20,7 +20,7 @@ struct AgentMeterRenderTests {
             sources: [row], engines: [], tokenTypes: [row], models: [row], subscriptions: [row])
         let scope = AgentMeterUsageExport.Scope(model)
         let export = AgentMeterUsageExport(
-            schemaVersion: 1, generatedAt: now, windowDays: 30, all: scope, claude: scope, codex: scope)
+            schemaVersion: 1, generatedAt: now, windowDays: 30, all: scope, claude: scope, codex: scope, gemini: nil)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("usage.json")
@@ -44,10 +44,10 @@ struct AgentMeterRenderTests {
         let url = directory.appendingPathComponent("usage.json")
         let older = AgentMeterUsageExport(
             schemaVersion: 1, generatedAt: Date(timeIntervalSince1970: 1), windowDays: 30,
-            all: nil, claude: nil, codex: nil)
+            all: nil, claude: nil, codex: nil, gemini: nil)
         let newer = AgentMeterUsageExport(
             schemaVersion: 1, generatedAt: Date(timeIntervalSince1970: 2), windowDays: 30,
-            all: nil, claude: nil, codex: nil)
+            all: nil, claude: nil, codex: nil, gemini: nil)
         let started = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         let secondFinished = DispatchSemaphore(value: 0)

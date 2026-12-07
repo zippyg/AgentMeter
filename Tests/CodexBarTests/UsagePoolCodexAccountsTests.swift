@@ -62,8 +62,9 @@ struct UsagePoolCodexAccountsTests {
             .components(separatedBy: "@ViewBuilder private var claude:").first)
         #expect(state.codexFleet.readableCount == 2)
         #expect(state.codexFleet.displayedHeadroomPoints == 110)
-        #expect(overview.contains("self.fleetHeader(.codex, showsActiveLogin: true)"))
-        #expect(source.contains("accounts.firstIndex(where: UsagePoolViewModel.isInUse)"))
+        #expect(overview.contains("self.overviewCard(.codex)"))
+        #expect(!overview.contains(".gx") && !overview.contains(".gemini"))
+        #expect(state.overviewLogin(.codex)?.account.id == "system")
         #expect(!overview.contains("ForEach(Array(self.state.codexAccounts.enumerated())"))
     }
 
@@ -98,13 +99,11 @@ struct UsagePoolCodexAccountsTests {
         let source = try self.popoverSource()
         #expect(state.codexAccounts.map { state.creditCapForAccount($0) != nil } == state.codexAccounts.map { $0.id == "system" })
         // Balance and cap appear only in per-account details.
-        for (start, end) in [("@ViewBuilder private func codexRow(", "static func codexRowName"),
-                             ("private var codexStatus:", "private func bankedResetsTitle(")] {
-            let section = try #require(source.components(separatedBy: start).last?
-                .components(separatedBy: end).first)
-            #expect(!section.contains("UsagePoolCreditsView"))
-            #expect(!section.contains("self.state.codexCredits"))
-        }
+        let status = try #require(source.components(separatedBy: "@ViewBuilder private var codex:").last?
+            .components(separatedBy: "case .accountDetails:").first)
+        #expect(!status.contains("UsagePoolCreditsView"))
+        #expect(!status.contains("self.state.codexCredits"))
+        #expect(source.contains("self.creditsRow(self.state.codexAccountCredits[account.id],"))
         #expect(source.contains("cap: self.state.creditCapForAccount(account))"))
         #expect(source.contains("UsagePoolCreditsView(credits: accountCap, tint: self.codexColor, showsBalance: false)"))
     }

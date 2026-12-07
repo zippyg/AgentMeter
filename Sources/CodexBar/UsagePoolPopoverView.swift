@@ -46,6 +46,7 @@ struct UsagePoolPopoverView: View {
                     case .overview: self.overview
                     case .claude: self.claude
                     case .codex: self.codex
+                    case .gemini: self.gemini
                     case .spend: self.spend
                     }
                     ForEach(self.state.errors, id: \.self) { error in
@@ -85,8 +86,8 @@ struct UsagePoolPopoverView: View {
 
     private var tabs: some View {
         HStack(spacing: 4) {
-            ForEach(UsagePoolViewModel.Tab.allCases) { tab in
-                let provider: UsageProvider? = tab == .claude ? .claude : tab == .codex ? .codex : nil
+            ForEach(Array(self.state.tabs.enumerated()), id: \.element) { index, tab in
+                let provider = tab.provider
                 let color = provider.map { UsageMenuCardView.Model.progressColor(for: $0) } ?? .primary
                 let labelColor = provider.map { provider in
                     let base = ProviderDescriptorRegistry.descriptor(for: provider).branding.color
@@ -115,7 +116,7 @@ struct UsagePoolPopoverView: View {
                     .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
                 .buttonStyle(.plain).accessibilityAddTraits(self.state.tab == tab ? .isSelected : [])
-                .help("\(tab.rawValue), Command \(UsagePoolViewModel.Tab.allCases.firstIndex(of: tab)! + 1)")
+                .help("\(tab.rawValue), Command \(index + 1)")
             }
         }.padding(.horizontal, 10).padding(.bottom, 8)
     }
@@ -465,6 +466,76 @@ struct UsagePoolPopoverView: View {
         }
     }
 
+    @ViewBuilder private var gemini: some View {
+        let tint = UsageMenuCardView.Model.progressColor(for: .gx)
+        VStack(alignment: .leading, spacing: 9) {
+            self.brand(.gx, showsPlan: false)
+            if let budget = self.state.geminiBudget {
+                let percent = budget.limit > 0 ? min(100, budget.used / budget.limit * 100) : 100
+                let remaining = Self.geminiUSD(max(0, budget.limit - budget.used))
+                self.geminiMeter("Monthly budget", percent: percent, tint: tint,
+                                 amount: "\(Self.geminiUSD(budget.used)) of \(Self.geminiUSD(budget.limit)) · \(remaining) left")
+                if let reset = budget.resetsAt {
+                    Text("Resets \(Self.geminiDate(reset, format: "d MMM yyyy"))")
+                        .font(.system(size: 12)).foregroundStyle(self.secondaryText)
+                }
+            } else {
+                Text("No local gx spend ledger reading.").foregroundStyle(self.secondaryText)
+            }
+        }.poolCard()
+
+        VStack(alignment: .leading, spacing: 9) {
+            if let billing = self.state.geminiBilling {
+                self.geminiMeter("Credit", percent: billing.creditUsedPercent, tint: tint, amount:
+                    "\(Self.geminiUSD(billing.creditRemainingUSD)) left of \(Self.geminiUSD(billing.creditTotalUSD))")
+                Text("Expires \(Self.geminiDate(billing.creditExpires, format: "d MMM yyyy"))"
+                    + " · as of \(Self.geminiDate(billing.asOf, format: "d MMM HH:mm", timeZone: .current))")
+                    .font(.system(size: 12)).foregroundStyle(self.secondaryText)
+                if let estimate = billing.monthCostUSD {
+                    Text("Google estimate: \(Self.geminiUSD(estimate))")
+                        .font(.system(size: 12)).foregroundStyle(self.secondaryText)
+                }
+            } else {
+                Text("No Google credit data.").foregroundStyle(self.secondaryText)
+            }
+        }.poolCard()
+
+        if let analytics = self.state.providerCosts[.gx] {
+            AllAccountsUsageCard(
+                model: analytics, width: Self.analyticsCardWidth, showsDetails: true, hideNames: self.state.hideNames)
+                .poolCard()
+        }
+    }
+
+    private func geminiMeter(_ title: String, percent: Double, tint: Color, amount: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(title).fontWeight(.medium)
+                Spacer()
+                Text("\(Int(percent.rounded()))% used").font(.system(size: 12))
+            }
+            .frame(minHeight: 19)
+            UsageProgressBar(percent: percent, tint: tint, accessibilityLabel: title)
+                .accessibilityHidden(true)
+            Text(amount).font(.system(size: 12)).foregroundStyle(self.secondaryText)
+        }
+    }
+
+    private static func geminiUSD(_ amount: Double) -> String {
+        amount.formatted(.currency(code: "USD").locale(Locale(identifier: "en_US"))
+            .precision(.fractionLength(amount == amount.rounded() ? 0 : 2)))
+    }
+
+    private static func geminiDate(
+        _ date: Date, format: String, timeZone: TimeZone = TimeZone(secondsFromGMT: 0)!) -> String
+    {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_GB")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = format
+        return formatter.string(from: date)
+    }
+
     private func bankedResetsTitle(_ total: String, help: String) -> some View {
         HStack {
             Text("Banked resets").font(.system(size: 14, weight: .semibold)).help(help)
@@ -592,7 +663,8 @@ struct UsagePoolPopoverView: View {
                     .frame(width: 18, height: 18)
                     .foregroundStyle(UsageMenuCardView.Model.progressColor(for: provider)).accessibilityHidden(true)
             }
-            Text(provider == .claude ? "Claude" : "Codex").font(.system(size: 16, weight: .semibold))
+            Text(provider == .gx ? "Gemini" : provider == .claude ? "Claude" : "Codex")
+                .font(.system(size: 16, weight: .semibold))
             Spacer()
             if showsPace {
                 let position = self.providerPosition(provider)

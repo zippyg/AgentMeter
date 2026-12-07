@@ -2,7 +2,7 @@ import CodexBarCore
 import Foundation
 
 /// `agentmeter-usage.json`: This Mac's token and cost analytics for other local tools. Limits stay
-/// in `agentmeter-summary.json`; this file holds the 30-day totals the Claude and Codex tabs show.
+/// in `agentmeter-summary.json`; this file holds the 30-day totals shown in Analytics.
 /// Daily counters and display names only, written private (0600) like the summary.
 struct AgentMeterUsageExport: Codable, Equatable {
     struct Row: Codable, Equatable {
@@ -64,6 +64,7 @@ struct AgentMeterUsageExport: Codable, Equatable {
     let all: Scope?
     let claude: Scope?
     let codex: Scope?
+    let gemini: Scope?
 
     static func defaultURL() -> URL {
         AgentMeterSnapshotStore.defaultURL().deletingLastPathComponent()
@@ -107,6 +108,29 @@ extension UsageStore {
         }
     }
 
+    var geminiEnabled: Bool { self.enabledProvidersForDisplay().contains(.gx) }
+
+    func refreshGeminiUsage(now: Date, exportURL: URL = AgentMeterUsageExport.defaultURL()) async {
+        let previous = self.overviewTokenSnapshots[.gx]
+        let snapshot: CostUsageTokenSnapshot?
+        if self.geminiEnabled {
+            let url = GXSpendLedger.ledgerURL(environment: self.environmentBase)
+            snapshot = await Task.detached(priority: .utility) {
+                try? GXSpendLedger.analyticsSnapshot(ledgerURL: url, now: now)
+            }.value
+        } else {
+            snapshot = nil
+        }
+        guard self.sessionIsActive, !Task.isCancelled else { return }
+        let current = self.geminiEnabled ? snapshot : nil
+        guard previous?.daily != current?.daily ||
+            previous.map({ AllAccountsDashboardModel.dayKey(from: $0.updatedAt) }) !=
+                current.map({ AllAccountsDashboardModel.dayKey(from: $0.updatedAt) })
+        else { return }
+        self.overviewTokenSnapshots[.gx] = current
+        self.persistUsageExport(to: exportURL, now: now)
+    }
+
     /// This user's own snapshots plus every other user's shared daily counters.
     func allAccountsUsageSources(now: Date) -> [SharedCostUsage.Source] {
         [UsageProvider.claude, .codex].compactMap { provider -> SharedCostUsage.Source? in
@@ -121,7 +145,12 @@ extension UsageStore {
                 user: NSUserName(),
                 usage: .init(provider: provider, snapshot: snapshot),
                 stale: now.timeIntervalSince(snapshot.updatedAt) > SharedCostUsage.maxAge)
-        } + self.importedCostSources
+        } + self.importedCostSources + self.geminiUsageSources
+    }
+
+    private var geminiUsageSources: [SharedCostUsage.Source] {
+        guard self.geminiEnabled, let snapshot = self.overviewTokenSnapshots[.gx] else { return [] }
+        return [.init(user: NSUserName(), usage: .init(provider: .gx, snapshot: snapshot), stale: false)]
     }
 
     /// Attribution key -> subscription name ("work-1", "Personal"), from the claude-swap cards.
@@ -150,12 +179,12 @@ extension UsageStore {
         }
         return AgentMeterUsageExport(
             schemaVersion: AgentMeterUsageExport.schemaVersion, generatedAt: now, windowDays: 30,
-            all: scope(.overview), claude: scope(.claude), codex: scope(.codex))
+            all: scope(.overview), claude: scope(.claude), codex: scope(.codex), gemini: scope(.gemini))
     }
 
-    func persistUsageExport(to url: URL = AgentMeterUsageExport.defaultURL()) {
+    func persistUsageExport(to url: URL = AgentMeterUsageExport.defaultURL(), now: Date = Date()) {
         guard self.settings.costUsageEnabled else { return }
-        let export = self.makeUsageExport()
+        let export = self.makeUsageExport(now: now)
         AgentMeterUsageExportWriter.enqueue {
             try? export.write(to: url)
         }

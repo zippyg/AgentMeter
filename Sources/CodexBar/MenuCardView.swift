@@ -799,7 +799,8 @@ extension UsageMenuCardView.Model {
             input.provider == .factory ||
             input.provider == .opencodego) &&
             !input.showOptionalCreditsAndExtraUsage
-        let providerCost: ProviderCostSection? = if hidesOptionalProviderCost ||
+        // gx's budget bar already shows the same monthly spend; a second "Extra usage" block repeats it.
+        let providerCost: ProviderCostSection? = if hidesOptionalProviderCost || input.provider == .gx ||
             (input.provider == .openai && openAIAPIUsage != nil)
         {
             nil
@@ -852,6 +853,11 @@ extension UsageMenuCardView.Model {
 
     private static func usageNotes(input: Input) -> [String] {
         let subscriptionNotes = self.subscriptionMetadataNotes(snapshot: input.snapshot, provider: input.provider)
+
+        if input.provider == .gx, let snapshot = input.snapshot {
+            return [snapshot.loginMethod(for: .gx), snapshot.secondary?.resetDescription].compactMap { $0 }
+                + subscriptionNotes
+        }
 
         if input.provider == .kiro {
             return kiroUsageNotes(input: input) + subscriptionNotes
@@ -962,6 +968,7 @@ extension UsageMenuCardView.Model {
         account: AccountInfo,
         metadata: ProviderMetadata) -> String?
     {
+        if provider == .gx { return nil }
         if provider == .kiro,
            let plan = kiroPlan(snapshot: snapshot)
         {
@@ -1136,7 +1143,7 @@ extension UsageMenuCardView.Model {
                 zaiTokenDetail: zaiTokenDetail,
                 openRouterQuotaDetail: openRouterQuotaDetail))
         }
-        if input.provider != .codex, let weekly = snapshot.secondary {
+        if input.provider != .codex, input.provider != .gx, let weekly = snapshot.secondary {
             metrics.append(Self.secondaryMetric(
                 input: input,
                 weekly: weekly,

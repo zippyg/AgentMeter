@@ -29,10 +29,10 @@ struct AllAccountsDashboardModel: Equatable {
     }
 
     enum Scope: String, CaseIterable {
-        case overview, claude, codex
+        case overview, claude, codex, gemini
 
         var engines: Set<String> {
-            self == .overview ? ["claude", "codex"] : [self.rawValue]
+            self == .overview ? Set(Self.allCases.dropFirst().map(\.rawValue)) : [self.rawValue]
         }
 
         var title: String {
@@ -40,7 +40,16 @@ struct AllAccountsDashboardModel: Equatable {
             case .overview: "This Mac · All accounts"
             case .claude: "This Mac · Claude"
             case .codex: "This Mac · Codex"
+            case .gemini: "This Mac · Gemini"
             }
+        }
+    }
+
+    static func engineLabel(_ engine: String) -> String {
+        switch engine {
+        case "claude": "Claude"
+        case "gemini": "Gemini"
+        default: "Codex"
         }
     }
 
@@ -129,7 +138,7 @@ struct AllAccountsDashboardModel: Equatable {
             ($0.usage.engine, $0.user) < ($1.usage.engine, $1.user)
         }
         var registeredAccounts: [String: Row] = [:]
-        if scope != .codex {
+        if scope.engines.contains("claude") {
             for slot in accountLabels.keys.sorted() where slot.hasPrefix("slot:") {
                 guard let label = accountLabels[slot] else { continue }
                 let keys = accountKeyGroups.first { $0.contains(slot) } ?? [slot]
@@ -160,11 +169,11 @@ struct AllAccountsDashboardModel: Equatable {
                 .compactMap { $0 }.joined(separator: " · ")
             return Row(
                 id: "\(source.user)-\(source.usage.engine)",
-                label: "\(source.user) \(source.usage.engine == "claude" ? "Claude" : "Codex")",
+                label: "\(source.user) \(Self.engineLabel(source.usage.engine))",
                 tokens: totals?.totalTokens ?? 0, cost: totals?.totalCostUSD ?? 0,
                 engine: source.usage.engine, shade: source.user == NSUserName() ? 0 : 1,
                 status: status.isEmpty ? nil : status,
-                privateLabel: "User \((userNames.firstIndex(of: source.user) ?? 0) + 1) · \(source.usage.engine == "claude" ? "Claude" : "Codex")")
+                privateLabel: "User \((userNames.firstIndex(of: source.user) ?? 0) + 1) · \(Self.engineLabel(source.usage.engine))")
         }
         let dayCount = Calendar.current.dateComponents(
             [.day], from: Calendar.current.startOfDay(for: window.start(now: now)),
@@ -175,7 +184,7 @@ struct AllAccountsDashboardModel: Equatable {
             let entries = sourceReports.map { report in report.data.first { $0.date == key } }
             return Day(id: key, values: entries.map { $0?.totalTokens ?? 0 }, costs: entries.map { $0?.costUSD ?? 0 })
         }
-        // Codex reports input with its cached part included; Claude reports uncached input.
+        // Codex includes cached tokens in input. Claude and Gemini report uncached input.
         var tokenTotals = (input: 0, read: 0, write: 0, output: 0)
         for (source, sourceReport) in zip(sources, sourceReports) {
             for entry in sourceReport.data {
@@ -191,7 +200,8 @@ struct AllAccountsDashboardModel: Equatable {
         var unpricedTotals: [String: Int] = [:]
         for source in sources where !source.stale {
             for entry in source.usage.report.data where entry.date >= start && entry.date <= today {
-                for model in entry.modelBreakdowns ?? [] where model.costUSD == nil && (model.totalTokens ?? 0) > 0 {
+                for model in entry.modelBreakdowns ?? [] where model.costUSD == nil
+                    && ((model.totalTokens ?? 0) > 0 || source.usage.engine == "gemini") {
                     unpricedTotals[model.modelName, default: 0] += model.totalTokens ?? 0
                 }
             }
@@ -208,7 +218,7 @@ struct AllAccountsDashboardModel: Equatable {
         }
         // Resolve each user's slot keys before merging; fingerprints identify accounts across users.
         var subscriptionTotals = Dictionary(uniqueKeysWithValues: registeredAccounts.values.map { ($0.id, $0) })
-        if scope != .codex {
+        if scope.engines.contains("claude") {
             for (source, sourceReport) in zip(sources, sourceReports) where source.usage.engine == "claude" {
                 for entry in sourceReport.data {
                     for account in entry.accountBreakdowns ?? []
@@ -251,14 +261,16 @@ struct AllAccountsDashboardModel: Equatable {
                 && !sources.contains(where: { $0.user == NSUserName() && $0.usage.engine == provider.rawValue })
         {
             sourceRows.append(Row(
-                id: "failed-\(provider.rawValue)", label: "\(NSUserName()) \(provider == .claude ? "Claude" : "Codex")",
+                id: "failed-\(provider.rawValue)", label: "\(NSUserName()) \(Self.engineLabel(provider.rawValue))",
                 tokens: 0, cost: 0, engine: provider.rawValue, shade: 1, status: "export failed"))
         }
-        let engines: [Row] = ["claude", "codex"].filter { scope.engines.contains($0) }.map { engine in
+        let engines: [Row] = Scope.allCases.dropFirst().map(\.rawValue).filter { engine in
+            scope.engines.contains(engine) && (engine != "gemini" || sources.contains { $0.usage.engine == engine })
+        }.map { engine in
             let totals = CostUsageDailyReport.merged(zip(sources, sourceReports).compactMap {
                 $0.usage.engine == engine ? $1 : nil
             }).summary
-            return Row(id: engine, label: engine == "claude" ? "Claude" : "Codex",
+            return Row(id: engine, label: Self.engineLabel(engine),
                        tokens: totals?.totalTokens ?? 0, cost: totals?.totalCostUSD ?? 0, engine: engine)
         }
         return Self(
@@ -284,6 +296,11 @@ struct AllAccountsDashboardModel: Equatable {
                 registeredAccounts: registeredAccounts),
             unpriced: unpricedTotals.map { Row(id: "unpriced-" + $0.key, label: $0.key, tokens: $0.value, cost: 0) }
                 .sorted { $0.tokens == $1.tokens ? $0.id < $1.id : $0.tokens > $1.tokens })
+    }
+
+    /// Gemini's account rows are the callers that spent the API key, not logins.
+    static func geminiSourceLabel(_ key: String) -> String {
+        key == "t3" ? "T3 Code (Neon)" : "gx"
     }
 
     private static func providerDetails(
@@ -324,13 +341,15 @@ struct AllAccountsDashboardModel: Equatable {
                     let identity = keys.sorted().joined(separator: "|")
                     accountModels["\(row.id):\(identity)", default: []] += account.modelBreakdowns ?? []
                     let previous = accounts[identity]
-                    let label = canResolve ? accountLabels[key] ?? "Unattributed" :
+                    let label = engine.id == "gemini" ? Self.geminiSourceLabel(key) :
+                        canResolve ? accountLabels[key] ?? "Unattributed" :
                         key.hasPrefix("slot:") ? "\(user) slot \(key.dropFirst(5))" : "Unattributed"
                     accounts[identity] = Row(
                         id: "\(row.id):\(identity)", label: previous?.label ?? label,
                         tokens: (previous?.tokens ?? 0) + (account.totalTokens ?? 0),
                         cost: (previous?.cost ?? 0) + (account.costUSD ?? 0), engine: engine.id,
-                        privateLabel: previous?.privateLabel ?? (canResolve ? privateAccountLabels[key] : nil))
+                        privateLabel: previous?.privateLabel ?? (engine.id == "gemini" ? label :
+                            canResolve ? privateAccountLabels[key] : nil))
                 }
                 var accountRows = accounts.keys.sorted().enumerated().map { index, key in
                     let account = accounts[key]!
@@ -345,11 +364,13 @@ struct AllAccountsDashboardModel: Equatable {
                 let cost = row.cost - accountRows.reduce(0) { $0 + $1.cost }
                 // A missing account split is reported as unallocated counters, never assigned to the current login.
                 if tokens > 0 || cost > 0.000001 || accountRows.isEmpty {
-                    let codexAccount = engine.id == "codex" && accountRows.isEmpty
-                    accountRows.append(Row(id: "\(row.id):unattributed", label: codexAccount ? "Codex account" : "Unattributed",
-                        tokens: max(0, tokens), cost: max(0, cost), engine: engine.id,
-                        status: nil,
-                        privateLabel: codexAccount ? "Codex account" : "Unattributed"))
+                    let label = switch engine.id {
+                    case "gemini": "Gemini API"
+                    case "codex" where accountRows.isEmpty: "Codex account"
+                    default: "Unattributed"
+                    }
+                    accountRows.append(Row(id: "\(row.id):unattributed", label: label,
+                        tokens: max(0, tokens), cost: max(0, cost), engine: engine.id, privateLabel: label))
                 }
                 let nestedModels = Dictionary(uniqueKeysWithValues: accountRows.map { account in
                     let recorded = accountModels[account.id] ?? []
@@ -734,10 +755,16 @@ struct AllAccountsUsageCard: View {
             if let rate = self.model.cacheHitRate {
                 Text("Cache hit \(Int((rate * 100).rounded()))%")
             }
+            let includesGemini = self.model.engines.contains { $0.id == "gemini" }
             if self.model.unpriced.isEmpty {
-                Text("Priced at models.dev rates")
+                if includesGemini {
+                    Text(self.model.scope == .gemini ? "Estimates from the gx ledger" : "Estimates from models.dev and the gx ledger")
+                } else {
+                    Text("Priced at models.dev rates")
+                }
             } else {
-                Text("Unpriced, counted as $0: " + self.model.unpriced.prefix(3).map {
+                let prefix = includesGemini ? "Some costs unavailable: " : "Unpriced, counted as $0: "
+                Text(prefix + self.model.unpriced.prefix(3).map {
                     "\($0.label) \(UsageFormatter.tokenCountString($0.tokens))"
                 }.joined(separator: ", ") + (self.model.unpriced.count > 3 ? ", and more" : ""))
                 .foregroundStyle(Color.orange)
@@ -782,7 +809,7 @@ struct AllAccountsUsageCard: View {
         }
         if let label = row.privateLabel { return label }
         if let index = self.model.sources.firstIndex(where: { $0.id == row.id }) {
-            return "Source \(index + 1) · \(row.engine == "claude" ? "Claude" : "Codex")"
+            return "Source \(index + 1) · \(AllAccountsDashboardModel.engineLabel(row.engine))"
         }
         if let index = self.model.subscriptions.firstIndex(where: { $0.id == row.id }) {
             return "Login \(index + 1)"
@@ -791,7 +818,8 @@ struct AllAccountsUsageCard: View {
     }
 
     func color(_ row: AllAccountsDashboardModel.Row) -> Color {
-        let base = UsageMenuCardView.Model.progressColor(for: row.engine == "claude" ? .claude : .codex)
+        let provider: UsageProvider = row.engine == "gemini" ? .gx : UsageProvider(rawValue: row.engine) ?? .codex
+        let base = UsageMenuCardView.Model.progressColor(for: provider)
         if row.engine == "claude", row.shade != 0 {
             return self.colorScheme == .dark
                 ? Color(red: 1, green: 0.75, blue: 0.48) : Color(red: 0.55, green: 0.25, blue: 0.08)

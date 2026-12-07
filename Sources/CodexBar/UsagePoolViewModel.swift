@@ -3,10 +3,23 @@ import Foundation
 
 struct UsagePoolViewModel {
     enum Tab: String, CaseIterable, Identifiable {
-        case overview = "Overview", claude = "Claude", codex = "Codex", spend = "Analytics"
+        case overview = "Overview", claude = "Claude", codex = "Codex", gemini = "Gemini", spend = "Analytics"
         var id: String { self.rawValue }
-        func moved(_ offset: Int) -> Self {
-            let tabs = Self.allCases
+        var provider: UsageProvider? {
+            switch self {
+            case .claude: .claude
+            case .codex: .codex
+            case .gemini: .gx
+            case .overview, .spend: nil
+            }
+        }
+
+        static func visible(geminiEnabled: Bool) -> [Self] {
+            self.allCases.filter { geminiEnabled || $0 != .gemini }
+        }
+
+        func moved(_ offset: Int, geminiEnabled: Bool = false) -> Self {
+            let tabs = Self.visible(geminiEnabled: geminiEnabled)
             let index = tabs.firstIndex(of: self) ?? 0
             return tabs[(index + offset + tabs.count) % tabs.count]
         }

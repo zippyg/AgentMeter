@@ -66,7 +66,7 @@ public struct SharedCostUsage: Codable, Sendable {
         public let daily: [Day]
 
         public init(provider: UsageProvider, snapshot: CostUsageTokenSnapshot) {
-            self.engine = provider.rawValue
+            self.engine = provider == .gx ? "gemini" : provider.rawValue
             self.generatedAt = snapshot.updatedAt
             self.daily = snapshot.daily.map(Day.init)
         }
