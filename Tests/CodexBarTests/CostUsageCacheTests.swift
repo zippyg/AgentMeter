@@ -299,10 +299,16 @@ struct CostUsageCacheMemoryTests {
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTMETER_PROFILE_CLAUDE_SCAN"] != nil))
     func measureClaudeScanOnLocalCorpus() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let warm = ProcessInfo.processInfo.environment["AGENTMETER_PROFILE_CLAUDE_SCAN"] == "warm"
-        if warm {
+        let environment = ProcessInfo.processInfo.environment
+        let suppliedRoot = environment["AGENTMETER_PROFILE_CACHE_ROOT"].map { URL(fileURLWithPath: $0) }
+        let root = suppliedRoot ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            if suppliedRoot == nil { try? FileManager.default.removeItem(at: root) }
+        }
+        let warm = environment["AGENTMETER_PROFILE_CLAUDE_SCAN"] == "warm"
+        let compact = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        let usingCompact = warm && FileManager.default.fileExists(atPath: compact.path)
+        if warm, !usingCompact {
             let source = try #require(ProcessInfo.processInfo.environment["AGENTMETER_CACHE_MEMORY_SOURCE"])
             let url = CostUsageCacheIO.legacyCacheFileURL(provider: .claude, cacheRoot: root)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -322,7 +328,8 @@ struct CostUsageCacheMemoryTests {
         let memory = try Self.vmInfo()
         let cpuSeconds = Double(Darwin.clock() - cpuStart) / Double(CLOCKS_PER_SEC)
         #expect(!daily.data.isEmpty)
-        print("Claude corpus \(warm ? "with installed cache migration" : "cold"): "
+        let mode = usingCompact ? "warm" : warm ? "with installed cache migration" : "cold"
+        print("Claude corpus \(mode): "
             + "\(start.duration(to: clock.now)), CPU \(cpuSeconds) seconds, "
             + "peak \(memory.ledger_phys_footprint_peak) bytes, settled RSS \(memory.resident_size) bytes, "
             + "footprint \(memory.phys_footprint) bytes")
