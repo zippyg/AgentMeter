@@ -523,16 +523,14 @@ extension StatusItemController {
     @discardableResult
     private func addOverviewRows(
         to menu: NSMenu,
-        enabledProviders: [UsageProvider],
+        providers: [UsageProvider],
         menuWidth: CGFloat,
         captureMenu: NSMenu? = nil) -> Bool
     {
         // Rows may be built into a detached scratch menu for in-place reconciliation;
         // interaction closures must always reference the live menu they end up serving.
         let interactionMenu = captureMenu ?? menu
-        let overviewProviders = self.settings.reconcileMergedOverviewSelectedProviders(
-            activeProviders: enabledProviders)
-        let rows: [(provider: UsageProvider, model: UsageMenuCardView.Model)] = overviewProviders
+        let rows: [(provider: UsageProvider, model: UsageMenuCardView.Model)] = providers
             .compactMap { provider in
                 guard let model = self.menuCardModel(for: provider) else { return nil }
                 guard !model.isOverviewErrorOnly else { return nil }
@@ -747,8 +745,16 @@ extension StatusItemController {
         if switcherSelection == .overview {
             menu.addItem(self.makeLiveAgentCountItem())
             self.addAllAccountsUsageCard(to: menu, scope: .overview, width: context.menuWidth)
-            if !self.addAgentMeterSummaryIfNeeded(to: menu, width: context.menuWidth) {
-                self.addOverviewEmptyState(to: menu, enabledProviders: self.store.enabledProvidersForDisplay())
+            let addedSummary = self.addAgentMeterSummaryIfNeeded(to: menu, width: context.menuWidth)
+            let enabledProviders = self.store.enabledProvidersForDisplay()
+            let overviewProviders = self.settings.resolvedMergedOverviewProviders(activeProviders: enabledProviders)
+            let addedRows = self.addOverviewRows(
+                to: menu,
+                providers: overviewProviders.filter { $0 == .gx },
+                menuWidth: context.menuWidth,
+                captureMenu: captureMenu)
+            if !addedSummary, !addedRows {
+                self.addOverviewEmptyState(to: menu, enabledProviders: enabledProviders)
             }
             menu.addItem(.separator())
         } else {

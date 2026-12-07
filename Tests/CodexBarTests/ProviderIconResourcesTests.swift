@@ -34,6 +34,7 @@ struct ProviderIconResourcesTests {
             "groq",
             "llmproxy",
             "deepgram",
+            "gx",
             "ollama",
         ]
         for slug in slugs {

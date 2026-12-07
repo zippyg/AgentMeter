@@ -105,6 +105,12 @@ enum CLIRenderer {
         lines: inout [String])
     {
         guard let weekly = snapshot.secondary else { return }
+        if provider == .gx {
+            if let detail = weekly.resetDescription {
+                lines.append(self.subtleLine(detail, useColor: context.useColor))
+            }
+            return
+        }
         self.appendRateWindowLines(
             provider: provider,
             title: labels.secondary,
@@ -247,6 +253,10 @@ enum CLIRenderer {
             }
             for detail in kiloLogin.details {
                 lines.append(self.labelValueLine("Activity", value: detail, useColor: context.useColor))
+            }
+        } else if provider == .gx {
+            if let summary = snapshot.loginMethod(for: .gx) {
+                lines.append(self.subtleLine(summary, useColor: context.useColor))
             }
         } else if let plan = snapshot.loginMethod(for: provider),
                   !plan.isEmpty,
