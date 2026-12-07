@@ -26,6 +26,7 @@ extension StatusItemController {
 
     func trackLiveAgents(in menu: NSMenu) {
         self.liveAgentMenuTask?.cancel()
+        // Processes can exit without writing a session file. Poll only while the count is on screen.
         self.liveAgentMenuTask = Task { @MainActor [weak menu] in
             while !Task.isCancelled, let menu {
                 if menu.items.contains(where: { $0.identifier == Self.liveAgentsMenuID }) {

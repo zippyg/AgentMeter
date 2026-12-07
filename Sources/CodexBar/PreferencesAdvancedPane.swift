@@ -129,6 +129,7 @@ struct AgentMeterPhonePane: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 SettingsSection(title: "iPhone") {
+                    // Pairing can complete on the phone without a local settings change.
                     TimelineView(.periodic(from: .now, by: 2)) { _ in
                         let count = AgentMeterBridgeTokenStore.pairedDeviceCount()
                         Text("\(count) paired \(count == 1 ? "phone" : "phones")")
@@ -170,6 +171,7 @@ struct AgentMeterPhonePairingSheet: View {
             Text(self.invitation.code)
                 .font(.system(size: 44, weight: .semibold, design: .monospaced))
                 .textSelection(.enabled)
+            // The pairing session can use up its code before the sheet closes.
             TimelineView(.periodic(from: .now, by: 1)) { _ in
                 if AgentMeterBridgePairingCoordinator.shared.isCodeUsedUp(sessionID: self.invitation.sessionID) {
                     Text("This code was used up. Make a new one.")

@@ -64,6 +64,7 @@ extension StatusItemController {
         if blinkingEnabled, shouldBlink {
             if self.blinkTask == nil {
                 self.seedBlinkStatesIfNeeded()
+                // The optional blink animation wakes at its next frame or scheduled blink.
                 self.blinkTask = Task { [weak self] in
                     while !Task.isCancelled {
                         let delay = await MainActor.run {

@@ -15,6 +15,7 @@ struct AgentMeterPhoneAlertsSettings: View {
 
     var body: some View {
         SettingsSection(title: "Phone alerts", caption: self.keyAdded ? "Apple push key added" : "No Apple push key added") {
+            // A phone can register independently while this settings section is visible.
             TimelineView(.periodic(from: .now, by: 2)) { _ in
                 let count = AgentMeterBridgeRuntimeStore.pushDevices().count
                 Text("\(count) \(count == 1 ? "phone" : "phones") registered")

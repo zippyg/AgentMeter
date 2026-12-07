@@ -123,6 +123,7 @@ struct UsagePoolPopoverView: View {
 
     @ViewBuilder private var overview: some View {
         self.overallPaceGauge.poolCard().task {
+            // The Overview count must notice process exits even when the usage logs are quiet.
             guard let readLiveAgents = self.readLiveAgents else { return }
             while !Task.isCancelled {
                 let latest = await Task.detached(priority: .utility, operation: readLiveAgents).value
