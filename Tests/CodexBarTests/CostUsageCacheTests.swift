@@ -270,7 +270,7 @@ struct CostUsageCacheMemoryTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let url = CostUsageCacheIO.legacyCacheFileURL(provider: .claude, cacheRoot: root)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try FileManager.default.linkItem(at: URL(fileURLWithPath: source), to: url)
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: source), to: url)
         let compact = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
         let legacyBytes = try #require(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
         let mode = ProcessInfo.processInfo.environment["AGENTMETER_CACHE_MEMORY_BASELINE"] == "1"

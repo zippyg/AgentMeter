@@ -181,8 +181,7 @@ enum CostUsageCacheIO {
                 try autoreleasepool {
                     member.insert(0x7B, at: member.startIndex)
                     member.append(0x7D)
-                    let entry = try decoder.decode([String: CostUsageFileUsage].self, from: member)
-                    guard entry.count == 1, let (path, usage) = entry.first else { throw CacheError.invalidJSON }
+                    let (path, usage) = try Self.decodeFileRecord(member, decoder: decoder)
                     files[path] = usage
                 }
             } else {
@@ -276,12 +275,33 @@ enum CostUsageCacheIO {
         var cache = try decoder.decode(CostUsageCache.self, from: header)
         while try autoreleasepool(invoking: {
             guard let data = try record() else { return false }
-            let entries = try decoder.decode([String: CostUsageFileUsage].self, from: data)
-            guard entries.count == 1, let (path, usage) = entries.first else { throw CacheError.invalidRecord }
+            let (path, usage) = try Self.decodeFileRecord(data, decoder: decoder)
             cache.files[path] = usage
             return true
         }) {}
         return cache
+    }
+
+    private static func decodeFileRecord(_ data: Data, decoder: JSONDecoder) throws -> (String, CostUsageFileUsage) {
+        var entries = try decoder.decode([String: CostUsageFileUsage].self, from: data)
+        guard entries.count == 1, let path = entries.keys.first, var usage = entries.removeValue(forKey: path)
+        else { throw CacheError.invalidRecord }
+        // Session IDs and account/model names recur in most rows of a transcript. Share the storage
+        // within this file without keeping an unbounded intern table across the corpus.
+        var strings: [String: String] = [:]
+        func shared(_ value: String) -> String {
+            if let existing = strings[value] { return existing }
+            strings[value] = value
+            return value
+        }
+        usage.claudeRows?.withUnsafeMutableBufferPointer { rows in
+            for index in rows.indices {
+                rows[index].model = shared(rows[index].model)
+                if let session = rows[index].sessionId { rows[index].sessionId = shared(session) }
+                if let account = rows[index].account { rows[index].account = shared(account) }
+            }
+        }
+        return (path, usage)
     }
 
     private static func encodeRecords(_ cache: CostUsageCache, write: (Data) throws -> Void) throws {
