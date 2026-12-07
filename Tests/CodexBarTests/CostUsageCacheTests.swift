@@ -297,6 +297,37 @@ struct CostUsageCacheMemoryTests {
             + "settled RSS \(memory.resident_size) bytes, footprint \(memory.phys_footprint) bytes")
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTMETER_PROFILE_CLAUDE_SCAN"] != nil))
+    func measureClaudeScanOnLocalCorpus() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let warm = ProcessInfo.processInfo.environment["AGENTMETER_PROFILE_CLAUDE_SCAN"] == "warm"
+        if warm {
+            let source = try #require(ProcessInfo.processInfo.environment["AGENTMETER_CACHE_MEMORY_SOURCE"])
+            let url = CostUsageCacheIO.legacyCacheFileURL(provider: .claude, cacheRoot: root)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: URL(fileURLWithPath: source), to: url)
+        }
+        let now = Date()
+        let since = try #require(Calendar.current.date(byAdding: .day, value: -29, to: now))
+        let clock = ContinuousClock()
+        let start = clock.now
+        let cpuStart = Darwin.clock()
+        let daily = try await CostUsageScanExecutor.run { check in
+            var options = CostUsageScanner.Options(cacheRoot: root, claudeLogProviderFilter: .excludeVertexAI)
+            options.refreshMinIntervalSeconds = 0
+            return try CostUsageScanner.loadDailyReportCancellable(
+                provider: .claude, since: since, until: now, now: now, options: options, checkCancellation: check)
+        }
+        let memory = try Self.vmInfo()
+        let cpuSeconds = Double(Darwin.clock() - cpuStart) / Double(CLOCKS_PER_SEC)
+        #expect(!daily.data.isEmpty)
+        print("Claude corpus \(warm ? "with installed cache migration" : "cold"): "
+            + "\(start.duration(to: clock.now)), CPU \(cpuSeconds) seconds, "
+            + "peak \(memory.ledger_phys_footprint_peak) bytes, settled RSS \(memory.resident_size) bytes, "
+            + "footprint \(memory.phys_footprint) bytes")
+    }
+
     private static func peakFootprint() throws -> Int {
         let peak = try Self.vmInfo().ledger_phys_footprint_peak
         return try #require(peak > 0 ? Int(peak) : nil)
