@@ -108,6 +108,10 @@ struct AgentMeterWidgetView: View {
                         Text("Gemini \(agents.gemini.summary)")
                     }
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(
+                    "Claude, \(agents.claude.accessibilitySummary). Codex, \(agents.codex.accessibilitySummary). "
+                        + "Gemini, \(agents.gemini.accessibilitySummary).")
             }
             ViewThatFits(in: .horizontal) {
                 if self.family != .systemSmall, let seat {

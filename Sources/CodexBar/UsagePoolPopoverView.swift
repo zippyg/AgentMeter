@@ -253,10 +253,10 @@ struct UsagePoolPopoverView: View {
     }
 
     private func liveAgentTotal(_ engine: String, count: LiveAgentCount.Breakdown, color: Color) -> some View {
-        let subagents = count.subagents > 0 ? " + \(count.subagents.formatted()) sub" : ""
+        let summary = count.subagents > 0 ? count.summary : count.sessions.formatted()
         return HStack(spacing: 4) {
             Circle().fill(color).frame(width: 6, height: 6)
-            Text("\(engine) \(count.sessions.formatted())\(subagents)")
+            Text("\(engine) \(summary)")
         }
         .foregroundStyle(self.secondaryText)
     }
