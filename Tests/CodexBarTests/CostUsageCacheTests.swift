@@ -237,14 +237,14 @@ struct CostUsageCacheMemoryTests {
         let legacy = ProcessInfo.processInfo.environment["AGENTMETER_CACHE_MEMORY_BASELINE"] == "1"
         let clock = ContinuousClock()
         let start = clock.now
-        let (files, rows) = try autoreleasepool {
+        let (files, loadedRows) = try autoreleasepool {
             let loaded = try legacy ? CostUsageCacheIO.read(at: url)
                 : CostUsageCacheIO.load(provider: .claude, cacheRoot: root)
             return (loaded.files.count, loaded.files["file-255.jsonl"]?.claudeRows?.count)
         }
         let firstLoad = start.duration(to: clock.now)
         #expect(files == fileCount)
-        #expect(rows == rowsPerFile)
+        #expect(loadedRows == rowsPerFile)
         let peak = try Self.peakFootprint()
         let mib = 1024 * 1024
         if legacy {
