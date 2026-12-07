@@ -69,10 +69,14 @@ struct CodexHistoricalDataset {
 }
 
 actor HistoricalUsageHistoryStore {
+    private static let log = CodexBarLog.logger(LogCategories.tokenCost)
     private static let schemaVersion = 1
     private static let writeInterval: TimeInterval = 30 * 60
     private static let writeDeltaThreshold: Double = 1
     private static let retentionDays: TimeInterval = 56 * 24 * 60 * 60
+    private static let maximumRecords = 32768
+    private static let historyTailBytes: Int64 = 8 * 1024 * 1024
+    private static let maximumRecordBytes = 16 * 1024
     private static let minimumWeekSamples = 6
     private static let boundaryCoverageWindow: TimeInterval = 24 * 60 * 60
     private static let backfillWindowCapWeeks = 8
@@ -85,6 +89,7 @@ actor HistoricalUsageHistoryStore {
     private let fileURL: URL
     private var records: [HistoricalUsageRecord] = []
     private var loaded = false
+    private var loadWasTruncated = false
 
     init(fileURL: URL? = nil) {
         self.fileURL = fileURL ?? HistoricalUsageHistoryStore.defaultFileURL()
@@ -299,29 +304,42 @@ actor HistoricalUsageHistoryStore {
     private func pruneOldRecords(now: Date) {
         let cutoff = now.addingTimeInterval(-Self.retentionDays)
         self.records.removeAll { $0.sampledAt < cutoff }
+        if self.records.count > Self.maximumRecords {
+            self.records.sort { $0.sampledAt < $1.sampledAt }
+            self.records.removeFirst(self.records.count - Self.maximumRecords)
+        }
     }
 
     private func ensureLoaded() {
         guard !self.loaded else { return }
         self.loaded = true
-        self.records = self.readRecordsFromDisk()
-        self.pruneOldRecords(now: .init())
+        let now = Date()
+        self.records = self.readRecordsFromDisk(now: now)
+        if self.records.count > Self.maximumRecords { self.loadWasTruncated = true }
+        if self.loadWasTruncated {
+            Self.log.warning("Usage history load was truncated, skipping disk rewrites")
+        }
+        self.pruneOldRecords(now: now)
     }
 
-    private func readRecordsFromDisk() -> [HistoricalUsageRecord] {
-        guard let data = try? Data(contentsOf: self.fileURL), !data.isEmpty else { return [] }
-        guard let text = String(data: data, encoding: .utf8) else { return [] }
-
+    private func readRecordsFromDisk(now: Date) -> [HistoricalUsageRecord] {
+        guard let size = try? self.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return [] }
+        let offset = max(0, Int64(size) - Self.historyTailBytes)
+        self.loadWasTruncated = offset > 0
+        let cutoff = now.addingTimeInterval(-Self.retentionDays)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         var decoded: [HistoricalUsageRecord] = []
-        decoded.reserveCapacity(text.count / 80)
-
-        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty, let lineData = line.data(using: .utf8) else { continue }
-            guard var record = try? decoder.decode(HistoricalUsageRecord.self, from: lineData) else { continue }
-            record = HistoricalUsageRecord(
+        // The file is chronological. A partial first line in the tail fails decoding normally.
+        _ = try? CostUsageJsonl.scan(
+            fileURL: self.fileURL, offset: offset, maxLineBytes: Self.maximumRecordBytes,
+            prefixBytes: Self.maximumRecordBytes
+        ) { line in
+            guard !line.wasTruncated,
+                  let record = try? decoder.decode(HistoricalUsageRecord.self, from: line.bytes),
+                  record.sampledAt >= cutoff
+            else { return }
+            decoded.append(HistoricalUsageRecord(
                 v: record.v,
                 provider: record.provider,
                 windowKind: record.windowKind,
@@ -330,13 +348,13 @@ actor HistoricalUsageHistoryStore {
                 sampledAt: record.sampledAt,
                 usedPercent: Self.clamp(record.usedPercent, lower: 0, upper: 100),
                 resetsAt: Self.normalizeReset(record.resetsAt),
-                windowMinutes: record.windowMinutes)
-            decoded.append(record)
+                windowMinutes: record.windowMinutes))
         }
         return decoded
     }
 
     private func persist() {
+        guard !self.loadWasTruncated else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]

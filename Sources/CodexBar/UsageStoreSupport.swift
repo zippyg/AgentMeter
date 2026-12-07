@@ -3,6 +3,7 @@ import Foundation
 
 final class ProviderRefreshTaskState: @unchecked Sendable {
     let generation: UInt64
+    let forceClaudeLive: Bool
 
     private let lock = NSLock()
     private var task: Task<Void, Never>?
@@ -10,8 +11,9 @@ final class ProviderRefreshTaskState: @unchecked Sendable {
     private var completed = false
     private var retryRequired = false
 
-    init(generation: UInt64) {
+    init(generation: UInt64, forceClaudeLive: Bool = false) {
         self.generation = generation
+        self.forceClaudeLive = forceClaudeLive
     }
 
     func install(task: Task<Void, Never>) {

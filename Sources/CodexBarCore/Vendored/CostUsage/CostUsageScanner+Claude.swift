@@ -92,40 +92,55 @@ extension CostUsageScanner {
         home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [(at: Int64, slot: Int)]
     {
         let url = home.appendingPathComponent(".claude-swap-backup/claude-swap.log")
+        let formatter = self.claudeSwapLogDateFormatter(timeZone: .current)
+        var timeline: [(at: Int64, slot: Int)] = []
         // Python's RotatingFileHandler uses .1 for the newest backup. Missing rotations are OK.
-        return (0...9).reversed().flatMap { rotation -> [(at: Int64, slot: Int)] in
+        for rotation in (0...9).reversed() {
             let file = rotation == 0 ? url : url.appendingPathExtension(String(rotation))
-            guard let data = try? Data(contentsOf: file, options: .mappedIfSafe), data.count <= 64 * 1024 * 1024,
-                  let text = String(data: data, encoding: .utf8) else { return [] }
-            return self.parseClaudeSwapTimeline(text)
-        }.sorted { $0.at < $1.at }
+            guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size <= 64 * 1024 * 1024 else { continue }
+            _ = try? CostUsageJsonl.scan(fileURL: file, maxLineBytes: 16 * 1024, prefixBytes: 16 * 1024) { line in
+                guard let text = String(data: line.bytes, encoding: .utf8),
+                      let entry = self.claudeSwapTimelineEntry(text[...], formatter: formatter) else { return }
+                timeline.append(entry)
+            }
+        }
+        return timeline.sorted { $0.at < $1.at }
     }
 
     static func parseClaudeSwapTimeline(_ text: String, timeZone: TimeZone = .current) -> [(at: Int64, slot: Int)] {
+        let formatter = self.claudeSwapLogDateFormatter(timeZone: timeZone)
+        return text.split(separator: "\n").compactMap {
+            self.claudeSwapTimelineEntry($0, formatter: formatter)
+        }.sorted { $0.at < $1.at }
+    }
+
+    private static func claudeSwapLogDateFormatter(timeZone: TimeZone) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = timeZone
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        var timeline: [(at: Int64, slot: Int)] = []
-        for line in text.split(separator: "\n") {
-            guard let delimiter = line.range(of: " - INFO - ") else { continue }
-            let message = line[delimiter.upperBound...]
-            let slot: Int?
-            if message.hasPrefix("Switched from account ") {
-                let parts = message.dropFirst("Switched from account ".count).split(separator: " ")
-                guard parts.count >= 3, parts[1] == "to", Int(parts[0]) != nil else { continue }
-                slot = Int(parts[2])
-            } else if message.hasPrefix("Added account "), let colon = message.firstIndex(of: ":") {
-                // Saving the current login activates it. Adding an imported credential logs a source before the colon.
-                slot = Int(message[message.index(message.startIndex, offsetBy: "Added account ".count)..<colon])
-            } else {
-                continue
-            }
-            guard let slot, slot > 0, let date = formatter.date(from: String(line.prefix(19))) else { continue }
-            let at = Int64(date.timeIntervalSince1970 * 1000)
-            timeline.append((at: at, slot: slot))
+        return formatter
+    }
+
+    private static func claudeSwapTimelineEntry(
+        _ line: Substring, formatter: DateFormatter) -> (at: Int64, slot: Int)?
+    {
+        guard let delimiter = line.range(of: " - INFO - ") else { return nil }
+        let message = line[delimiter.upperBound...]
+        let slot: Int?
+        if message.hasPrefix("Switched from account ") {
+            let parts = message.dropFirst("Switched from account ".count).split(separator: " ", maxSplits: 3)
+            guard parts.count >= 3, parts[1] == "to", Int(parts[0]) != nil else { return nil }
+            slot = Int(parts[2])
+        } else if message.hasPrefix("Added account "), let colon = message.firstIndex(of: ":") {
+            // Saving the current login activates it. Adding an imported credential logs a source before the colon.
+            slot = Int(message[message.index(message.startIndex, offsetBy: "Added account ".count)..<colon])
+        } else {
+            return nil
         }
-        return timeline.sorted { $0.at < $1.at }
+        guard let slot, slot > 0, let date = formatter.date(from: String(line.prefix(19))) else { return nil }
+        return (Int64(date.timeIntervalSince1970 * 1000), slot)
     }
 
     /// The slot active at a moment, or nil when the timeline is empty.
@@ -401,9 +416,8 @@ extension CostUsageScanner {
         return lhs.path < rhs.path
     }
 
-    private static func reconciledClaudeRows(cache: CostUsageCache) -> [ClaudeUsageRow] {
-        var rows: [ClaudeUsageRow] = []
-        var winners: [String: (path: String, row: ClaudeUsageRow)] = [:]
+    private static func forEachReconciledClaudeRow(cache: CostUsageCache, visit: (ClaudeUsageRow) -> Void) {
+        var winners: [String: (path: String, index: Int)] = [:]
         var sessionRequests: [String: Set<String>] = [:]
         for file in cache.files.values {
             for row in file.claudeRows ?? [] {
@@ -417,9 +431,9 @@ extension CostUsageScanner {
 
         for path in cache.files.keys.sorted() {
             guard let fileRows = cache.files[path]?.claudeRows else { continue }
-            for row in fileRows {
+            for (index, row) in fileRows.enumerated() {
                 guard var canonicalKey = Self.claudeCanonicalRowKey(row) else {
-                    rows.append(row)
+                    visit(row)
                     continue
                 }
                 if row.requestId == nil, let requests = sessionRequests[canonicalKey], requests.count == 1,
@@ -427,25 +441,25 @@ extension CostUsageScanner {
                 {
                     canonicalKey = requestKey
                 }
-                let candidate = (path: path, row: row)
-                if let existing = winners[canonicalKey] {
-                    if Self.claudeRowWins(lhs: candidate, rhs: existing) {
-                        winners[canonicalKey] = candidate
-                    }
-                } else {
-                    winners[canonicalKey] = candidate
+                if let existing = winners[canonicalKey],
+                   let existingRow = cache.files[existing.path]?.claudeRows?[existing.index],
+                   !Self.claudeRowWins(lhs: (path, row), rhs: (existing.path, existingRow))
+                {
+                    continue
                 }
+                winners[canonicalKey] = (path, index)
             }
         }
 
-        rows.append(contentsOf: winners.keys.sorted().compactMap { winners[$0]?.row })
-        return rows
+        for key in winners.keys.sorted() {
+            if let winner = winners[key], let row = cache.files[winner.path]?.claudeRows?[winner.index] { visit(row) }
+        }
     }
 
     private static func rebuildClaudeDays(cache: inout CostUsageCache) {
         var days: [String: [String: [Int]]] = [:]
 
-        for row in Self.reconciledClaudeRows(cache: cache) {
+        Self.forEachReconciledClaudeRow(cache: cache) { row in
             var dayModels = days[row.dayKey] ?? [:]
             var packed = dayModels[row.model] ?? [0, 0, 0, 0, 0, 0, 0, 0]
             packed[0] = (packed[safe: 0] ?? 0) + row.input
@@ -854,7 +868,7 @@ extension CostUsageScanner {
         var accountDays: [String: [String: [String: (tokens: Int, cost: Double)]]] = [:]
         let timeline = timeline ?? Self.claudeSwapTimeline()
 
-        for row in Self.reconciledClaudeRows(cache: cache) {
+        Self.forEachReconciledClaudeRow(cache: cache) { row in
             let key = ClaudeDayModelKey(day: row.dayKey, model: row.model)
             var aggregate = repricedCosts[key] ?? ClaudeRepricedCost()
             aggregate.sampleCount += 1

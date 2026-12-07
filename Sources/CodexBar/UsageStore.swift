@@ -33,13 +33,30 @@ extension UsageStore {
         _ = self.versions
         _ = self.isRefreshing
         _ = self.refreshingProviders
-        _ = self.pathDebugInfo
         _ = self.statuses
-        _ = self.probeLogs
         _ = self.historicalPaceRevision
         _ = self.planUtilizationHistoryRevision
         _ = self.providerStorageFootprints
         return 0
+    }
+
+    func observeUsagePoolInputs() {
+        _ = self.snapshots
+        _ = self.errors
+        _ = self.claudeSwapAccounts
+        _ = self.usagePoolClaudeAccounts
+        _ = self.claudeSwapModeRevision
+        _ = self.codexAccountSnapshots
+        _ = self.overviewTokenSnapshots
+        _ = self.importedCostSources
+        _ = self.cachedOwnCostSources
+        _ = self.credits
+        _ = self.lastCreditsError
+        _ = self.openAIDashboard
+        _ = self.lastOpenAIDashboardError
+        _ = self.openAIDashboardRequiresLogin
+        _ = self.openAIDashboardAttachmentRevision
+        _ = self.planUtilizationHistoryRevision
     }
 
     var iconObservationToken: Int {
@@ -141,6 +158,7 @@ final class UsageStore {
     var lastSourceLabels: [UsageProvider: String] = [:]
     var lastFetchAttempts: [UsageProvider: [ProviderFetchAttempt]] = [:]
     var usagePoolClaudeAccounts: [UsagePoolForecast.Account] = []
+    var claudeSwapModeRevision = 0
     @ObservationIgnored var _test_claudeGrantRefresh: (@Sendable () async -> Void)?
     @ObservationIgnored var claudeGrantRefreshTask: Task<Void, Never>?
     @ObservationIgnored var claudeGrantRefreshPending = false
@@ -150,7 +168,7 @@ final class UsageStore {
     @ObservationIgnored var claudeSwapModeWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeStatusLineWatcher: ClaudeSwapStateWatcher?
     var claudeSwapAccounts: [AgentMeterProviderSnapshot]?
-    @ObservationIgnored var _test_claudeSwapFetch: (@Sendable () async throws -> [AgentMeterProviderSnapshot]?)?
+    @ObservationIgnored var _test_claudeSwapFetch: (@Sendable (Bool) async throws -> [AgentMeterProviderSnapshot]?)?
     var accountSnapshots: [UsageProvider: [TokenAccountUsageSnapshot]] = [:]
     var codexAccountSnapshots: [CodexAccountUsageSnapshot] = []
     var kiloScopeSnapshots: [KiloScopeSnapshot] = []
@@ -584,12 +602,16 @@ final class UsageStore {
         }
     }
 
-    func refresh(forceTokenUsage: Bool = false) async {
-        await self.runRefresh(forceTokenUsage: forceTokenUsage, startupConnectivityRetryAttempt: nil)
+    func refresh(forceTokenUsage: Bool = false, forceClaudeLive: Bool = false) async {
+        await self.runRefresh(
+            forceTokenUsage: forceTokenUsage,
+            forceClaudeLive: forceClaudeLive,
+            startupConnectivityRetryAttempt: nil)
     }
 
     func runRefresh(
         forceTokenUsage: Bool = false,
+        forceClaudeLive: Bool = false,
         startupConnectivityRetryAttempt: Int?,
         coalesceProviderRefreshesOverride: Bool? = nil) async
     {
@@ -629,7 +651,8 @@ final class UsageStore {
                         await self.refreshProvider(
                             provider,
                             coalesceIfRefreshing: coalesceProviderRefreshesOverride ??
-                                (ProviderInteractionContext.current == .background))
+                                (ProviderInteractionContext.current == .background),
+                            forceClaudeLive: forceClaudeLive && provider == .claude)
                     }
                     if availableRefreshProviders.contains(provider) {
                         group.addTask { await self.refreshStatus(provider) }

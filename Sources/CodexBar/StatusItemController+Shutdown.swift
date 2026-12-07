@@ -32,6 +32,10 @@ extension StatusItemController {
         self.loginTask = nil
         self.manualRefreshTask?.cancel()
         self.manualRefreshTask = nil
+        self.storeMenuChangeTask?.cancel()
+        self.storeMenuChangeTask = nil
+        self.usagePoolChangeTask?.cancel()
+        self.usagePoolChangeTask = nil
         self.menuCardRefreshMonitor.isManualRefreshInFlight = false
         self.screenChangeVisibilityTask?.cancel()
         self.screenChangeVisibilityTask = nil

@@ -7,7 +7,7 @@ public enum UsagePoolForecast {
     public enum Scenario: String, Sendable { case measured, fullAfterPassedTopUp, lastReading, dead }
     public enum ForecastError: Error, Equatable { case invalidInput, missingWeeklyWindow, insufficientHistory }
 
-    public struct Account: Sendable {
+    public struct Account: Sendable, Equatable {
         public let id: String
         public let displayName: String
         public let weekly: RateWindow?

@@ -62,6 +62,28 @@ struct StatusItemControllerShutdownTests {
     }
 
     @Test
+    func `store changes coalesce without refreshing the pool for menu only changes`() async throws {
+        let controller = self.makeController()
+        defer {
+            controller.prepareForAppShutdown()
+            StatusItemController.menuCardRenderingEnabled = !SettingsStore.isRunningTests
+            StatusItemController.resetMenuRefreshEnabledForTesting()
+        }
+        let baseline = controller.menuContentVersion
+        let poolTime = controller.usagePoolPresentation.model.now
+        controller.store.isRefreshing = true
+        try await Task.sleep(for: .milliseconds(100))
+        let pending = try #require(controller.storeMenuChangeTask)
+        controller.store.isRefreshing = false
+        controller.store.isRefreshing = true
+        #expect(controller.menuContentVersion == baseline)
+        await pending.value
+        #expect(controller.menuContentVersion == baseline + 1)
+        #expect(controller.usagePoolPresentation.model.now == poolTime)
+        #expect(controller.usagePoolPresentation.refreshing)
+    }
+
+    @Test
     func `status menu quit defers shutdown until menu tracking can unwind`() {
         let controller = self.makeController()
         defer {
