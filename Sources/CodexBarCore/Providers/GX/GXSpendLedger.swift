@@ -99,6 +99,9 @@ public enum GXSpendLedger {
     public static let defaultMonthlyCapUSD: Double = 400
 
     public static func ledgerURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        if let path = environment["AGENTMETER_GX_LEDGER"], !path.isEmpty {
+            return URL(fileURLWithPath: path)
+        }
         let home: URL = if let raw = environment["HOME"], !raw.isEmpty {
             URL(fileURLWithPath: raw, isDirectory: true)
         } else {
@@ -129,6 +132,10 @@ public enum GXSpendLedger {
         monthlyCapUSD: Double,
         now: Date = Date()) throws -> GXUsageSnapshot
     {
+        try self.summarize(data: self.read(ledgerURL), monthlyCapUSD: monthlyCapUSD, now: now)
+    }
+
+    private static func read(_ ledgerURL: URL) throws -> Data {
         guard FileManager.default.fileExists(atPath: ledgerURL.path) else {
             throw GXUsageError.ledgerMissing(ledgerURL.path)
         }
@@ -137,13 +144,11 @@ public enum GXSpendLedger {
         if size > Self.maxLedgerBytes {
             throw GXUsageError.readFailed("ledger is larger than \(Self.maxLedgerBytes / 1_000_000) MB")
         }
-        let data: Data
         do {
-            data = try Data(contentsOf: ledgerURL)
+            return try Data(contentsOf: ledgerURL)
         } catch {
             throw GXUsageError.readFailed(error.localizedDescription)
         }
-        return self.summarize(data: data, monthlyCapUSD: monthlyCapUSD, now: now)
     }
 
     public static func summarize(data: Data, monthlyCapUSD: Double, now: Date = Date()) -> GXUsageSnapshot {
@@ -157,24 +162,12 @@ public enum GXSpendLedger {
         var todayUSD = 0.0
         var todayCalls = 0
         var todayUnpriced = 0
-        var skipped = 0
-        let formatter = Self.makeTimestampFormatter()
-
-        let decoder = JSONDecoder()
-        for line in data.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: true) {
-            if line.allSatisfy({ $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }) { continue }
-            guard let row = try? decoder.decode(LedgerRow.self, from: Data(line)),
-                  let stamp = parseTimestamp(row.timestamp, formatter: formatter)
-            else {
-                skipped += 1
-                continue
-            }
+        let skipped = self.scan(data) { row, stamp in
             let parts = calendar.dateComponents([.year, .month, .day], from: stamp)
-            guard parts.year == nowParts.year, parts.month == nowParts.month else { continue }
+            guard parts.year == nowParts.year, parts.month == nowParts.month else { return }
 
-            let known = row.estimatedUSD.map { $0.isFinite && $0 >= 0 } ?? false
-            let value = known ? (row.estimatedUSD ?? 0) : 0
-            let unpriced = (!known || row.hasUnpricedModels) ? 1 : 0
+            let value = row.estimatedUSD ?? 0
+            let unpriced = row.isUnpriced ? 1 : 0
 
             monthCalls += 1
             monthUSD += value
@@ -200,6 +193,88 @@ public enum GXSpendLedger {
             skippedLines: skipped,
             resetsAt: resetsAt,
             updatedAt: now)
+    }
+
+    public static func analyticsSnapshot(ledgerURL: URL, now: Date = Date()) throws -> CostUsageTokenSnapshot {
+        let data = try self.read(ledgerURL)
+        let calendar = Calendar.current
+        let recent = calendar.date(byAdding: .day, value: -29, to: now) ?? now
+        let monthStart = calendar.dateInterval(of: .month, for: now)?.start ?? now
+        let start = CostUsageScanner.CostUsageDayRange.dayKey(from: min(recent, monthStart))
+        let today = CostUsageScanner.CostUsageDayRange.dayKey(from: now)
+        var daily: [AnalyticsKey: AnalyticsTotals] = [:]
+        var allTokens = 0
+        self.scan(data) { row, stamp in
+            let day = CostUsageScanner.CostUsageDayRange.dayKey(from: stamp)
+            guard (start...today).contains(day), let model = row.model, !model.isEmpty,
+                  let input = row.inputTokens, let cached = row.cachedTokens, let output = row.outputTokens,
+                  input <= Int.max - allTokens, cached <= Int.max - allTokens - input,
+                  output <= Int.max - allTokens - input - cached
+            else { return }
+            allTokens += input + cached + output
+            let key = AnalyticsKey(day: day, model: model, unpriced: row.isUnpriced)
+            daily[key, default: AnalyticsTotals()].add(input: input, cached: cached, output: output, cost: row.estimatedUSD ?? 0)
+        }
+        let entries = daily.keys.sorted {
+            ($0.day, $0.model, $0.unpriced ? 1 : 0) < ($1.day, $1.model, $1.unpriced ? 1 : 0)
+        }.map { key in
+            let totals = daily[key]!
+            let tokens = totals.input + totals.cached + totals.output
+            var models: [CostUsageDailyReport.ModelBreakdown] = [
+                .init(modelName: key.model, costUSD: key.unpriced ? nil : totals.cost, totalTokens: tokens),
+            ]
+            // A call can have a known estimate for the selected model and omit utility model costs.
+            if key.unpriced && totals.cost > 0 {
+                models.append(.init(modelName: key.model, costUSD: totals.cost, totalTokens: 0))
+            }
+            return CostUsageDailyReport.Entry(
+                date: key.day, inputTokens: totals.input, outputTokens: totals.output, cacheReadTokens: totals.cached,
+                totalTokens: tokens, requestCount: totals.calls, costUSD: totals.cost,
+                modelsUsed: [key.model], modelBreakdowns: models)
+        }
+        return CostUsageTokenSnapshot(
+            sessionTokens: nil, sessionCostUSD: nil, last30DaysTokens: nil, last30DaysCostUSD: nil,
+            daily: entries, updatedAt: now)
+    }
+
+    private struct AnalyticsKey: Hashable {
+        let day: String
+        let model: String
+        let unpriced: Bool
+    }
+
+    private struct AnalyticsTotals {
+        var input = 0
+        var cached = 0
+        var output = 0
+        var cost = 0.0
+        var calls = 0
+
+        mutating func add(input: Int, cached: Int, output: Int, cost: Double) {
+            self.input += input
+            self.cached += cached
+            self.output += output
+            self.cost += cost
+            self.calls += 1
+        }
+    }
+
+    @discardableResult
+    private static func scan(_ data: Data, visit: (LedgerRow, Date) -> Void) -> Int {
+        let formatter = Self.makeTimestampFormatter()
+        let decoder = JSONDecoder()
+        var skipped = 0
+        for line in data.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: true) {
+            if line.allSatisfy({ $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }) { continue }
+            guard let row = try? decoder.decode(LedgerRow.self, from: Data(line)),
+                  let stamp = self.parseTimestamp(row.timestamp, formatter: formatter)
+            else {
+                skipped += 1
+                continue
+            }
+            visit(row, stamp)
+        }
+        return skipped
     }
 
     /// Accepts Python isoformat output: any number of fractional digits and a Z or +HH:MM offset.
@@ -242,9 +317,18 @@ public enum GXSpendLedger {
         let timestamp: String
         let estimatedUSD: Double?
         let hasUnpricedModels: Bool
+        let model: String?
+        let inputTokens: Int?
+        let cachedTokens: Int?
+        let outputTokens: Int?
+
+        var isUnpriced: Bool { self.estimatedUSD == nil || self.hasUnpricedModels }
 
         private enum CodingKeys: String, CodingKey {
-            case timestamp
+            case timestamp, model
+            case inputTokens = "input_tokens"
+            case cachedTokens = "cached_tokens"
+            case outputTokens = "output_tokens"
             case estimatedUSD = "estimated_usd"
             case unpricedModels = "unpriced_models"
         }
@@ -253,7 +337,22 @@ public enum GXSpendLedger {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.timestamp = try container.decode(String.self, forKey: .timestamp)
             // A non-numeric estimate is an unpriced call, not a bad line (same as gx.py).
-            self.estimatedUSD = (try? container.decodeIfPresent(Double.self, forKey: .estimatedUSD)) ?? nil
+            let estimate = try? container.decodeIfPresent(Double.self, forKey: .estimatedUSD)
+            self.estimatedUSD = estimate.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+            self.model = try? container.decodeIfPresent(String.self, forKey: .model)
+            func tokens(_ key: CodingKeys) -> Int? {
+                // Failed calls can record null counters. A missing or malformed counter is not a measurement.
+                guard container.contains(key) else { return nil }
+                do {
+                    let value = try container.decodeIfPresent(Int.self, forKey: key) ?? 0
+                    return value >= 0 ? value : nil
+                } catch {
+                    return nil
+                }
+            }
+            self.inputTokens = tokens(.inputTokens)
+            self.cachedTokens = tokens(.cachedTokens)
+            self.outputTokens = tokens(.outputTokens)
             if let models = try? container.decodeIfPresent([String].self, forKey: .unpricedModels) {
                 self.hasUnpricedModels = !models.isEmpty
             } else if let model = try? container.decodeIfPresent(String.self, forKey: .unpricedModels) {

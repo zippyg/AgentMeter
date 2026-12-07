@@ -34,52 +34,76 @@ struct GXRenderTests {
         try Self.render(view, in: dir, filename: "gx-card")
     }
 
-    @Test func rendersOverviewWithGemini() throws {
-        let now = try #require(ISO8601DateFormatter().date(from: "2026-12-07T09:09:00Z"))
-        let ledger = Data(#"{"timestamp":"2026-12-07T08:00:00Z","estimated_usd":1.15}"#.utf8)
-        let gx = GXSpendLedger.summarize(data: ledger, monthlyCapUSD: 400, now: now).toUsageSnapshot()
+    @Test func rendersGeminiAnalyticsAndOverview() throws {
+        let now = try #require(ISO8601DateFormatter().date(from: "2026-12-07T12:00:00Z"))
+        let ledger = Data("""
+        {"timestamp":"2026-12-07T08:00:00Z","model":"gemini-3-pro","input_tokens":16000,"cached_tokens":6000,"output_tokens":3000,"estimated_usd":81.15}
+        {"timestamp":"2026-12-06T08:00:00Z","model":"gemini-3-flash","input_tokens":10000,"cached_tokens":3000,"output_tokens":1000,"estimated_usd":7.50}
+        """.utf8)
         let session = RateWindow(usedPercent: 42, windowMinutes: 300,
                                  resetsAt: now.addingTimeInterval(261 * 60), resetDescription: nil)
         let weekly = RateWindow(usedPercent: 65, windowMinutes: 10080,
                                 resetsAt: now.addingTimeInterval(3 * 86400), resetDescription: nil)
         let state = UsagePoolPresentation(overflowConfiguration: { nil }, creditCapConfiguration: { nil },
                                           claudeMode: { nil })
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let ledgerURL = directory.appendingPathComponent("gx-spend.jsonl")
+        let environment = ["AGENTMETER_GX_LEDGER": ledgerURL.path]
+        state.updateGemini(enabled: true, budget: nil, environment: environment)
+        #expect(state.tabs.contains(.gemini))
+        #expect(state.geminiBudget == nil)
+        #expect(state.geminiBilling == nil)
+        try ledger.write(to: ledgerURL)
+        let gx = try GXSpendLedger.summarize(ledgerURL: ledgerURL, monthlyCapUSD: 400, now: now).toUsageSnapshot()
+        state.updateGemini(enabled: true, budget: gx.providerCost, environment: environment)
+        #expect(state.geminiBudget?.used == 88.65)
+        #expect(state.geminiBilling == nil)
+        try Data(GXBillingTests.fixture().utf8).write(to: directory.appendingPathComponent("gx-billing.json"))
+        state.updateGemini(enabled: true, budget: gx.providerCost, environment: environment)
+        #expect(state.geminiBilling?.monthCostUSD == 1.23)
+
+        let snapshot = try GXSpendLedger.analyticsSnapshot(ledgerURL: ledgerURL, now: now)
+        let day = AllAccountsDashboardModel.dayKey(from: now)
+        let sources: [SharedCostUsage.Source] = [(UsageProvider.claude, 11000, "claude-sonnet"), (.codex, 18000, "gpt-codex")].map {
+            provider, tokens, model in
+            let snapshot = CostUsageTokenSnapshot(
+                sessionTokens: nil, sessionCostUSD: nil, last30DaysTokens: nil, last30DaysCostUSD: nil,
+                daily: [.init(date: day, inputTokens: tokens, outputTokens: 0, totalTokens: tokens,
+                              costUSD: 1, modelsUsed: [model],
+                              modelBreakdowns: [.init(modelName: model, costUSD: 1, totalTokens: tokens)])], updatedAt: now)
+            return SharedCostUsage.Source(user: NSUserName(), usage: .init(provider: provider, snapshot: snapshot), stale: false)
+        } + [.init(user: NSUserName(), usage: .init(provider: .gx, snapshot: snapshot), stale: false)]
         state.update(
-            accounts: [.init(id: "claude:cswap:2", displayName: "work-2", weekly: weekly, session: session,
+            accounts: [.init(id: "claude:cswap:2", displayName: "Fixture seat", weekly: weekly, session: session,
                              measuredAt: now, isActive: true, isCurrentLogin: true)],
             codex: .init(primary: nil, secondary: weekly, updatedAt: now,
                          identity: .init(providerID: .codex, accountEmail: nil, accountOrganization: nil, loginMethod: "pro")),
-            sources: [], now: now)
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let environment = ["HOME": home.path]
-        let ledgerURL = GXSpendLedger.ledgerURL(environment: environment)
-        let logDirectory = ledgerURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: home) }
-        state.updateGX(enabled: true, budget: gx.providerCost, environment: environment)
-        #expect(state.gxOverview == nil)
-        try ledger.write(to: ledgerURL)
-        state.updateGX(enabled: false, budget: gx.providerCost, environment: environment)
-        #expect(state.gxOverview == nil)
-        state.updateGX(enabled: true, budget: gx.providerCost, environment: environment)
-        #expect(state.gxOverview?.budget.used == 1.15)
-        #expect(state.gxOverview?.billing == nil)
-        try Data(GXBillingTests.fixture().utf8).write(to: logDirectory.appendingPathComponent("gx-billing.json"))
-        state.updateGX(enabled: true, budget: gx.providerCost, environment: environment)
-        #expect(state.gxOverview?.billing?.monthCostUSD == 1.23)
+            sources: sources, now: now)
+        state.hideNames = true
         #expect(state.overviewLogin(.claude)?.session == session)
         #expect(state.overviewLogin(.codex)?.account.weekly == weekly)
+        #expect(state.providerCosts[.gx]?.tokens == 39000)
+        #expect(state.analytics?.engines.map(\.id) == ["claude", "codex", "gemini"])
 
         guard let dir = ProcessInfo.processInfo.environment["AGENTMETER_RENDER_DIR"] else { return }
-        let view = VStack(alignment: .leading, spacing: 12) {
-            UsagePoolPopoverView(state: state).overview
+        let output = URL(fileURLWithPath: dir, isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        for (tab, filename, height) in [
+            (UsagePoolViewModel.Tab.gemini, "gemini-tab", 980.0),
+            (.spend, "analytics-with-gemini", 1080.0),
+            (.overview, "overview", 630.0),
+        ] {
+            state.tab = tab
+            for dark in [true, false] {
+                let view = UsagePoolPopoverView(state: state, maxHeight: height)
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                try UsagePoolPopoverTests.capture(
+                    view, size: NSSize(width: UsagePoolPopoverView.panelWidth, height: height), dark: dark,
+                    to: output.appendingPathComponent("\(filename)-\(dark ? "dark" : "light").png"))
+            }
         }
-        .frame(width: UsagePoolPopoverView.panelWidth - 2 * UsagePoolPopoverView.panelMargin, alignment: .leading)
-        .padding(.horizontal, UsagePoolPopoverView.panelMargin)
-        .padding(.vertical, 12)
-        .font(.system(size: 14)).monospacedDigit()
-        .foregroundStyle(.primary)
-        try Self.render(view, in: dir, filename: "overview-gemini")
     }
 
     private static func render(_ view: some View, in dir: String, filename: String) throws {

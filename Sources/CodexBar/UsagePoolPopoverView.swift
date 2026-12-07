@@ -46,6 +46,7 @@ struct UsagePoolPopoverView: View {
                     case .overview: self.overview
                     case .claude: self.claude
                     case .codex: self.codex
+                    case .gemini: self.gemini
                     case .spend: self.spend
                     }
                     ForEach(self.state.errors, id: \.self) { error in
@@ -85,8 +86,8 @@ struct UsagePoolPopoverView: View {
 
     private var tabs: some View {
         HStack(spacing: 4) {
-            ForEach(UsagePoolViewModel.Tab.allCases) { tab in
-                let provider: UsageProvider? = tab == .claude ? .claude : tab == .codex ? .codex : nil
+            ForEach(Array(self.state.tabs.enumerated()), id: \.element) { index, tab in
+                let provider = tab.provider
                 let color = provider.map { UsageMenuCardView.Model.progressColor(for: $0) } ?? .primary
                 let labelColor = provider.map { provider in
                     let base = ProviderDescriptorRegistry.descriptor(for: provider).branding.color
@@ -115,12 +116,12 @@ struct UsagePoolPopoverView: View {
                     .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
                 .buttonStyle(.plain).accessibilityAddTraits(self.state.tab == tab ? .isSelected : [])
-                .help("\(tab.rawValue), Command \(UsagePoolViewModel.Tab.allCases.firstIndex(of: tab)! + 1)")
+                .help("\(tab.rawValue), Command \(index + 1)")
             }
         }.padding(.horizontal, 10).padding(.bottom, 8)
     }
 
-    @ViewBuilder var overview: some View {
+    @ViewBuilder private var overview: some View {
         self.overallPaceGauge.poolCard().task {
             guard let readLiveAgents = self.readLiveAgents else { return }
             while !Task.isCancelled {
@@ -133,9 +134,6 @@ struct UsagePoolPopoverView: View {
         }
         self.overviewCard(.claude)
         self.overviewCard(.codex)
-        if self.state.gxOverview != nil {
-            self.overviewCard(.gx)
-        }
     }
 
     @ViewBuilder private var claude: some View {
@@ -318,23 +316,26 @@ struct UsagePoolPopoverView: View {
 
     private func overviewCard(_ provider: UsageProvider) -> some View {
         let isClaude = provider == .claude
-        let tint = UsageMenuCardView.Model.progressColor(for: provider)
-        let login = provider == .gx ? nil : self.state.overviewLogin(provider)
+        let tint = isClaude ? self.claudeColor : self.codexColor
+        let login = self.state.overviewLogin(provider)
         let overflow = isClaude ? self.state.overviewClaudeOverflow : nil
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 0) {
                 self.brand(provider)
-                if provider == .gx {
-                    self.overviewBadge("gx", provider: provider, tint: tint)
-                } else if let login {
+                if let login {
                     let badgeColor = overflow == nil ? tint : Color.orange
+                    let badgeText = self.overviewBadgeText(provider, overflow: overflow != nil)
                     HStack(spacing: 6) {
                         Circle().fill(overflow == nil ? Color.green : .orange).frame(width: 7, height: 7)
                             .accessibilityHidden(true)
                         Text(login.name).font(.system(size: 13, weight: .semibold))
                             .lineLimit(1).truncationMode(.middle)
-                        self.overviewBadge(overflow == nil ? "Active" : "Overflow", provider: provider,
-                                           tint: badgeColor, overflow: overflow != nil)
+                        Text(overflow == nil ? "Active" : "Overflow")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(badgeText)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(badgeColor.opacity(0.16), in: Capsule())
+                            .fixedSize()
                     }
                     .accessibilityElement(children: .combine)
                 } else {
@@ -342,9 +343,6 @@ struct UsagePoolPopoverView: View {
                 }
             }
             .frame(minHeight: 22)
-            if provider == .gx, let gx = self.state.gxOverview {
-                self.overviewGXRows(budget: gx.budget, billing: gx.billing, tint: tint)
-            }
             if isClaude, let next = self.state.overviewNextClaudeSeat {
                 Text(next).font(.system(size: 12)).foregroundStyle(self.secondaryText)
                     .lineLimit(1).minimumScaleFactor(0.85)
@@ -381,93 +379,35 @@ struct UsagePoolPopoverView: View {
         }.poolCard()
     }
 
-    private func overviewBadge(_ title: String, provider: UsageProvider, tint: Color, overflow: Bool = false) -> some View {
-        Text(title)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(self.overviewBadgeText(provider, overflow: overflow))
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(tint.opacity(0.16), in: Capsule())
-            .fixedSize()
-    }
-
     private func overviewBadgeText(_ provider: UsageProvider, overflow: Bool) -> Color {
+        let dark = self.colorScheme == .dark
+        if overflow {
+            return dark ? .orange : Color(red: 0.61, green: 0.27, blue: 0.05)
+        }
         let color = ProviderDescriptorRegistry.descriptor(for: provider).branding.color
-        return Color(nsColor: NSColor(name: nil) { appearance in
-            let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            if overflow {
-                return dark ? .systemOrange : NSColor(srgbRed: 0.61, green: 0.27, blue: 0.05, alpha: 1)
-            }
-            let shade = dark ? 0.8 : 0.6
-            let lift = dark ? 0.2 : 0
-            return NSColor(srgbRed: color.red * shade + lift, green: color.green * shade + lift,
-                           blue: color.blue * shade + lift, alpha: 1)
-        })
+        let shade = dark ? 0.8 : 0.6
+        let lift = dark ? 0.2 : 0
+        return Color(red: color.red * shade + lift, green: color.green * shade + lift, blue: color.blue * shade + lift)
     }
 
     private func overviewWindow(_ title: String, duration: String, window: RateWindow, tint: Color) -> some View {
-        let detail: String? = if let reset = window.resetsAt {
-            reset > self.model.now ? "Resets \(self.overviewReset(reset, short: window.windowMinutes == 300))" : "Awaiting read"
-        } else {
-            window.windowMinutes == 300 ? "Not started · starts on first use" : nil
-        }
-        return self.overviewMeter(title, percent: window.usedPercent, tint: tint, leading: duration, trailing: detail,
-                                  pacePercent: UsagePoolViewModel.steadyPercent(window, now: self.model.now))
-    }
-
-    @ViewBuilder private func overviewGXRows(budget: ProviderCostSnapshot, billing: GXBilling?, tint: Color) -> some View {
-        let percent = budget.limit > 0 ? min(100, max(0, (budget.used / budget.limit) * 100)) : 100
-        let local = "\(Self.gxUSD(budget.used)) of \(Self.gxUSD(budget.limit))"
-            + " · \(Self.gxUSD(max(0, budget.limit - budget.used))) left"
-        let billed = billing?.monthCostUSD.map { "\nGoogle estimate: \(Self.gxUSD($0))" } ?? ""
-        let reset = budget.resetsAt.map { date in
-            let days = Int(date.timeIntervalSince(self.model.now) / 86400)
-            let remaining = days >= 2 ? "\(days)d" : self.countdown(to: date)
-            return date > self.model.now ? "Resets \(Self.gxDate(date, format: "d MMM")) · \(remaining)" : "Awaiting read"
-        }
-        self.overviewMeter("Monthly budget", percent: percent, tint: tint, leading: local + billed, trailing: reset)
-        if let billing {
-            let expiry = Self.gxDate(billing.creditExpires, format: "d MMM yyyy")
-            let asOf = Calendar.current.isDate(billing.asOf, inSameDayAs: self.model.now)
-                ? self.time(billing.asOf) : Self.gxDate(billing.asOf, format: "d MMM", timeZone: .current)
-            let asOfLabel = "as of \(asOf)".replacingOccurrences(of: " ", with: "\u{00A0}")
-            self.overviewMeter(
-                "Credit", percent: billing.creditUsedPercent, tint: tint,
-                leading: "\(Self.gxUSD(billing.creditRemainingUSD)) left of \(Self.gxUSD(billing.creditTotalUSD))",
-                trailing: "Expires \(expiry) · \(asOfLabel)")
-        }
-    }
-
-    private static func gxUSD(_ amount: Double) -> String {
-        amount.formatted(.currency(code: "USD").locale(Locale(identifier: "en_US"))
-            .precision(.fractionLength(amount == amount.rounded() ? 0 : 2)))
-    }
-
-    private static func gxDate(_ date: Date, format: String, timeZone: TimeZone = TimeZone(secondsFromGMT: 0)!) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_GB")
-        formatter.timeZone = timeZone
-        formatter.dateFormat = format
-        return formatter.string(from: date)
-    }
-
-    private func overviewMeter(
-        _ title: String, percent: Double, tint: Color, leading: String, trailing: String?, pacePercent: Double? = nil
-    ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(title).fontWeight(.medium)
                 Spacer()
-                Text("\(Int(percent.rounded()))% used").font(.system(size: 12))
+                Text("\(Int(window.usedPercent.rounded()))% used").font(.system(size: 12))
             }
             .frame(minHeight: 19)
-            UsageProgressBar(percent: percent, tint: tint, accessibilityLabel: title, pacePercent: pacePercent)
+            UsageProgressBar(percent: window.usedPercent, tint: tint, accessibilityLabel: title,
+                             pacePercent: UsagePoolViewModel.steadyPercent(window, now: self.model.now))
                 .accessibilityHidden(true)
-            HStack(alignment: .firstTextBaseline) {
-                Text(leading)
+            HStack {
+                Text(duration)
                 Spacer()
-                if let trailing {
-                    Text(trailing)
-                        .multilineTextAlignment(.trailing)
+                if let reset = window.resetsAt {
+                    Text(reset > self.model.now ? "Resets \(self.overviewReset(reset, short: window.windowMinutes == 300))" : "Awaiting read")
+                } else if window.windowMinutes == 300 {
+                    Text("Not started · starts on first use")
                 }
             }
             .font(.system(size: 12)).foregroundStyle(self.secondaryText)
@@ -524,6 +464,76 @@ struct UsagePoolPopoverView: View {
             }.poolCard()
             }
         }
+    }
+
+    @ViewBuilder private var gemini: some View {
+        let tint = UsageMenuCardView.Model.progressColor(for: .gx)
+        VStack(alignment: .leading, spacing: 9) {
+            self.brand(.gx, showsPlan: false)
+            if let budget = self.state.geminiBudget {
+                let percent = budget.limit > 0 ? min(100, budget.used / budget.limit * 100) : 100
+                let remaining = Self.geminiUSD(max(0, budget.limit - budget.used))
+                self.geminiMeter("Monthly budget", percent: percent, tint: tint,
+                                 amount: "\(Self.geminiUSD(budget.used)) of \(Self.geminiUSD(budget.limit)) · \(remaining) left")
+                if let reset = budget.resetsAt {
+                    Text("Resets \(Self.geminiDate(reset, format: "d MMM yyyy"))")
+                        .font(.system(size: 12)).foregroundStyle(self.secondaryText)
+                }
+            } else {
+                Text("No local gx spend ledger reading.").foregroundStyle(self.secondaryText)
+            }
+        }.poolCard()
+
+        VStack(alignment: .leading, spacing: 9) {
+            if let billing = self.state.geminiBilling {
+                self.geminiMeter("Credit", percent: billing.creditUsedPercent, tint: tint, amount:
+                    "\(Self.geminiUSD(billing.creditRemainingUSD)) left of \(Self.geminiUSD(billing.creditTotalUSD))")
+                Text("Expires \(Self.geminiDate(billing.creditExpires, format: "d MMM yyyy"))"
+                    + " · as of \(Self.geminiDate(billing.asOf, format: "d MMM HH:mm", timeZone: .current))")
+                    .font(.system(size: 12)).foregroundStyle(self.secondaryText)
+                if let estimate = billing.monthCostUSD {
+                    Text("Google estimate: \(Self.geminiUSD(estimate))")
+                        .font(.system(size: 12)).foregroundStyle(self.secondaryText)
+                }
+            } else {
+                Text("No Google credit data.").foregroundStyle(self.secondaryText)
+            }
+        }.poolCard()
+
+        if let analytics = self.state.providerCosts[.gx] {
+            AllAccountsUsageCard(
+                model: analytics, width: Self.analyticsCardWidth, showsDetails: true, hideNames: self.state.hideNames)
+                .poolCard()
+        }
+    }
+
+    private func geminiMeter(_ title: String, percent: Double, tint: Color, amount: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(title).fontWeight(.medium)
+                Spacer()
+                Text("\(Int(percent.rounded()))% used").font(.system(size: 12))
+            }
+            .frame(minHeight: 19)
+            UsageProgressBar(percent: percent, tint: tint, accessibilityLabel: title)
+                .accessibilityHidden(true)
+            Text(amount).font(.system(size: 12)).foregroundStyle(self.secondaryText)
+        }
+    }
+
+    private static func geminiUSD(_ amount: Double) -> String {
+        amount.formatted(.currency(code: "USD").locale(Locale(identifier: "en_US"))
+            .precision(.fractionLength(amount == amount.rounded() ? 0 : 2)))
+    }
+
+    private static func geminiDate(
+        _ date: Date, format: String, timeZone: TimeZone = TimeZone(secondsFromGMT: 0)!) -> String
+    {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_GB")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = format
+        return formatter.string(from: date)
     }
 
     private func bankedResetsTitle(_ total: String, help: String) -> some View {

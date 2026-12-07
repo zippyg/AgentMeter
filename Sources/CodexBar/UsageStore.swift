@@ -635,6 +635,9 @@ final class UsageStore {
                         group.addTask { await self.refreshStatus(provider) }
                     }
                 }
+                if enabledProviderSet.contains(.gx) || self.overviewTokenSnapshots[.gx] != nil {
+                    group.addTask { await self.refreshGeminiUsage(now: refreshStartedAt) }
+                }
                 if forceTokenUsage {
                     group.addTask { await self.refreshCreditsNow(minimumSnapshotUpdatedAt: refreshStartedAt) }
                 }

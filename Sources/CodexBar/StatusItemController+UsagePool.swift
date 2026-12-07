@@ -87,7 +87,7 @@ extension StatusItemController {
         }
     }
 
-    /// QA only: AGENTMETER_QA_POPOVER_TAB=overview|claude|codex|analytics opens after startup
+    /// QA only: AGENTMETER_QA_POPOVER_TAB=overview|claude|codex|gemini|analytics opens after startup
     /// without activation, clicks or synthesized keys. Release builds also require AGENTMETER_QA_ALLOW=1.
     /// Unset or invalid values have no effect.
     static func qaPopoverTab(environment: [String: String]) -> UsagePoolViewModel.Tab? {
@@ -127,6 +127,7 @@ extension StatusItemController {
         for (index, step) in sequence.steps.enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + sequence.interval * Double(index + 1)) { [weak self] in
                 guard let self, !self.hasPreparedForAppShutdown else { return }
+                guard step.tab != .gemini || self.store.geminiEnabled else { return }
                 if step.reopen { self.usagePoolPanel?.performClose(nil) }
                 self.usagePoolPresentation.tab = step.tab
                 if step.reopen || self.usagePoolPanel == nil { self.showUsagePool(nil, forQA: true) }
@@ -201,8 +202,8 @@ extension StatusItemController {
     func refreshUsagePoolPresentation(now: Date = Date()) {
         self.usagePoolPresentation.hideNames = self.settings.hidePersonalInfo
         self.usagePoolPresentation.refreshing = self.store.isRefreshing
-        self.usagePoolPresentation.updateGX(
-            enabled: self.store.isEnabled(.gx), budget: self.store.snapshot(for: .gx)?.providerCost,
+        self.usagePoolPresentation.updateGemini(
+            enabled: self.store.geminiEnabled, budget: self.store.snapshot(for: .gx)?.providerCost,
             environment: self.store.environmentBase)
         self.usagePoolPresentation.update(
             accounts: self.store.isEnabled(.claude) ? self.store.usagePoolClaudeAccounts : [],
