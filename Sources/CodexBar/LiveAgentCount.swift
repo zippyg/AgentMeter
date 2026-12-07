@@ -11,7 +11,7 @@ struct LiveAgentCount: Equatable, Sendable {
         var total: Int { self.sessions + self.subagents }
 
         var summary: String {
-            "\(self.sessions.formatted()) top · \(self.subagents.formatted()) sub"
+            "\(self.sessions.formatted()) + \(self.subagents.formatted())"
         }
     }
 

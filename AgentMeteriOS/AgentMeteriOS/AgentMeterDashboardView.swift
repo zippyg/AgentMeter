@@ -206,6 +206,7 @@ struct AgentMeterDashboardView: View {
             Circle().fill(tint).frame(width: 7, height: 7).accessibilityHidden(true)
             Text("\(name) \(count.summary)")
                 .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel("\(name), \(count.accessibilitySummary)")
         }
         .font(.subheadline)
     }

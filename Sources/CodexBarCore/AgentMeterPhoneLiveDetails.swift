@@ -6,7 +6,11 @@ public struct AgentMeterPhoneAgents: Codable, Equatable, Sendable {
         public let subagents: Int
 
         public var summary: String {
-            "\(self.sessions.formatted()) top · \(self.subagents.formatted()) sub"
+            "\(self.sessions.formatted()) + \(self.subagents.formatted())"
+        }
+
+        var accessibilitySummary: String {
+            "Top-level sessions: \(self.sessions.formatted()), subagents: \(self.subagents.formatted())"
         }
 
         public init(sessions: Int, subagents: Int) {

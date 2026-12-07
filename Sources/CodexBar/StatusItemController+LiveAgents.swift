@@ -11,18 +11,11 @@ extension StatusItemController {
         let breakdown = NSMenu()
         for title in [
             "Claude",
-            "Top-level sessions",
-            "Subagents",
             "Codex",
-            "Top-level sessions",
-            "Subagents",
             "Gemini",
-            "Top-level sessions",
-            "Subagents",
             "Some local sessions are only partially visible.",
         ] {
             let row = NSMenuItem(title: L(title), action: nil, keyEquivalent: "")
-            row.indentationLevel = title == "Top-level sessions" || title == "Subagents" ? 1 : 0
             row.isEnabled = false
             breakdown.addItem(row)
         }
@@ -60,19 +53,20 @@ extension StatusItemController {
             L("Live agents: %lld", Int64(count.total))
         if item.title != title { item.title = title }
 
-        let titles = [
-            L("Claude"), L("Top-level sessions: %lld", Int64(count.claude.sessions)),
-            L("Subagents: %lld", Int64(count.claude.subagents)),
-            L("Codex"), L("Top-level sessions: %lld", Int64(count.codex.sessions)),
-            L("Subagents: %lld", Int64(count.codex.subagents)),
-            L("Gemini"), L("Top-level sessions: %lld", Int64(count.gemini.sessions)),
-            L("Subagents: %lld", Int64(count.gemini.subagents)),
-            L("Some local sessions are only partially visible."),
-        ]
-        guard rows.count == titles.count else { return }
-        for (index, row) in rows.enumerated() {
-            if row.title != titles[index] { row.title = titles[index] }
-            row.isHidden = index == rows.count - 1 && !count.partial
+        let engines = [(L("Claude"), count.claude), (L("Codex"), count.codex), (L("Gemini"), count.gemini)]
+        guard rows.count == engines.count + 1 else { return }
+        for (row, (name, breakdown)) in zip(rows, engines) {
+            let title = "\(name) \(breakdown.summary)"
+            if row.title != title {
+                row.title = title
+                row.setAccessibilityLabel([
+                    name,
+                    L("Top-level sessions: %lld", Int64(breakdown.sessions)),
+                    L("Subagents: %lld", Int64(breakdown.subagents)),
+                ].joined(separator: ", "))
+            }
+            row.isHidden = false
         }
+        rows.last?.isHidden = !count.partial
     }
 }
