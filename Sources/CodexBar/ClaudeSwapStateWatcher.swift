@@ -47,10 +47,12 @@ final class ClaudeSwapStateWatcher: @unchecked Sendable {
         self.retry?.cancel()
     }
 
-    /// Opens the folder source, or schedules another try while the folder is missing.
+    /// Watch the nearest existing parent while waiting for a state directory to be created.
     private func attach(notify: Bool) {
         guard !self.stopped else { return }
         self.directorySource?.cancel()
+        self.retry?.cancel()
+        self.retry = nil
         self.directorySource = self.makeSource(self.directory.path, mask: [.write, .rename, .delete]) { [weak self] event in
             guard let self else { return }
             // The folder itself moved or vanished: its descriptor is stale, so start over.
@@ -67,12 +69,36 @@ final class ClaudeSwapStateWatcher: @unchecked Sendable {
         self.openFileSources()
         self.stamps = self.fileStamps()
         if self.directorySource == nil {
+            if self.watchForMissingDirectory() { return }
+            // Retry only when descriptors cannot be opened, such as during a permissions change.
             let work = DispatchWorkItem { [weak self] in self?.attach(notify: true) }
             self.retry = work
             self.queue.asyncAfter(deadline: .now() + self.retryInterval, execute: work)
         } else if notify {
             self.changed()
         }
+    }
+
+    private func watchForMissingDirectory() -> Bool {
+        let fileManager = FileManager.default
+        var child = self.directory
+        guard !fileManager.fileExists(atPath: child.path) else { return false }
+        var parent = child.deletingLastPathComponent()
+        while parent.path != child.path, !fileManager.fileExists(atPath: parent.path) {
+            child = parent
+            parent = parent.deletingLastPathComponent()
+        }
+        let missingPath = child.path
+        self.directorySource = self.makeSource(parent.path, mask: [.write, .rename, .delete]) { [weak self] event in
+            if !event.isDisjoint(with: [.rename, .delete]) || FileManager.default.fileExists(atPath: missingPath) {
+                self?.attach(notify: true)
+            }
+        }
+        // Check once after arming the source in case the missing path appeared during setup.
+        if self.directorySource != nil, fileManager.fileExists(atPath: missingPath) {
+            self.attach(notify: true)
+        }
+        return self.directorySource != nil
     }
 
     private func openFileSources() {

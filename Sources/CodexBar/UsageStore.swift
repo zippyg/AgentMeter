@@ -766,19 +766,24 @@ final class UsageStore {
         // Background poller so the menu stays responsive; canceled when settings change or store deallocates.
         self.timerTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(wait))
+                do { try await Task.sleep(for: .seconds(wait)) } catch { return }
                 await self?.refresh()
             }
         }
     }
 
     func startTokenTimer() {
-        self.tokenTimerTask?.cancel()
-        guard self.sessionIsActive else { return }
+        guard self.sessionIsActive, self.settings.costUsageEnabled else {
+            self.tokenTimerTask?.cancel()
+            self.tokenTimerTask = nil
+            return
+        }
+        guard self.tokenTimerTask == nil else { return }
+        // Local cost counters have their own refresh cadence for the widget, exports, and menu.
         let wait = self.tokenFetchTTL
         self.tokenTimerTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(wait))
+                do { try await Task.sleep(for: .seconds(wait)) } catch { return }
                 await self?.scheduleTokenRefresh(force: false)
             }
         }
