@@ -134,7 +134,8 @@ enum CostUsageCacheIO {
         }
     }
 
-    private enum CacheError: Error { case invalidJSON }
+    private enum CacheError: Error { case invalidJSON, invalidRecord }
+    private static let maxRecordSize = 64 * 1024 * 1024
 
     // Decode one files dictionary member at a time for both the legacy and compressed formats.
     static func read(at url: URL) throws -> CostUsageCache {
@@ -144,7 +145,7 @@ enum CostUsageCacheIO {
         #if canImport(Compression)
         if url.pathExtension == "lzfse" {
             let stream = try InputFilter<Data>(.decompress, using: .lzfse) { try handle.read(upToCount: $0) }
-            return try self.decode { try stream.readData(ofLength: chunkSize) }
+            return try self.decodeRecords { try stream.readData(ofLength: $0) }
         }
         #endif
         return try self.decode { try handle.read(upToCount: chunkSize) }
@@ -165,7 +166,7 @@ enum CostUsageCacheIO {
         func append(_ bytes: UnsafeBufferPointer<UInt8>.SubSequence) throws {
             guard !bytes.isEmpty, let base = bytes.base.baseAddress else { return }
             // A corrupt cache is rebuildable. Bound the pending member even if it has no delimiter.
-            guard member.count + bytes.count <= 64 * 1024 * 1024 else {
+            guard member.count + bytes.count <= Self.maxRecordSize else {
                 CostUsageScanner.log.warning(
                     "Cost usage cache entry exceeded 64 MiB, discarding cache")
                 throw CacheError.invalidJSON
@@ -258,6 +259,48 @@ enum CostUsageCacheIO {
         return cache
     }
 
+    // A length prefix lets the new reader hand each file straight to Foundation without
+    // traversing all its JSON bytes to find the end of the record.
+    private static func decodeRecords(read: (Int) throws -> Data?) throws -> CostUsageCache {
+        func record() throws -> Data? {
+            guard let prefix = try read(4), !prefix.isEmpty else { return nil }
+            guard prefix.count == 4 else { throw CacheError.invalidRecord }
+            let size = Int(prefix.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian })
+            guard (1...Self.maxRecordSize).contains(size), let data = try read(size), data.count == size
+            else { throw CacheError.invalidRecord }
+            return data
+        }
+
+        let decoder = JSONDecoder()
+        guard let header = try record() else { throw CacheError.invalidRecord }
+        var cache = try decoder.decode(CostUsageCache.self, from: header)
+        while try autoreleasepool(invoking: {
+            guard let data = try record() else { return false }
+            let entries = try decoder.decode([String: CostUsageFileUsage].self, from: data)
+            guard entries.count == 1, let (path, usage) = entries.first else { throw CacheError.invalidRecord }
+            cache.files[path] = usage
+            return true
+        }) {}
+        return cache
+    }
+
+    private static func encodeRecords(_ cache: CostUsageCache, write: (Data) throws -> Void) throws {
+        func record(_ data: Data) throws {
+            guard (1...Self.maxRecordSize).contains(data.count) else { throw CacheError.invalidRecord }
+            let length = UInt32(data.count).littleEndian
+            try write(withUnsafeBytes(of: length) { Data($0) })
+            try write(data)
+        }
+
+        let encoder = JSONEncoder()
+        var header = cache
+        header.files = [:]
+        try record(encoder.encode(header))
+        for (path, usage) in cache.files {
+            try autoreleasepool { try record(encoder.encode([path: usage])) }
+        }
+    }
+
     private static func isJSONWhitespace(_ byte: UInt8) -> Bool {
         byte == 0x20 || byte == 0x0A || byte == 0x0D || byte == 0x09
     }
@@ -271,7 +314,7 @@ enum CostUsageCacheIO {
             let stream = try OutputFilter(.compress, using: .lzfse) { data in
                 if let data { try handle.write(contentsOf: data) }
             }
-            try self.encode(cache) { try stream.write($0) }
+            try self.encodeRecords(cache) { try stream.write($0) }
             try stream.finalize()
             try handle.close()
             return
