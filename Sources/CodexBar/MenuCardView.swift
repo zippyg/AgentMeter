@@ -799,7 +799,8 @@ extension UsageMenuCardView.Model {
             input.provider == .factory ||
             input.provider == .opencodego) &&
             !input.showOptionalCreditsAndExtraUsage
-        let providerCost: ProviderCostSection? = if hidesOptionalProviderCost ||
+        // gx's budget bar already shows the same monthly spend; a second "Extra usage" block repeats it.
+        let providerCost: ProviderCostSection? = if hidesOptionalProviderCost || input.provider == .gx ||
             (input.provider == .openai && openAIAPIUsage != nil)
         {
             nil
