@@ -187,6 +187,8 @@ extension CostUsageScanner {
         modelsDevCatalog: ModelsDevCatalog? = nil,
         modelsDevCacheRoot: URL? = nil,
         initialAccount: String? = nil,
+        pricingResolver: CostUsagePricing.ClaudePricingResolver? = nil,
+        includeDayTotals: Bool = true,
         checkCancellation: CancellationCheck? = nil) throws -> ClaudeParseResult
     {
         func add(dayKey: String, model: String, tokens: ClaudeTokens, days: inout [String: [String: [Int]]]) {
@@ -218,6 +220,7 @@ extension CostUsageScanner {
             return false
         }
 
+        let pricing = pricingResolver ?? .init(catalog: modelsDevCatalog, cacheRoot: modelsDevCacheRoot)
         let pathRole = Self.claudePathRole(fileURL: fileURL)
         // The account a row ran under: the latest account marker seen in this file, else the
         // claude-swap home the file lives in. Markers change mid-file when the login is switched.
@@ -282,16 +285,9 @@ extension CostUsageScanner {
                             until: range.scanUntilKey)
                         else { return }
 
-                        let cost = CostUsagePricing.claudeCostUSD(
-                            model: model,
-                            inputTokens: input,
-                            cacheReadInputTokens: cacheRead,
-                            cacheCreationInputTokens: cacheCreate,
-                            cacheCreationInputTokens1h: cacheCreate1h,
-                            outputTokens: output,
-                            pricingDate: timestamp,
-                            modelsDevCatalog: modelsDevCatalog,
-                            modelsDevCacheRoot: modelsDevCacheRoot)
+                        let cost = pricing.costUSD(
+                            model: model, input: input, cacheRead: cacheRead, cacheCreation: cacheCreate,
+                            cacheCreation1h: cacheCreate1h, output: output, date: timestamp)
                         let costNanos = cost.map { Int(($0 * costScale).rounded()) } ?? 0
                         let tokens = ClaudeTokens(
                             input: input,
@@ -344,7 +340,7 @@ extension CostUsageScanner {
 
         let rows = keyedRows.keys.sorted().compactMap { keyedRows[$0] } + unkeyedRows
         var days: [String: [String: [Int]]] = [:]
-        for row in rows {
+        for row in includeDayTotals ? rows : [] {
             let tokens = ClaudeTokens(
                 input: row.input,
                 cacheRead: row.cacheRead,
@@ -418,13 +414,29 @@ extension CostUsageScanner {
 
     private static func forEachReconciledClaudeRow(cache: CostUsageCache, visit: (ClaudeUsageRow) -> Void) {
         var winners: [String: (path: String, index: Int)] = [:]
-        var sessionRequests: [String: Set<String>] = [:]
+        // Only request-less rows need aliases. Most current logs always include request IDs.
+        var unresolved: Set<String> = []
         for file in cache.files.values {
-            for row in file.claudeRows ?? [] {
-                if row.requestId != nil, let sessionId = row.sessionId, let messageId = row.messageId,
-                   let key = Self.claudeCanonicalRowKey(row)
-                {
-                    sessionRequests["session:\(sessionId):\(messageId)", default: []].insert(key)
+            for row in file.claudeRows ?? [] where row.requestId == nil {
+                if let key = Self.claudeCanonicalRowKey(row) { unresolved.insert(key) }
+            }
+        }
+        var sessionRequests: [String: String] = [:]
+        if !unresolved.isEmpty {
+            for file in cache.files.values {
+                for row in file.claudeRows ?? [] {
+                    guard row.requestId != nil, let sessionID = row.sessionId, let messageID = row.messageId
+                    else { continue }
+                    let sessionKey = "session:\(sessionID):\(messageID)"
+                    guard unresolved.contains(sessionKey), let requestKey = Self.claudeCanonicalRowKey(row)
+                    else { continue }
+                    if let oldRequest = sessionRequests[sessionKey], oldRequest != requestKey {
+                        // Ambiguous mappings keep the request-less row separate.
+                        sessionRequests.removeValue(forKey: sessionKey)
+                        unresolved.remove(sessionKey)
+                    } else {
+                        sessionRequests[sessionKey] = requestKey
+                    }
                 }
             }
         }
@@ -436,9 +448,7 @@ extension CostUsageScanner {
                     visit(row)
                     continue
                 }
-                if row.requestId == nil, let requests = sessionRequests[canonicalKey], requests.count == 1,
-                   let requestKey = requests.first
-                {
+                if row.requestId == nil, let requestKey = sessionRequests[canonicalKey] {
                     canonicalKey = requestKey
                 }
                 if let existing = winners[canonicalKey],
@@ -604,8 +614,7 @@ extension CostUsageScanner {
         let range: CostUsageDayRange
         let providerFilter: ClaudeLogProviderFilter
         let forceFullScan: Bool
-        let modelsDevCatalog: ModelsDevCatalog?
-        let modelsDevCacheRoot: URL?
+        let pricing: CostUsagePricing.ClaudePricingResolver
         let checkCancellation: CancellationCheck?
 
         init(
@@ -613,8 +622,7 @@ extension CostUsageScanner {
             range: CostUsageDayRange,
             providerFilter: ClaudeLogProviderFilter,
             forceFullScan: Bool,
-            modelsDevCatalog: ModelsDevCatalog?,
-            modelsDevCacheRoot: URL?,
+            pricing: CostUsagePricing.ClaudePricingResolver,
             checkCancellation: CancellationCheck?)
         {
             self.cache = cache
@@ -622,8 +630,7 @@ extension CostUsageScanner {
             self.range = range
             self.providerFilter = providerFilter
             self.forceFullScan = forceFullScan
-            self.modelsDevCatalog = modelsDevCatalog
-            self.modelsDevCacheRoot = modelsDevCacheRoot
+            self.pricing = pricing
             self.checkCancellation = checkCancellation
         }
     }
@@ -666,9 +673,9 @@ extension CostUsageScanner {
                     range: state.range,
                     providerFilter: state.providerFilter,
                     startOffset: startOffset,
-                    modelsDevCatalog: state.modelsDevCatalog,
-                    modelsDevCacheRoot: state.modelsDevCacheRoot,
                     initialAccount: cached.finalClaudeAccount,
+                    pricingResolver: state.pricing,
+                    includeDayTotals: false,
                     checkCancellation: state.checkCancellation)
                 let mergedRows = Self.mergeClaudeRows(existing: cached.claudeRows ?? [], delta: delta.rows)
                 state.cache.files[path] = Self.makeClaudeFileUsage(
@@ -686,8 +693,8 @@ extension CostUsageScanner {
             fileURL: url,
             range: state.range,
             providerFilter: state.providerFilter,
-            modelsDevCatalog: state.modelsDevCatalog,
-            modelsDevCacheRoot: state.modelsDevCacheRoot,
+            pricingResolver: state.pricing,
+            includeDayTotals: false,
             checkCancellation: state.checkCancellation)
         let usage = Self.makeClaudeFileUsage(
             mtimeMs: mtimeMs,
@@ -780,6 +787,9 @@ extension CostUsageScanner {
 
         let roots = self.defaultClaudeProjectsRoots(options: options)
         let providerFilter = options.claudeLogProviderFilter
+        let pricing = CostUsagePricing.ClaudePricingResolver(
+            catalog: CostUsagePricing.modelsDevCatalog(now: now, cacheRoot: options.cacheRoot),
+            cacheRoot: options.cacheRoot)
 
         var touched: Set<String> = []
 
@@ -788,14 +798,12 @@ extension CostUsageScanner {
             if options.forceRescan {
                 cache = CostUsageCache()
             }
-            let modelsDevCatalog = CostUsagePricing.modelsDevCatalog(now: now, cacheRoot: options.cacheRoot)
             let scanState = ClaudeScanState(
                 cache: cache,
                 range: range,
                 providerFilter: providerFilter,
                 forceFullScan: options.forceRescan || windowExpanded,
-                modelsDevCatalog: modelsDevCatalog,
-                modelsDevCacheRoot: options.cacheRoot,
+                pricing: pricing,
                 checkCancellation: checkCancellation)
 
             for root in roots {
@@ -825,12 +833,7 @@ extension CostUsageScanner {
                 .claude, roots: roots, files: cache.files,
                 at: Date(timeIntervalSince1970: Double(cache.lastScanUnixMs) / 1000))
         }
-        let modelsDevCatalog = CostUsagePricing.modelsDevCatalog(now: now, cacheRoot: options.cacheRoot)
-        let report = Self.buildClaudeReport(
-            cache: &cache,
-            range: range,
-            modelsDevCatalog: modelsDevCatalog,
-            modelsDevCacheRoot: options.cacheRoot)
+        let report = Self.buildClaudeReport(cache: &cache, range: range, pricing: pricing)
         if shouldRefresh {
             try checkCancellation?()
             Self.pruneDays(cache: &cache, sinceKey: range.scanSinceKey, untilKey: range.scanUntilKey)
@@ -850,16 +853,14 @@ extension CostUsageScanner {
         return Self.buildClaudeReport(
             cache: &cache,
             range: range,
-            modelsDevCatalog: modelsDevCatalog,
-            modelsDevCacheRoot: modelsDevCacheRoot,
+            pricing: .init(catalog: modelsDevCatalog, cacheRoot: modelsDevCacheRoot),
             timeline: timeline)
     }
 
     private static func buildClaudeReport(
         cache: inout CostUsageCache,
         range: CostUsageDayRange,
-        modelsDevCatalog: ModelsDevCatalog?,
-        modelsDevCacheRoot: URL?,
+        pricing: CostUsagePricing.ClaudePricingResolver,
         timeline: [(at: Int64, slot: Int)]? = nil) -> CostUsageDailyReport
     {
         var entries: [CostUsageDailyReport.Entry] = []
@@ -896,18 +897,10 @@ extension CostUsageScanner {
             var aggregate = repricedCosts[key] ?? ClaudeRepricedCost()
             aggregate.sampleCount += 1
             let isPriced = row.costPriced ?? (row.costNanos > 0)
-            let currentPricingCost = CostUsagePricing.claudeCostUSD(
-                model: row.model,
-                inputTokens: row.input,
-                cacheReadInputTokens: row.cacheRead,
-                cacheCreationInputTokens: row.cacheCreate,
-                cacheCreationInputTokens1h: row.cacheCreate1h ?? 0,
-                outputTokens: row.output,
-                pricingDate: row.timestampUnixMs.map {
-                    Date(timeIntervalSince1970: Double($0) / 1000)
-                },
-                modelsDevCatalog: modelsDevCatalog,
-                modelsDevCacheRoot: modelsDevCacheRoot)
+            let currentPricingCost = pricing.costUSD(
+                model: row.model, input: row.input, cacheRead: row.cacheRead, cacheCreation: row.cacheCreate,
+                cacheCreation1h: row.cacheCreate1h ?? 0, output: row.output,
+                date: row.timestampUnixMs.map { Date(timeIntervalSince1970: Double($0) / 1000) })
             let cost: Double? = if isPriced, row.costNanos == 0 {
                 0
             } else if let currentPricingCost {
