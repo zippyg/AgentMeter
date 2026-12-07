@@ -37,6 +37,7 @@ final class UsagePoolPresentation {
     private(set) var providerCosts: [UsageProvider: AllAccountsDashboardModel] = [:]
     private(set) var providerPlans: [UsageProvider: String] = [:]
     private(set) var codexCredits: CreditsSnapshot?
+    private(set) var gxOverview: (budget: ProviderCostSnapshot, billing: GXBilling?)?
     private(set) var creditsPurchaseURL: URL?
     var creditsUsageText: String? {
         guard let events = self.codexCredits?.events, !events.isEmpty else { return nil }
@@ -322,6 +323,14 @@ final class UsagePoolPresentation {
     }
 
     private var fixturePaces: [UsagePoolForecast.Provider: UsagePoolForecast.Pace] = [:]
+
+    func updateGX(enabled: Bool, budget: ProviderCostSnapshot?, environment: [String: String]) {
+        if enabled, let budget, GXSpendLedger.isAvailable(environment: environment) {
+            self.gxOverview = (budget, GXBilling.load(environment: environment))
+        } else {
+            self.gxOverview = nil
+        }
+    }
 
     func update(
         accounts: [UsagePoolForecast.Account], codex: UsageSnapshot?, sources: [SharedCostUsage.Source],

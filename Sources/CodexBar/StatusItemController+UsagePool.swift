@@ -201,6 +201,9 @@ extension StatusItemController {
     func refreshUsagePoolPresentation(now: Date = Date()) {
         self.usagePoolPresentation.hideNames = self.settings.hidePersonalInfo
         self.usagePoolPresentation.refreshing = self.store.isRefreshing
+        self.usagePoolPresentation.updateGX(
+            enabled: self.store.isEnabled(.gx), budget: self.store.snapshot(for: .gx)?.providerCost,
+            environment: self.store.environmentBase)
         self.usagePoolPresentation.update(
             accounts: self.store.isEnabled(.claude) ? self.store.usagePoolClaudeAccounts : [],
             codex: self.store.isEnabled(.codex) ? self.store.snapshot(for: .codex) : nil,
