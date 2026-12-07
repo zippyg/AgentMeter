@@ -69,6 +69,7 @@ struct CodexHistoricalDataset {
 }
 
 actor HistoricalUsageHistoryStore {
+    private static let log = CodexBarLog.logger(LogCategories.tokenCost)
     private static let schemaVersion = 1
     private static let writeInterval: TimeInterval = 30 * 60
     private static let writeDeltaThreshold: Double = 1
@@ -88,6 +89,7 @@ actor HistoricalUsageHistoryStore {
     private let fileURL: URL
     private var records: [HistoricalUsageRecord] = []
     private var loaded = false
+    private var loadWasTruncated = false
 
     init(fileURL: URL? = nil) {
         self.fileURL = fileURL ?? HistoricalUsageHistoryStore.defaultFileURL()
@@ -313,12 +315,17 @@ actor HistoricalUsageHistoryStore {
         self.loaded = true
         let now = Date()
         self.records = self.readRecordsFromDisk(now: now)
+        if self.records.count > Self.maximumRecords { self.loadWasTruncated = true }
+        if self.loadWasTruncated {
+            Self.log.warning("Usage history load was truncated, skipping disk rewrites")
+        }
         self.pruneOldRecords(now: now)
     }
 
     private func readRecordsFromDisk(now: Date) -> [HistoricalUsageRecord] {
         guard let size = try? self.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return [] }
         let offset = max(0, Int64(size) - Self.historyTailBytes)
+        self.loadWasTruncated = offset > 0
         let cutoff = now.addingTimeInterval(-Self.retentionDays)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -347,6 +354,7 @@ actor HistoricalUsageHistoryStore {
     }
 
     private func persist() {
+        guard !self.loadWasTruncated else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]

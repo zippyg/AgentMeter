@@ -21,7 +21,7 @@ extension UsageStore {
     func startClaudeSwapStateWatch(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         guard self.claudeSwapStateWatcher == nil else { return }
         let reload: @Sendable () -> Void = { [weak self] in
-            Task { @MainActor [weak self] in self?.reloadUsagePoolClaudeCache(home: home) }
+            Task { @MainActor [weak self] in self?.reloadUsagePoolClaudeCache(home: home, preserveOnEmpty: true) }
         }
         let root = home.appendingPathComponent(".claude-swap-backup")
         self.claudeSwapStateWatcher = ClaudeSwapStateWatcher(
@@ -30,7 +30,7 @@ extension UsageStore {
             Task { @MainActor [weak self] in
                 guard let self, self.isEnabled(.claude) else { return }
                 let previous = self.usagePoolClaudeAccounts
-                self.reloadUsagePoolClaudeCache(home: home)
+                self.reloadUsagePoolClaudeCache(home: home, preserveOnEmpty: true)
                 if self.usagePoolClaudeAccounts.contains(where: { account in
                     guard let prior = previous.first(where: { $0.id == account.id }) else { return true }
                     return prior.claudeSignInKey != account.claudeSignInKey ||
@@ -54,7 +54,9 @@ extension UsageStore {
             directory: home.appendingPathComponent(".claude/usage-by-account"), filename: nil, onChange: reload)
     }
 
-    func reloadUsagePoolClaudeCache(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+    func reloadUsagePoolClaudeCache(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser, preserveOnEmpty: Bool = false)
+    {
         guard self.isEnabled(.claude) else { return }
         let now = Date()
         let statusLine = home.appendingPathComponent(".claude/usage-by-account", isDirectory: true)
@@ -65,6 +67,8 @@ extension UsageStore {
             noSeatHistory: history) { key in
             try? Data(contentsOf: statusLine.appendingPathComponent(key + ".json"))
         }
+        // A watcher can fire between writes to the switcher's state files.
+        guard !preserveOnEmpty || !accounts.isEmpty else { return }
         if self.usagePoolClaudeAccounts != accounts { self.usagePoolClaudeAccounts = accounts }
         guard !accounts.isEmpty else { return }
         var updated = [String: Date]()
@@ -104,14 +108,14 @@ extension UsageStore {
     }
 
     /// A present but failing feed stays separate from the CLI login's legacy provider state.
-    func refreshClaudeSwapAccounts(generation: UInt64?) async -> Bool {
+    func refreshClaudeSwapAccounts(generation: UInt64?, forceLive: Bool = false) async -> Bool {
         do {
             let accounts: [AgentMeterProviderSnapshot]? = if let fetch = self._test_claudeSwapFetch {
-                try await fetch()
+                try await fetch(forceLive)
             } else if SettingsStore.isRunningTests {
                 nil
             } else {
-                try await ClaudeSwapUsage.fetch(forceLive: ProviderInteractionContext.current == .userInitiated)
+                try await ClaudeSwapUsage.fetch(forceLive: forceLive)
             }
             guard self.isCurrentProviderRefreshGeneration(.claude, generation: generation) else { return true }
             let hadFeed = self.claudeSwapAccounts != nil

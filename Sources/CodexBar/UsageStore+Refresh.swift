@@ -39,13 +39,14 @@ extension UsageStore {
     func refreshProvider(
         _ provider: UsageProvider,
         allowDisabled: Bool = false,
-        coalesceIfRefreshing: Bool = false) async
+        coalesceIfRefreshing: Bool = false,
+        forceClaudeLive: Bool = false) async
     {
         guard self.sessionIsActive else { return }
-        while coalesceIfRefreshing,
-              let states = self.providerRefreshTasks[provider],
+        while let states = self.providerRefreshTasks[provider],
               let latestGeneration = self.latestProviderRefreshGenerations[provider],
-              let existingState = states.last(where: { $0.generation == latestGeneration })
+              let existingState = states.last(where: { $0.generation == latestGeneration }),
+              !forceClaudeLive, coalesceIfRefreshing || existingState.forceClaudeLive
         {
             await self.waitForProviderRefresh(provider, state: existingState)
             if Task.isCancelled { return }
@@ -63,7 +64,7 @@ extension UsageStore {
             predecessorState.cancelTask()
         }
         self.latestProviderRefreshGenerations[provider] = generation
-        let state = ProviderRefreshTaskState(generation: generation)
+        let state = ProviderRefreshTaskState(generation: generation, forceClaudeLive: forceClaudeLive)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             var snapshotUpdatedAtBeforeRefresh: Date?
@@ -80,7 +81,8 @@ extension UsageStore {
                 await self.refreshProviderTracked(
                     provider,
                     allowDisabled: allowDisabled,
-                    generation: generation)
+                    generation: generation,
+                    forceClaudeLive: forceClaudeLive)
             }
             let publishedNewSnapshot = didStartRefresh &&
                 self.snapshot(for: provider)?.updatedAt != snapshotUpdatedAtBeforeRefresh
@@ -147,7 +149,8 @@ extension UsageStore {
     private func refreshProviderTracked(
         _ provider: UsageProvider,
         allowDisabled: Bool,
-        generation: UInt64) async
+        generation: UInt64,
+        forceClaudeLive: Bool) async
     {
         self.providerRefreshCounts[provider, default: 0] += 1
         self.refreshingProviders.insert(provider)
@@ -163,13 +166,15 @@ extension UsageStore {
         await self.refreshProviderNow(
             provider,
             allowDisabled: allowDisabled,
-            generation: generation)
+            generation: generation,
+            forceClaudeLive: forceClaudeLive)
     }
 
     private func refreshProviderNow(
         _ provider: UsageProvider,
         allowDisabled: Bool,
-        generation: UInt64) async
+        generation: UInt64,
+        forceClaudeLive: Bool) async
     {
         self.prepareRefreshState(for: provider)
         guard self.sessionIsActive else { return }
@@ -184,7 +189,7 @@ extension UsageStore {
             return
         }
 
-        if provider == .claude, await self.refreshClaudeSwapAccounts(generation: generation) {
+        if provider == .claude, await self.refreshClaudeSwapAccounts(generation: generation, forceLive: forceClaudeLive) {
             return
         }
 

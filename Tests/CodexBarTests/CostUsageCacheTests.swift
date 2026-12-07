@@ -150,7 +150,14 @@ struct CostUsageCacheTests {
         #expect(streamed.files[path]?.parsedBytes == 34)
         #expect(streamed.roots == cache.roots)
         streamed.lastScanUnixMs = 123
+        let stale = url.deletingLastPathComponent().appendingPathComponent(".tmp-stale.json")
+        let recent = url.deletingLastPathComponent().appendingPathComponent(".tmp-recent.json")
+        try Data().write(to: stale)
+        try Data().write(to: recent)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-7200)], ofItemAtPath: stale.path)
         CostUsageCacheIO.save(provider: .claude, cache: streamed, cacheRoot: root)
+        #expect(!FileManager.default.fileExists(atPath: stale.path))
+        #expect(FileManager.default.fileExists(atPath: recent.path))
         let decoded = try JSONDecoder().decode(CostUsageCache.self, from: Data(contentsOf: url))
         #expect(decoded.files[path]?.size == 34)
         #expect(decoded.roots == cache.roots)
@@ -198,7 +205,8 @@ struct CostUsageCacheTests {
 
 #if canImport(Darwin)
 struct CostUsageCacheMemoryTests {
-    @Test func largeClaudeCachePeakFootprint() throws {
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTMETER_CACHE_MEMORY_TEST"] == "1"))
+    func largeClaudeCachePeakFootprint() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let url = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)

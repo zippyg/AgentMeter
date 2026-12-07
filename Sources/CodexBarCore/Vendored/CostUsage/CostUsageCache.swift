@@ -79,6 +79,19 @@ enum CostUsageCacheIO {
         let url = self.cacheFileURL(provider: provider, cacheRoot: cacheRoot)
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let cutoff = Date().addingTimeInterval(-3600)
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
+        if let candidates = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys)) {
+            for candidate in candidates {
+                let name = candidate.lastPathComponent
+                guard name.hasPrefix(".tmp-"), name.hasSuffix(".json"),
+                      let properties = try? candidate.resourceValues(forKeys: keys),
+                      properties.isRegularFile == true,
+                      let modified = properties.contentModificationDate, modified < cutoff
+                else { continue }
+                try? FileManager.default.removeItem(at: candidate)
+            }
+        }
 
         var cache = cache
         cache.producerKey = producerKey ?? self.currentProducerKey(provider: provider)
@@ -117,7 +130,12 @@ enum CostUsageCacheIO {
         func append(_ bytes: UnsafeBufferPointer<UInt8>.SubSequence) throws {
             guard !bytes.isEmpty, let base = bytes.base.baseAddress else { return }
             // A corrupt cache is rebuildable. Bound the pending member even if it has no delimiter.
-            guard member.count + bytes.count <= 64 * 1024 * 1024 else { throw CacheError.invalidJSON }
+            guard member.count + bytes.count <= 64 * 1024 * 1024 else {
+                CostUsageScanner.log.warning(
+                    "Cost usage cache entry exceeded 64 MiB, discarding cache",
+                    metadata: ["cache": url.lastPathComponent])
+                throw CacheError.invalidJSON
+            }
             member.append(base.advanced(by: bytes.startIndex), count: bytes.count)
         }
 

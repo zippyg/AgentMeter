@@ -168,7 +168,7 @@ final class UsageStore {
     @ObservationIgnored var claudeSwapModeWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeStatusLineWatcher: ClaudeSwapStateWatcher?
     var claudeSwapAccounts: [AgentMeterProviderSnapshot]?
-    @ObservationIgnored var _test_claudeSwapFetch: (@Sendable () async throws -> [AgentMeterProviderSnapshot]?)?
+    @ObservationIgnored var _test_claudeSwapFetch: (@Sendable (Bool) async throws -> [AgentMeterProviderSnapshot]?)?
     var accountSnapshots: [UsageProvider: [TokenAccountUsageSnapshot]] = [:]
     var codexAccountSnapshots: [CodexAccountUsageSnapshot] = []
     var kiloScopeSnapshots: [KiloScopeSnapshot] = []
@@ -602,12 +602,16 @@ final class UsageStore {
         }
     }
 
-    func refresh(forceTokenUsage: Bool = false) async {
-        await self.runRefresh(forceTokenUsage: forceTokenUsage, startupConnectivityRetryAttempt: nil)
+    func refresh(forceTokenUsage: Bool = false, forceClaudeLive: Bool = false) async {
+        await self.runRefresh(
+            forceTokenUsage: forceTokenUsage,
+            forceClaudeLive: forceClaudeLive,
+            startupConnectivityRetryAttempt: nil)
     }
 
     func runRefresh(
         forceTokenUsage: Bool = false,
+        forceClaudeLive: Bool = false,
         startupConnectivityRetryAttempt: Int?,
         coalesceProviderRefreshesOverride: Bool? = nil) async
     {
@@ -647,7 +651,8 @@ final class UsageStore {
                         await self.refreshProvider(
                             provider,
                             coalesceIfRefreshing: coalesceProviderRefreshesOverride ??
-                                (ProviderInteractionContext.current == .background))
+                                (ProviderInteractionContext.current == .background),
+                            forceClaudeLive: forceClaudeLive && provider == .claude)
                     }
                     if availableRefreshProviders.contains(provider) {
                         group.addTask { await self.refreshStatus(provider) }

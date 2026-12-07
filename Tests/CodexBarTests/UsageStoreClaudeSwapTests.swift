@@ -5,6 +5,65 @@ import Testing
 
 @MainActor
 struct UsageStoreClaudeSwapTests {
+    @Test(.timeLimit(.minutes(1)))
+    func cachedRefreshesSkipPinAndJoinAnInFlightLiveRead() async throws {
+        let store = try self.makeStore()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for (name, script) in [
+            ("cswap", #"""
+            #!/bin/sh
+            [ "$1" = list ] && [ "$2" = --json ] || exit 1
+            printf '%s\n' '{"schemaVersion":1,"accounts":[{"number":1,"usageStatus":"ok"}]}'
+            """#),
+            ("cswap-pin", #"""
+            #!/bin/sh
+            [ "$1" = refresh ] || exit 1
+            : > "${0%/*}/refreshed"
+            """#),
+        ] {
+            let url = directory.appendingPathComponent(name)
+            try script.write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        }
+        let (started, signalStart) = AsyncStream<Void>.makeStream()
+        let (release, signalRelease) = AsyncStream<Void>.makeStream()
+        store._test_claudeSwapFetch = { forceLive in
+            if forceLive {
+                signalStart.yield(())
+                for await _ in release { break }
+                try Task.checkCancellation()
+            }
+            return try await ClaudeSwapUsage.fetch(
+                forceLive: forceLive, environment: ["PATH": directory.path], home: directory)
+        }
+        let marker = directory.appendingPathComponent("refreshed")
+        await store.refreshProvider(.claude)
+        await ProviderInteractionContext.$current.withValue(.userInitiated) {
+            await store.refreshProvider(.claude)
+        }
+        try #require(store.claudeSwapAccounts?.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+
+        let live = Task { await store.refreshProvider(.claude, forceClaudeLive: true) }
+        var starts = started.makeAsyncIterator()
+        await starts.next()
+        let generation = store.latestProviderRefreshGenerations[.claude]
+        let waiters = store.providerRefreshWaiterGeneration
+        let background = Task { await store.refreshProvider(.claude) }
+        for _ in 0..<100 {
+            if store.providerRefreshWaiterGeneration != waiters { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(store.providerRefreshWaiterGeneration > waiters)
+        #expect(store.latestProviderRefreshGenerations[.claude] == generation)
+        signalRelease.finish()
+        await live.value
+        await background.value
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+    }
+
     @Test func absentFeedPreservesSingleAccountState() async throws {
         let store = try self.makeStore()
         let original = UsageSnapshot(
@@ -12,7 +71,7 @@ struct UsageStoreClaudeSwapTests {
             secondary: nil,
             updatedAt: Date())
         store._setSnapshotForTesting(original, provider: .claude)
-        store._test_claudeSwapFetch = { nil }
+        store._test_claudeSwapFetch = { _ in nil }
         #expect(await store.refreshClaudeSwapAccounts(generation: nil) == false)
         #expect(store.claudeSwapAccounts == nil)
         #expect(store.snapshot(for: .claude)?.primary == original.primary)
@@ -28,7 +87,7 @@ struct UsageStoreClaudeSwapTests {
            "usage":{"fiveHour":{"pct":11},"sevenDay":{"pct":11}}}
         ]}
         """#.utf8))
-        store._test_claudeSwapFetch = { accounts }
+        store._test_claudeSwapFetch = { _ in accounts }
         #expect(await store.refreshClaudeSwapAccounts(generation: nil))
 
         let live = try #require(store.claudeSwapAccounts)
@@ -62,7 +121,7 @@ struct UsageStoreClaudeSwapTests {
           {"number":2,"usageStatus":"ok","usage":{"fiveHour":{"pct":70},"sevenDay":{"pct":70}}}
         ]}
         """#.utf8))
-        store._test_claudeSwapFetch = { both }
+        store._test_claudeSwapFetch = { _ in both }
         #expect(await store.refreshClaudeSwapAccounts(generation: nil))
         let departing = try #require(store.claudeSwapAccounts?[1])
         #expect(!store.claudeSwapPlanUtilizationHistories(for: departing).isEmpty)
@@ -72,7 +131,7 @@ struct UsageStoreClaudeSwapTests {
         {"schemaVersion":1,"activeAccountNumber":1,"accounts":[
           {"number":1,"active":true,"usageStatus":"ok","usage":{"fiveHour":{"pct":41},"sevenDay":{"pct":41}}}]}
         """#.utf8))
-        store._test_claudeSwapFetch = { onlyOne }
+        store._test_claudeSwapFetch = { _ in onlyOne }
         #expect(await store.refreshClaudeSwapAccounts(generation: nil))
         #expect(store.claudeSwapAccounts?.count == 1)
         #expect(!store.claudeSwapPlanUtilizationHistories(for: departing).isEmpty)
@@ -86,17 +145,17 @@ struct UsageStoreClaudeSwapTests {
           {"number":2,"usageStatus":"ok","usage":{"fiveHour":{"pct":90}}}
         ]}
         """#.utf8))
-        store._test_claudeSwapFetch = { accounts }
+        store._test_claudeSwapFetch = { _ in accounts }
         #expect(await store.refreshClaudeSwapAccounts(generation: nil))
         #expect(store.claudeSwapAccounts?.count == 2)
         #expect(store.agentMeterLiveSnapshot().providers.count(where: { $0.usageProviderID == "claude" }) == 2)
         #expect(store.snapshot(for: .claude)?.primary?.usedPercent == 90)
-        store._test_claudeSwapFetch = { throw ClaudeSwapUsage.FeedError.invalidFeed }
+        store._test_claudeSwapFetch = { _ in throw ClaudeSwapUsage.FeedError.invalidFeed }
         #expect(await store.refreshClaudeSwapAccounts(generation: nil))
         #expect(store.claudeSwapAccounts?.allSatisfy { $0.status == .stale && $0.isActiveCLI == nil } == true)
         #expect(store.claudeSwapAccounts?.first?.windows.first?.usedPercent == 10)
         #expect(store.snapshot(for: .claude) == nil)
-        store._test_claudeSwapFetch = { nil }
+        store._test_claudeSwapFetch = { _ in nil }
         #expect(await store.refreshClaudeSwapAccounts(generation: nil) == false)
         #expect(store.claudeSwapAccounts == nil)
         await store.widgetSnapshotPersistTask?.value
@@ -116,7 +175,7 @@ struct UsageStoreClaudeSwapTests {
         var phone: AgentMeterPhoneSnapshot?
         store._test_agentMeterSnapshotSaveOverride = { summary = $0 }
         store._test_agentMeterPhoneSnapshotSaveOverride = { phone = $0 }
-        store._test_claudeSwapFetch = { accounts }
+        store._test_claudeSwapFetch = { _ in accounts }
         #expect(await store.refreshClaudeSwapAccounts(generation: nil))
         await store.widgetSnapshotPersistTask?.value
         #expect(summary?.providers.map(\.id) == ["codex", "claude:cswap:1", "claude:cswap:2"])
@@ -132,12 +191,12 @@ struct UsageStoreClaudeSwapTests {
             {"schemaVersion":1,"activeAccountNumber":1,"accounts":[{"number":1,
               "disabled":\(disabled),"usageStatus":"ok","usage":{"fiveHour":{"pct":10}}}]}
             """.utf8))
-            store._test_claudeSwapFetch = { accounts }
+            store._test_claudeSwapFetch = { _ in accounts }
             #expect(await store.refreshClaudeSwapAccounts(generation: nil))
             #expect((store.snapshot(for: .claude) == nil) == disabled)
             #expect(store.claudeSwapAccounts?.first?.status == (disabled ? .unavailable : .ok))
         }
-        store._test_claudeSwapFetch = { [] }
+        store._test_claudeSwapFetch = { _ in [] }
         #expect(await store.refreshClaudeSwapAccounts(generation: nil) == false)
         #expect(store.claudeSwapAccounts == nil)
         #expect(store.snapshot(for: .claude) == nil)
@@ -151,14 +210,14 @@ struct UsageStoreClaudeSwapTests {
           {"number":1,"usageStatus":"ok","usage":{"sevenDay":{"pct":10,"expectedPct":20,"aheadOfPace":false}}},
           {"number":2,"usageStatus":"ok","usage":{"sevenDay":{"pct":50,"expectedPct":70,"aheadOfPace":false}}}]}
         """#.utf8))
-        store._test_claudeSwapFetch = { accounts }
+        store._test_claudeSwapFetch = { _ in accounts }
         #expect(await store.refreshClaudeSwapAccounts(generation: nil))
         let active = try #require(accounts[1].claudeSwapUsageSnapshot.secondary)
         let inactive = try #require(accounts[0].claudeSwapUsageSnapshot.secondary)
         #expect(store.weeklyPace(provider: .claude, window: active)?.expectedUsedPercent == 70)
         #expect(store.weeklyPace(provider: .claude, window: inactive) == nil)
         #expect(store.weeklyPace(provider: .claude, window: active, now: Date().addingTimeInterval(1800)) == nil)
-        store._test_claudeSwapFetch = { throw ClaudeSwapUsage.FeedError.invalidFeed }
+        store._test_claudeSwapFetch = { _ in throw ClaudeSwapUsage.FeedError.invalidFeed }
         #expect(await store.refreshClaudeSwapAccounts(generation: nil))
         #expect(store.weeklyPace(provider: .claude, window: active) == nil)
         await store.widgetSnapshotPersistTask?.value
@@ -171,7 +230,7 @@ struct UsageStoreClaudeSwapTests {
           {"number":1,"usageStatus":"ok","usage":{"fiveHour":{"pct":15},"sevenDay":{"pct":20}}}]}
         """#.utf8))
         let (stream, continuation) = AsyncStream<Void>.makeStream()
-        store._test_claudeSwapFetch = { accounts }
+        store._test_claudeSwapFetch = { _ in accounts }
         store._test_claudeGrantRefresh = { for await _ in stream {} }
         #expect(await store.refreshClaudeSwapAccounts(generation: nil))
         #expect(store.claudeSwapAccounts?.count == 1)

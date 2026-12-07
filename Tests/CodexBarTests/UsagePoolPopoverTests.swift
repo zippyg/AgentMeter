@@ -255,6 +255,38 @@ struct UsagePoolPopoverTests {
         withExtendedLifetime(watcher) {}
     }
 
+    @Test func claudeSwapWatcherReloadsForUmbrellaWrites() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = directory.appendingPathComponent("umbrella.json")
+        let state = directory.appendingPathComponent("umbrella-state.json")
+        try Data("{}".utf8).write(to: config)
+        try Data("{}".utf8).write(to: state)
+        let counter = WatchCounter()
+        let watcher = ClaudeSwapStateWatcher(directory: directory, relatedFiles: ["umbrella.json", "umbrella-state.json"]) {
+            counter.increment()
+        }
+        func waitForChange(after count: Int) async throws -> Bool {
+            for _ in 0..<100 {
+                if counter.value > count { return true }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            return false
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        try Data(#"{"enabled":true}"#.utf8).write(to: config, options: .atomic)
+        try #require(await waitForChange(after: 0))
+        try await Task.sleep(for: .milliseconds(400))
+        let afterReplace = counter.value
+        let handle = try FileHandle(forWritingTo: state)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(" ".utf8))
+        try handle.close()
+        #expect(try await waitForChange(after: afterReplace))
+        withExtendedLifetime(watcher) {}
+    }
+
     @Test func claudeSwapWatcherAttachesLateAndAfterTheFolderIsReplaced() async throws {
         let parent = FileManager.default.temporaryDirectory
             .appendingPathComponent("agentmeter-cswap-recover-\(UUID().uuidString)", isDirectory: true)

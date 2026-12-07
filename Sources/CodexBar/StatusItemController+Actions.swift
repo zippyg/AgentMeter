@@ -29,11 +29,12 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
 
     func performStoreRefresh(
         forceTokenUsage: Bool,
+        forceClaudeLive: Bool = false,
         refreshOpenMenusWhenComplete: Bool,
         interaction: ProviderInteraction) async
     {
         await ProviderInteractionContext.$current.withValue(interaction) {
-            await self.store.refresh(forceTokenUsage: forceTokenUsage)
+            await self.store.refresh(forceTokenUsage: forceTokenUsage, forceClaudeLive: forceClaudeLive)
             guard !Task.isCancelled, !self.hasPreparedForAppShutdown else { return }
             self.store.scheduleStorageFootprintRefreshForOverview(force: true)
             if refreshOpenMenusWhenComplete {
@@ -73,6 +74,7 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
             #endif
             await self.performStoreRefresh(
                 forceTokenUsage: true,
+                forceClaudeLive: true,
                 refreshOpenMenusWhenComplete: true,
                 interaction: .userInitiated)
         }
