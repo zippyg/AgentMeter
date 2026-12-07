@@ -20,17 +20,21 @@ struct LiveAgentCountTests {
         CREATE TABLE orchestration_v2_projection_subagents
             (driver TEXT, origin TEXT, child_thread_id TEXT, status TEXT, completed_at TEXT);
         INSERT INTO orchestration_v2_projection_provider_threads VALUES
-            ('claude-thread', 'claudeAgent'), ('codex-thread', 'codex');
+            ('claude-thread', 'claudeAgent'), ('codex-thread', 'codex'), ('gemini-thread', 'antigravity');
         INSERT INTO orchestration_v2_projection_runs VALUES
             ('root', 'claude-thread', 'running', NULL),
             ('delegated', 'codex-thread', 'running', NULL),
             ('another-root', 'codex-thread', 'running', NULL),
+            ('gemini-root', 'gemini-thread', 'running', NULL),
+            ('gemini-delegated', 'gemini-thread', 'running', NULL),
             ('waiting', 'codex-thread', 'waiting', NULL),
             ('completed', 'claude-thread', 'completed', 'now');
         INSERT INTO orchestration_v2_projection_subagents VALUES
             ('codex', 'app_owned', 'delegated', 'running', NULL),
             ('codex', 'app_owned', 'waiting', 'running', NULL),
             ('claudeAgent', 'provider_native', NULL, 'running', NULL),
+            ('antigravity', 'app_owned', 'gemini-delegated', 'running', NULL),
+            ('antigravity', 'provider_native', NULL, 'running', NULL),
             ('codex', 'provider_native', NULL, 'completed', 'now');
         """
         try #require(sqlite3_exec(db, schema, nil, nil, nil) == SQLITE_OK)
@@ -47,7 +51,8 @@ struct LiveAgentCountTests {
         let count = LiveAgentCount.read(processes: processes, t3PID: 10, database: database) { executables[$0] }
         #expect(count.claude == .init(sessions: 1, subagents: 1))
         #expect(count.codex == .init(sessions: 1, subagents: 1))
-        #expect(count.total == 4)
+        #expect(count.gemini == .init(sessions: 1, subagents: 2))
+        #expect(count.total == 7)
         #expect(count.claude.summary == "1 top · 1 sub")
         #expect(count.codex.summary == "1 top · 1 sub")
         #expect(LiveAgentCount.Breakdown(sessions: 1, subagents: 9).summary == "1 top · 9 sub")
@@ -57,6 +62,59 @@ struct LiveAgentCountTests {
         #expect(missingRuns.partial)
         #expect(missingRuns.total == 0)
         #expect(LiveAgentCount.read(processes: processes, t3PID: 99, database: database) { executables[$0] }.partial)
+    }
+
+    @Test
+    func countsGeminiLanesAndSelfRelaunches() {
+        let processes = """
+        1 0 /sbin/launchd
+        10 1 python3 /fixture/lib/gx.py ro lane @/fixture/brief.md
+        11 1 gx ro lane @/fixture/brief.md
+        12 1 /fixture/bin/gx rw lane @/fixture/brief.md
+        13 1 /opt/homebrew/bin/node /opt/homebrew/bin/gemini --prompt hello
+        14 13 /opt/homebrew/bin/node /opt/homebrew/bin/gemini --prompt hello
+        15 1 /opt/homebrew/bin/node /opt/homebrew/lib/node_modules/@google/gemini-cli/bundle/gemini.js
+        16 1 /fixture/bin/gemini-helper
+        17 1 /opt/homebrew/bin/node /fixture/gemini/helper.js
+        18 1 python3 /fixture/lib/gx.py spend
+        19 1 /fixture/Python.app/Contents/MacOS/Python /fixture/lib/gx.py ro lane @/fixture/brief.md
+        """
+        let executables = [
+            13: "/opt/homebrew/bin/node",
+            14: "/opt/homebrew/bin/node",
+            15: "/opt/homebrew/bin/node",
+            16: "/fixture/bin/gemini-helper",
+            17: "/opt/homebrew/bin/node",
+        ]
+        let count = LiveAgentCount.read(
+            processes: processes, t3PID: nil, database: URL(fileURLWithPath: "/nonexistent")) { executables[$0] }
+        #expect(count.gemini == .init(sessions: 6, subagents: 0))
+        #expect(count.total == 6)
+        #expect(count.partial)
+    }
+
+    @Test(arguments: ["python3", "/fixture/Python.app/Contents/MacOS/Python"])
+    func countsGXLaneAndGeminiChildOnce(interpreter: String) {
+        let processes = """
+        20 1 \(interpreter) /fixture/lib/gx.py ro lane @/fixture/brief.md
+        21 20 /opt/homebrew/bin/node /opt/homebrew/bin/gemini -p hello
+        """
+        let count = LiveAgentCount.read(
+            processes: processes, t3PID: nil, database: URL(fileURLWithPath: "/nonexistent")) { pid in
+            pid == 21 ? "/opt/homebrew/bin/node" : nil
+        }
+        #expect(count.gemini == .init(sessions: 1, subagents: 0))
+        #expect(count.total == 1)
+    }
+
+    @Test(arguments: ["extensions list", "mcp list", "skills list", "hooks migrate", "gemma status",
+                      "-v", "-h", "--version", "--help"])
+    func ignoresGeminiAdministrativeCommands(arguments: String) {
+        let count = LiveAgentCount.read(
+            processes: "20 1 /opt/homebrew/bin/node /opt/homebrew/bin/gemini \(arguments)",
+            t3PID: nil,
+            database: URL(fileURLWithPath: "/nonexistent")) { _ in "/opt/homebrew/bin/node" }
+        #expect(count.total == 0)
     }
 
     @Test
@@ -300,13 +358,15 @@ extension LiveAgentCountTests {
             provider(1, label: "login@example.invalid", active: true), provider(2, label: "Work-1"),
             provider(3, label: "Work-2"),
         ])
-        let count = LiveAgentCount(claude: .init(sessions: 1, subagents: 2), partial: true)
+        let count = LiveAgentCount(
+            claude: .init(sessions: 1, subagents: 2), gemini: .init(sessions: 2, subagents: 1), partial: true)
         snapshot.updateLiveDetails(count: count, mode: mode, now: now)
         #expect(snapshot.workSeats == nil)
         snapshot.updateLiveDetails(count: count, mode: mode, now: now, activeClaudeID: "claude:cswap:2")
         #expect(snapshot.providers.first { $0.isActiveCLI == true }?.id == "claude:cswap:2")
         #expect(snapshot.agents?.claude == .init(sessions: 1, subagents: 2))
-        #expect(snapshot.agents?.total == 3)
+        #expect(snapshot.agents?.gemini == .init(sessions: 2, subagents: 1))
+        #expect(snapshot.agents?.total == 6)
         #expect(snapshot.agents?.partial == true)
         #expect(snapshot.workSeats?.map(\.name) == ["Work-1", "Work-2"])
         #expect(snapshot.workSeats?.first?.fiveHourReset == now.addingTimeInterval(3600))
@@ -329,9 +389,17 @@ extension LiveAgentCountTests {
         #expect(snapshot.nextSeat == nil)
         #expect(snapshot.lastSwitch?.at == 1_799_999_999.25)
 
-        let old = #"{"generatedAt":"2027-01-15T08:00:00Z","providers":[]}"#
+        let beforeAgents = #"{"generatedAt":"2027-01-15T08:00:00Z","providers":[]}"#
+        let empty = try AgentMeterPhoneSnapshotStore.decoder.decode(
+            AgentMeterPhoneSnapshot.self, from: Data(beforeAgents.utf8))
+        #expect(empty.agents == nil)
+        let old = #"""
+        {"generatedAt":"2027-01-15T08:00:00Z","providers":[],"agentCount":{
+            "claude":{"sessions":1,"subagents":2},"codex":{"sessions":3,"subagents":4},"partial":true}}
+        """#
         let legacy = try AgentMeterPhoneSnapshotStore.decoder.decode(AgentMeterPhoneSnapshot.self, from: Data(old.utf8))
-        #expect(legacy.agents == nil)
+        #expect(legacy.agents?.gemini == .init(sessions: 0, subagents: 0))
+        #expect(legacy.agents?.total == 10)
         #expect(legacy.workSeats == nil)
         #expect(legacy.nextSeat == nil)
         #expect(legacy.lastSwitch == nil)
