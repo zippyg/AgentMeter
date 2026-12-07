@@ -4,6 +4,50 @@ import Testing
 
 struct CostUsageScannerClaudeRegressionTests {
     @Test
+    func incrementalScanSkipsUnchangedPrefixesAndRescansReplacements() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
+        func row(_ id: String, _ tokens: Int) -> Data {
+            Data(Self.usageLine(id: id, tokens: tokens, timestamp: env.isoString(for: day)).utf8)
+        }
+
+        let file = try env.writeClaudeProjectFile(
+            relativePath: "p/live.jsonl", contents: String(decoding: row("a", 10), as: UTF8.self))
+        let stamp = Date(timeIntervalSince1970: 1_780_000_000)
+        try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+        var options = CostUsageScanner.Options(claudeProjectsRoots: [env.claudeProjectsRoot], cacheRoot: env.cacheRoot)
+        options.refreshMinIntervalSeconds = 0
+        func inputTokens() -> Int? {
+            CostUsageScanner.loadDailyReport(
+                provider: .claude, since: day, until: day, now: day, options: options).summary?.totalInputTokens
+        }
+        #expect(inputTokens() == 10)
+
+        // Change the prefix under the same size and mtime. Any unintended prefix read changes the result.
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.write(contentsOf: row("a", 99))
+        try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+        #expect(inputTokens() == 10)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: row("b", 20))
+        #expect(inputTokens() == 30)
+        try handle.truncate(atOffset: 0)
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: row("c", 40))
+        try handle.close()
+        #expect(inputTokens() == 40)
+
+        // Atomic replacement gives the path a new inode and a size larger than the previous file.
+        try (row("d", 50) + row("e", 60)).write(to: file, options: .atomic)
+        #expect(inputTokens() == 110)
+    }
+
+    private static func usageLine(id: String, tokens: Int, timestamp: String) -> String {
+        #"{"type":"assistant","timestamp":"\#(timestamp)","message":{"id":"\#(id)","model":"claude-sonnet-4-5","usage":{"input_tokens":\#(tokens)}},"sessionId":"synthetic"}"# + "\n"
+    }
+
+    @Test
     func `parseClaudeFile snapshots keep the last streaming chunk`() throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }

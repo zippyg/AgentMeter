@@ -2292,8 +2292,9 @@ enum CostUsageScanner {
         }
 
         let cached = cache.files[metadata.path]
-        if let cachedSessionId = cached?.sessionId,
-           state.seenSessionIds.contains(.init(sessionId: cachedSessionId, timestamp: cached?.codexRolloutTimestamp))
+        if let cached, let cachedSessionId = cached.sessionId,
+           cached.fileIdentity == nil || cached.fileIdentity == metadata.fileId,
+           state.seenSessionIds.contains(.init(sessionId: cachedSessionId, timestamp: cached.codexRolloutTimestamp))
         {
             Self.dropCachedCodexFile(path: metadata.path, cached: cached, cache: &cache)
             return

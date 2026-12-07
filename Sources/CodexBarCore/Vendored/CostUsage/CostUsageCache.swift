@@ -2,6 +2,7 @@ import Foundation
 
 enum CostUsageCacheIO {
     private static let compatibleCodexProducerKeys: Set<String> = [
+        "codex:cu:p0a7e78daaba2c895",
         "codex:cu:p3c27f997569eb3c5",
         "codex:cu:p729401cc9d1a6c56",
     ]
@@ -286,6 +287,7 @@ struct CostUsageFileUsage: Codable {
     var size: Int64
     var days: [String: [String: [Int]]]
     var parsedBytes: Int64?
+    var fileIdentity: String?
     var finalClaudeAccount: String?
     var lastModel: String?
     var lastTotals: CostUsageCodexTotals?

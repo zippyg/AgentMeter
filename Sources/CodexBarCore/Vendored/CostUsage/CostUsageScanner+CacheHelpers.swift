@@ -680,14 +680,18 @@ extension CostUsageScanner {
         let needsSessionId = cached.sessionId == nil
         guard cached.mtimeUnixMs == input.metadata.mtimeUnixMs,
               cached.size == input.metadata.size,
+              cached.fileIdentity == nil || cached.fileIdentity == input.metadata.fileId,
               !needsSessionId,
               !context.forceFullScan
         else { return false }
 
         guard !Self.cachedCodexFileNeedsPriorityRescan(cached, context: context) else { return false }
 
-        if Self.needsCodexCostCache(cached, range: context.range) {
-            cache.files[input.metadata.path] = Self.codexFileUsageWithCostCache(cached, context: context)
+        let needsCostCache = Self.needsCodexCostCache(cached, range: context.range)
+        if needsCostCache || cached.fileIdentity != input.metadata.fileId {
+            var usage = needsCostCache ? Self.codexFileUsageWithCostCache(cached, context: context) : cached
+            usage.fileIdentity = input.metadata.fileId
+            cache.files[input.metadata.path] = usage
         }
         Self.rememberScannedCodexFile(
             fileURL: input.fileURL,
@@ -722,7 +726,8 @@ extension CostUsageScanner {
         let startOffset = cached.parsedBytes ?? cached.size
         let initialCountedTotals = cached.lastCountedTotals ?? cached.lastTotals
         let initialRawTotalsBaseline = cached.lastRawTotalsBaseline ?? cached.lastTotals
-        let canIncremental = input.metadata.size > cached.size && startOffset > 0
+        let canIncremental = input.metadata.fileId != nil && cached.fileIdentity == input.metadata.fileId
+            && input.metadata.size > cached.size && startOffset > 0
             && startOffset <= input.metadata.size
             && initialCountedTotals != nil
             && cached.forkedFromId == nil
@@ -799,6 +804,7 @@ extension CostUsageScanner {
                 splitMaps.priorityTokens),
             codexTurnIDs: Self.mergeCodexTurnIDs(migratedCached.codexTurnIDs, rows: delta.rows),
             codexRows: migratedCached.codexRows)
+        cache.files[input.metadata.path]?.fileIdentity = input.metadata.fileId
         Self.rememberScannedCodexFile(
             fileURL: input.fileURL,
             metadata: input.metadata,
@@ -819,7 +825,13 @@ extension CostUsageScanner {
         if let cached = input.cached {
             self.applyFileDays(cache: &cache, fileDays: cached.days, sign: -1)
         }
-        let migratedCached = input.cached.map { Self.codexFileUsageWithCostCache($0, context: context) }
+        let prior = input.cached.flatMap { cached -> CostUsageFileUsage? in
+            guard input.metadata.size >= cached.size,
+                  cached.fileIdentity == nil || cached.fileIdentity == input.metadata.fileId
+            else { return nil }
+            return cached
+        }
+        let migratedCached = prior.map { Self.codexFileUsageWithCostCache($0, context: context) }
         var usageDays = context.dropDeferredCodexRows
             ? [:]
             : Self.fileDaysOutsideScanWindow(migratedCached?.days ?? [:], range: context.range)
@@ -829,8 +841,8 @@ extension CostUsageScanner {
             range: context.range,
             inheritedTotalsResolver: context.resources.inheritedResolver.inheritedTotals(for:atOrBefore:),
             checkCancellation: context.checkCancellation)
-        let sessionId = parsed.sessionId ?? input.cached?.sessionId
-        let rolloutTimestamp = parsed.rolloutTimestamp ?? input.cached?.codexRolloutTimestamp
+        let sessionId = parsed.sessionId ?? prior?.sessionId
+        let rolloutTimestamp = parsed.rolloutTimestamp ?? prior?.codexRolloutTimestamp
         if let sessionId, state.seenSessionIds.contains(.init(sessionId: sessionId, timestamp: rolloutTimestamp)) {
             cache.files.removeValue(forKey: input.metadata.path)
             return
@@ -900,6 +912,7 @@ extension CostUsageScanner {
                 ? Self.codexTurnIDs(rows: parsed.rows)
                 : Self.mergeCodexTurnIDs(migratedCached?.codexTurnIDs, rows: parsed.rows),
             codexRows: context.dropDeferredCodexRows ? nil : migratedCached?.codexRows)
+        cache.files[input.metadata.path]?.fileIdentity = input.metadata.fileId
         Self.applyFileDays(cache: &cache, fileDays: cache.files[input.metadata.path]?.days ?? [:], sign: 1)
         Self.rememberScannedCodexFile(
             fileURL: input.fileURL,

@@ -276,6 +276,12 @@ extension CostUsageScanner {
                         let output = max(0, toInt(usage["output_tokens"]))
                         if input == 0, cacheCreate == 0, cacheRead == 0, output == 0 { return }
 
+                        guard CostUsageDayRange.isInRange(
+                            dayKey: dayKey,
+                            since: range.scanSinceKey,
+                            until: range.scanUntilKey)
+                        else { return }
+
                         let cost = CostUsagePricing.claudeCostUSD(
                             model: model,
                             inputTokens: input,
@@ -295,12 +301,6 @@ extension CostUsageScanner {
                             output: output,
                             costNanos: costNanos,
                             costPriced: cost != nil)
-
-                        guard CostUsageDayRange.isInRange(
-                            dayKey: dayKey,
-                            since: range.scanSinceKey,
-                            until: range.scanUntilKey)
-                        else { return }
 
                         let messageId = message["id"] as? String
                         let requestId = obj["requestId"] as? String ?? obj["request_id"] as? String
@@ -456,33 +456,13 @@ extension CostUsageScanner {
         }
     }
 
-    private static func rebuildClaudeDays(cache: inout CostUsageCache) {
-        var days: [String: [String: [Int]]] = [:]
-
-        Self.forEachReconciledClaudeRow(cache: cache) { row in
-            var dayModels = days[row.dayKey] ?? [:]
-            var packed = dayModels[row.model] ?? [0, 0, 0, 0, 0, 0, 0, 0]
-            packed[0] = (packed[safe: 0] ?? 0) + row.input
-            packed[1] = (packed[safe: 1] ?? 0) + row.cacheRead
-            packed[2] = (packed[safe: 2] ?? 0) + row.cacheCreate
-            packed[3] = (packed[safe: 3] ?? 0) + row.output
-            packed[4] = (packed[safe: 4] ?? 0) + row.costNanos
-            packed[5] = (packed[safe: 5] ?? 0) + 1
-            packed[6] = (packed[safe: 6] ?? 0) + ((row.costPriced ?? (row.costNanos > 0)) ? 1 : 0)
-            packed[7] = (packed[safe: 7] ?? 0) + (row.cacheCreate1h ?? 0)
-            dayModels[row.model] = packed
-            days[row.dayKey] = dayModels
-        }
-
-        cache.days = days
-    }
-
     private static func makeClaudeFileUsage(
         mtimeMs: Int64,
         size: Int64,
         rows: [ClaudeUsageRow],
         parsedBytes: Int64?,
-        finalAccount: String?) -> CostUsageFileUsage
+        finalAccount: String?,
+        fileIdentity: String?) -> CostUsageFileUsage
     {
         var usage = makeFileUsage(
             mtimeUnixMs: mtimeMs,
@@ -491,6 +471,7 @@ extension CostUsageScanner {
             parsedBytes: parsedBytes,
             claudeRows: rows)
         usage.finalClaudeAccount = finalAccount
+        usage.fileIdentity = fileIdentity
         return usage
     }
 
@@ -655,8 +636,8 @@ extension CostUsageScanner {
     {
         try state.checkCancellation?()
         let path = url.path
-        if let identity = Self.codexFileMetadata(fileURL: url).fileId,
-           !state.fileIdentities.insert(identity).inserted
+        let identity = Self.codexFileMetadata(fileURL: url).fileId
+        if let identity, !state.fileIdentities.insert(identity).inserted
         {
             return
         }
@@ -665,14 +646,19 @@ extension CostUsageScanner {
         if let cached = state.cache.files[path],
            cached.mtimeUnixMs == mtimeMs,
            cached.size == size,
+           cached.fileIdentity == nil || cached.fileIdentity == identity,
            !state.forceFullScan
         {
+            if cached.fileIdentity == nil {
+                state.cache.files[path]?.fileIdentity = identity
+            }
             return
         }
 
         if let cached = state.cache.files[path], !state.forceFullScan {
             let startOffset = cached.parsedBytes ?? cached.size
-            let canIncremental = size > cached.size && startOffset > 0 && startOffset <= size
+            let canIncremental = identity != nil && cached.fileIdentity == identity
+                && size > cached.size && startOffset > 0 && startOffset <= size
                 && cached.claudeRows != nil
             if canIncremental {
                 let delta = try Self.parseClaudeFileCancellable(
@@ -690,7 +676,8 @@ extension CostUsageScanner {
                     size: size,
                     rows: mergedRows,
                     parsedBytes: delta.parsedBytes,
-                    finalAccount: delta.finalAccount)
+                    finalAccount: delta.finalAccount,
+                    fileIdentity: identity)
                 return
             }
         }
@@ -707,7 +694,8 @@ extension CostUsageScanner {
             size: size,
             rows: parsed.rows,
             parsedBytes: parsed.parsedBytes,
-            finalAccount: parsed.finalAccount)
+            finalAccount: parsed.finalAccount,
+            fileIdentity: identity)
         state.cache.files[path] = usage
     }
 
@@ -820,18 +808,16 @@ extension CostUsageScanner {
             cache = scanState.cache
             touched = scanState.touched
             cache.roots = nil
+            cache.days = [:]
 
             for key in cache.files.keys where !touched.contains(key) {
                 cache.files.removeValue(forKey: key)
             }
 
-            Self.rebuildClaudeDays(cache: &cache)
-            Self.pruneDays(cache: &cache, sinceKey: range.scanSinceKey, untilKey: range.scanUntilKey)
             cache.scanSinceKey = range.scanSinceKey
             cache.scanUntilKey = range.scanUntilKey
             cache.lastScanUnixMs = nowMs
             try checkCancellation?()
-            CostUsageCacheIO.save(provider: provider, cache: cache, cacheRoot: options.cacheRoot)
         }
 
         if provider == .claude {
@@ -840,11 +826,17 @@ extension CostUsageScanner {
                 at: Date(timeIntervalSince1970: Double(cache.lastScanUnixMs) / 1000))
         }
         let modelsDevCatalog = CostUsagePricing.modelsDevCatalog(now: now, cacheRoot: options.cacheRoot)
-        return Self.buildClaudeReportFromCache(
-            cache: cache,
+        let report = Self.buildClaudeReport(
+            cache: &cache,
             range: range,
             modelsDevCatalog: modelsDevCatalog,
             modelsDevCacheRoot: options.cacheRoot)
+        if shouldRefresh {
+            try checkCancellation?()
+            Self.pruneDays(cache: &cache, sinceKey: range.scanSinceKey, untilKey: range.scanUntilKey)
+            CostUsageCacheIO.save(provider: provider, cache: cache, cacheRoot: options.cacheRoot)
+        }
+        return report
     }
 
     static func buildClaudeReportFromCache(
@@ -852,6 +844,22 @@ extension CostUsageScanner {
         range: CostUsageDayRange,
         modelsDevCatalog: ModelsDevCatalog? = nil,
         modelsDevCacheRoot: URL? = nil,
+        timeline: [(at: Int64, slot: Int)]? = nil) -> CostUsageDailyReport
+    {
+        var cache = cache
+        return Self.buildClaudeReport(
+            cache: &cache,
+            range: range,
+            modelsDevCatalog: modelsDevCatalog,
+            modelsDevCacheRoot: modelsDevCacheRoot,
+            timeline: timeline)
+    }
+
+    private static func buildClaudeReport(
+        cache: inout CostUsageCache,
+        range: CostUsageDayRange,
+        modelsDevCatalog: ModelsDevCatalog?,
+        modelsDevCacheRoot: URL?,
         timeline: [(at: Int64, slot: Int)]? = nil) -> CostUsageDailyReport
     {
         var entries: [CostUsageDailyReport.Entry] = []
@@ -868,7 +876,22 @@ extension CostUsageScanner {
         var accountDays: [String: [String: [String: (tokens: Int, cost: Double)]]] = [:]
         let timeline = timeline ?? Self.claudeSwapTimeline()
 
+        var days: [String: [String: [Int]]] = [:]
         Self.forEachReconciledClaudeRow(cache: cache) { row in
+            var dayModels = days[row.dayKey] ?? [:]
+            var packed = dayModels[row.model] ?? [0, 0, 0, 0, 0, 0, 0, 0]
+            packed[0] = (packed[safe: 0] ?? 0) + row.input
+            packed[1] = (packed[safe: 1] ?? 0) + row.cacheRead
+            packed[2] = (packed[safe: 2] ?? 0) + row.cacheCreate
+            packed[3] = (packed[safe: 3] ?? 0) + row.output
+            packed[4] = (packed[safe: 4] ?? 0) + row.costNanos
+            packed[5] = (packed[safe: 5] ?? 0) + 1
+            packed[6] = (packed[safe: 6] ?? 0) + ((row.costPriced ?? (row.costNanos > 0)) ? 1 : 0)
+            packed[7] = (packed[safe: 7] ?? 0) + (row.cacheCreate1h ?? 0)
+            dayModels[row.model] = packed
+            days[row.dayKey] = dayModels
+            guard CostUsageDayRange.isInRange(dayKey: row.dayKey, since: range.sinceKey, until: range.untilKey)
+            else { return }
             let key = ClaudeDayModelKey(day: row.dayKey, model: row.model)
             var aggregate = repricedCosts[key] ?? ClaudeRepricedCost()
             aggregate.sampleCount += 1
@@ -910,6 +933,9 @@ extension CostUsageScanner {
             accountDays[row.dayKey] = accounts
         }
 
+        if cache.files.values.contains(where: { $0.claudeRows != nil }) {
+            cache.days = days
+        }
         let dayKeys = cache.days.keys.sorted().filter {
             CostUsageDayRange.isInRange(dayKey: $0, since: range.sinceKey, until: range.untilKey)
         }
