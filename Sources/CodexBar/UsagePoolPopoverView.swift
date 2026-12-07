@@ -230,6 +230,8 @@ struct UsagePoolPopoverView: View {
                 HStack(alignment: .top, spacing: 12) {
                     self.liveAgentTotal("Claude", count: count.claude, color: self.claudeColor)
                     self.liveAgentTotal("Codex", count: count.codex, color: self.codexColor)
+                    self.liveAgentTotal(
+                        "Gemini", count: count.gemini, color: UsageMenuCardView.Model.progressColor(for: .gx))
                 }
             } else {
                 Text(self.didReadLiveAgents || self.readLiveAgents == nil ? "Agents unavailable" : "Counting agents…")
@@ -245,7 +247,8 @@ struct UsagePoolPopoverView: View {
         }
         let summary = "\(count.total) agents. Claude \(count.claude.sessions) sessions and "
             + "\(count.claude.subagents) subagents. Codex \(count.codex.sessions) sessions and "
-            + "\(count.codex.subagents) subagents."
+            + "\(count.codex.subagents) subagents. Gemini \(count.gemini.sessions) sessions and "
+            + "\(count.gemini.subagents) subagents."
         return count.partial ? "\(summary) Observed counts may miss sessions or subagents the Mac cannot detect." : summary
     }
 
@@ -499,12 +502,6 @@ struct UsagePoolPopoverView: View {
                 Text("No Google credit data.").foregroundStyle(self.secondaryText)
             }
         }.poolCard()
-
-        if let analytics = self.state.providerCosts[.gx] {
-            AllAccountsUsageCard(
-                model: analytics, width: Self.analyticsCardWidth, showsDetails: true, hideNames: self.state.hideNames)
-                .poolCard()
-        }
     }
 
     private func geminiMeter(_ title: String, percent: Double, tint: Color, amount: String) -> some View {

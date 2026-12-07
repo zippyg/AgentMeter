@@ -17,10 +17,11 @@ struct LiveAgentCount: Equatable, Sendable {
 
     var claude = Breakdown()
     var codex = Breakdown()
+    var gemini = Breakdown()
     var partial = false
 
     var total: Int {
-        self.claude.total + self.codex.total
+        self.claude.total + self.codex.total + self.gemini.total
     }
 
     private final class Audit: @unchecked Sendable {
@@ -40,7 +41,8 @@ struct LiveAgentCount: Equatable, Sendable {
                 CodexBarLog.recordAgentCount(
                     "Agent count total=\(count.total) Claude sessions=\(count.claude.sessions) " +
                         "subagents=\(count.claude.subagents) Codex sessions=\(count.codex.sessions) " +
-                        "subagents=\(count.codex.subagents) observed=\(count.partial)")
+                        "subagents=\(count.codex.subagents) Gemini sessions=\(count.gemini.sessions) " +
+                        "subagents=\(count.gemini.subagents) observed=\(count.partial)")
             }
         }
     }
@@ -50,18 +52,24 @@ struct LiveAgentCount: Equatable, Sendable {
     private enum Engine {
         case claude
         case codex
+        case gemini
 
         init?(driver: String) {
             switch driver {
             case "claudeAgent": self = .claude
             case "codex": self = .codex
+            case "antigravity": self = .gemini
             default: return nil
             }
         }
     }
 
     private mutating func add(_ count: Int, engine: Engine, child: Bool) {
-        let breakdown = engine == .claude ? \Self.claude : \Self.codex
+        let breakdown: WritableKeyPath<Self, Breakdown> = switch engine {
+        case .claude: \Self.claude
+        case .codex: \Self.codex
+        case .gemini: \Self.gemini
+        }
         if child {
             self[keyPath: breakdown].subagents += count
         } else {
@@ -108,6 +116,19 @@ struct LiveAgentCount: Equatable, Sendable {
         }
     }
 
+    private static func launchesGXLane(_ words: [Substring]) -> Bool {
+        var command = words[...]
+        switch command.first?.split(separator: "/").last {
+        case "python3", "bash", "zsh", "sh":
+            command = command.dropFirst()
+        default:
+            break
+        }
+        let script = command.first?.split(separator: "/").last
+        let mode = command.dropFirst().first
+        return (script == "gx" || script == "gx.py") && (mode == "ro" || mode == "rw")
+    }
+
     private static func executableEngine(_ path: String) -> Engine? {
         let components = path.split(separator: "/")
         switch components.last {
@@ -115,6 +136,8 @@ struct LiveAgentCount: Equatable, Sendable {
             return .codex
         case "claude":
             return .claude
+        case "gemini":
+            return .gemini
         case let version? where components.dropLast().suffix(2).elementsEqual(["claude", "versions"]):
             let numbers = version.split(separator: ".", omittingEmptySubsequences: false)
             return numbers.count == 3 && numbers.allSatisfy { Int($0) != nil } ? .claude : nil
@@ -215,16 +238,28 @@ struct LiveAgentCount: Equatable, Sendable {
                 count.add(1, engine: .codex, child: false)
                 count.partial = true
             }
+            if self.launchesGXLane(words) {
+                sessions[process.pid] = .gemini
+                continue
+            }
+            // The npm CLI runs under Node, with the entry point as its first argument.
+            let node = words.first?.split(separator: "/").last == "node"
+            let entry = words.dropFirst().first
+            let geminiScript = node && (entry?.split(separator: "/").last == "gemini" ||
+                entry?.hasSuffix("/@google/gemini-cli/bundle/gemini.js") == true)
             // A script can look like an agent in ps while its executable is Python or a shell.
-            guard let argv0 = words.first.map(String.init), let engine = self.executableEngine(argv0),
+            guard let argv0 = words.first.map(String.init),
+                  let engine = geminiScript ? .gemini : self.executableEngine(argv0),
                   !self.isTemporaryExecutable(argv0) else { continue }
-            let args = words.dropFirst()
+            let args = words.dropFirst(geminiScript ? 2 : 1)
             if args.contains("--chrome-native-host") { continue }
             guard let path = executablePath(process.pid) else {
                 count.partial = true
                 continue
             }
-            guard self.executableEngine(path) == engine, !self.isTemporaryExecutable(path) else { continue }
+            let matchesExecutable = geminiScript ? path.split(separator: "/").last == "node" :
+                self.executableEngine(path) == engine
+            guard matchesExecutable, !self.isTemporaryExecutable(path) else { continue }
 
             if engine == .codex, args.first == "app-server" {
                 // T3 supplies thread and subagent counts for its app servers through SQLite.
@@ -249,7 +284,7 @@ struct LiveAgentCount: Equatable, Sendable {
             let codexSessions: [Substring] = ["exec", "e", "resume", "fork", "review"]
             let session = !args.contains("--version") && !args.contains("--help") &&
                 (first.isEmpty || first.hasPrefix("-") ||
-                    (engine == .claude && !administrative.contains(first)) ||
+                    (engine != .codex && !administrative.contains(first)) ||
                     (engine == .codex && codexSessions.contains(first)))
             if session { sessions[process.pid] = engine }
         }

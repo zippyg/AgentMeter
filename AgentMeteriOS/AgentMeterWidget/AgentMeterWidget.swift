@@ -100,10 +100,12 @@ struct AgentMeterWidgetView: View {
             if let agents = self.snapshot.agents {
                 Text("\(agents.total.formatted()) agents" + (agents.partial ? " · observed" : ""))
                 ViewThatFits(in: .horizontal) {
-                    Text("Claude \(agents.claude.summary)   Codex \(agents.codex.summary)").fixedSize()
+                    Text("Claude \(agents.claude.summary)   Codex \(agents.codex.summary)   Gemini \(agents.gemini.summary)")
+                        .fixedSize()
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Claude \(agents.claude.summary)")
                         Text("Codex \(agents.codex.summary)")
+                        Text("Gemini \(agents.gemini.summary)")
                     }
                 }
             }

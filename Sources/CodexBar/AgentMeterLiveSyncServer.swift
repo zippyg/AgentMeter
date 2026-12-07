@@ -726,7 +726,9 @@ extension AgentMeterPhoneSnapshot {
         func engine(_ breakdown: LiveAgentCount.Breakdown) -> AgentMeterPhoneAgents.Engine {
             .init(sessions: breakdown.sessions, subagents: breakdown.subagents)
         }
-        self.agents = count.map { .init(claude: engine($0.claude), codex: engine($0.codex), partial: $0.partial) }
+        self.agents = count.map {
+            .init(claude: engine($0.claude), codex: engine($0.codex), gemini: engine($0.gemini), partial: $0.partial)
+        }
         self.workSeats = nil
         self.nextSeat = nil
         self.lastSwitch = nil

@@ -37,16 +37,31 @@ public struct AgentMeterPhoneAgents: Codable, Equatable, Sendable {
 
     public let claude: Engine
     public let codex: Engine
+    public let gemini: Engine
     public let partial: Bool
 
     public var total: Int {
-        self.claude.sessions + self.claude.subagents + self.codex.sessions + self.codex.subagents
+        self.claude.sessions + self.claude.subagents + self.codex.sessions + self.codex.subagents +
+            self.gemini.sessions + self.gemini.subagents
     }
 
-    public init(claude: Engine, codex: Engine, partial: Bool) {
+    public init(claude: Engine, codex: Engine, gemini: Engine = .init(sessions: 0, subagents: 0), partial: Bool) {
         self.claude = claude
         self.codex = codex
+        self.gemini = gemini
         self.partial = partial
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case claude, codex, gemini, partial
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.claude = try container.decode(Engine.self, forKey: .claude)
+        self.codex = try container.decode(Engine.self, forKey: .codex)
+        self.gemini = try container.decodeIfPresent(Engine.self, forKey: .gemini) ?? .init(sessions: 0, subagents: 0)
+        self.partial = try container.decode(Bool.self, forKey: .partial)
     }
 }
 

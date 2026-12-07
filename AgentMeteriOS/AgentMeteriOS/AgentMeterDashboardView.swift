@@ -173,6 +173,7 @@ struct AgentMeterDashboardView: View {
                     .font(.headline).accessibilityAddTraits(.isHeader)
                 self.agentRow("Claude", count: agents.claude, tint: AgentMeterProviderAsset.claudeTint)
                 self.agentRow("Codex", count: agents.codex, tint: AgentMeterProviderAsset.codexTint)
+                self.agentRow("Gemini", count: agents.gemini, tint: .purple)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)

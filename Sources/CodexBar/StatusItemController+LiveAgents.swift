@@ -16,6 +16,9 @@ extension StatusItemController {
             "Codex",
             "Top-level sessions",
             "Subagents",
+            "Gemini",
+            "Top-level sessions",
+            "Subagents",
             "Some local sessions are only partially visible.",
         ] {
             let row = NSMenuItem(title: L(title), action: nil, keyEquivalent: "")
@@ -23,7 +26,7 @@ extension StatusItemController {
             row.isEnabled = false
             breakdown.addItem(row)
         }
-        breakdown.items[6].isHidden = true
+        breakdown.items.last?.isHidden = true
         item.submenu = breakdown
         return item
     }
@@ -45,7 +48,7 @@ extension StatusItemController {
     }
 
     static func updateLiveAgentCount(_ item: NSMenuItem, count: LiveAgentCount?) {
-        guard let rows = item.submenu?.items, rows.count == 7 else { return }
+        guard let rows = item.submenu?.items else { return }
         guard let count else {
             item.title = L("Live agent count unavailable")
             for row in rows {
@@ -62,11 +65,14 @@ extension StatusItemController {
             L("Subagents: %lld", Int64(count.claude.subagents)),
             L("Codex"), L("Top-level sessions: %lld", Int64(count.codex.sessions)),
             L("Subagents: %lld", Int64(count.codex.subagents)),
+            L("Gemini"), L("Top-level sessions: %lld", Int64(count.gemini.sessions)),
+            L("Subagents: %lld", Int64(count.gemini.subagents)),
             L("Some local sessions are only partially visible."),
         ]
+        guard rows.count == titles.count else { return }
         for (index, row) in rows.enumerated() {
             if row.title != titles[index] { row.title = titles[index] }
-            row.isHidden = index == 6 && !count.partial
+            row.isHidden = index == rows.count - 1 && !count.partial
         }
     }
 }
