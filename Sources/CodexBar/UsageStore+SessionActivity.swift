@@ -69,8 +69,6 @@ extension UsageStore {
         self.tokenRefreshSequenceTask = nil
         self.versionDetectionTask?.cancel()
         self.versionDetectionTask = nil
-        self.memoryPressureReliefTask?.cancel()
-        self.memoryPressureReliefTask = nil
         self.startupConnectivityRetryTask?.cancel()
         self.startupConnectivityRetryTask = nil
         self.startupConnectivityRetryNeeded = false

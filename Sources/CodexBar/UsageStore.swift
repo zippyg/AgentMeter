@@ -284,7 +284,6 @@ final class UsageStore {
     @ObservationIgnored var tokenTimerTask: Task<Void, Never>?
     @ObservationIgnored var tokenRefreshSequenceTask: Task<Void, Never>?
     @ObservationIgnored var versionDetectionTask: Task<Void, Never>?
-    @ObservationIgnored var memoryPressureReliefTask: Task<Void, Never>?
     @ObservationIgnored var startupConnectivityRetryTask: Task<Void, Never>?
     @ObservationIgnored var startupConnectivityRetryNeeded = false
     @ObservationIgnored var startupConnectivityRetryRefreshActive = false
@@ -725,7 +724,6 @@ final class UsageStore {
             self.completeStartupConnectivityRetryPass(currentAttempt: startupConnectivityRetryAttempt ?? 0)
         }
         if refreshPhase == .startup {
-            self.scheduleMemoryPressureRelief()
         }
     }
 
@@ -818,9 +816,6 @@ final class UsageStore {
             if !self.sessionIsActive { break }
             await self.refreshTokenUsage(provider, force: force)
         }
-        if self.sessionIsActive {
-            self.scheduleMemoryPressureRelief()
-        }
     }
 
     deinit {
@@ -828,7 +823,6 @@ final class UsageStore {
         self.tokenTimerTask?.cancel()
         self.tokenRefreshSequenceTask?.cancel()
         self.versionDetectionTask?.cancel()
-        self.memoryPressureReliefTask?.cancel()
         self.startupConnectivityRetryTask?.cancel()
         self.storageRefreshTask?.cancel()
         self.codexPlanHistoryBackfillTask?.cancel()

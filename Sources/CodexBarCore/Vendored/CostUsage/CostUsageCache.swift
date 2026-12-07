@@ -77,6 +77,7 @@ enum CostUsageCacheIO {
         cacheRoot: URL? = nil,
         producerKey: String? = nil)
     {
+        defer { CostUsageScanExecutor.releaseFreeMallocPages() }
         let url = self.cacheFileURL(provider: provider, cacheRoot: cacheRoot)
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
