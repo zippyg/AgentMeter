@@ -167,13 +167,15 @@ struct UsagePoolPopoverView: View {
 
     /// Logins grouped as on the Claude and Codex tabs: usable ones in full, used-up ones with their
     /// return time, and unreadable ones one line each with what was last seen.
-    @ViewBuilder private func loginGroups(
+    @ViewBuilder func loginGroups(
         _ rows: [UsagePoolAccountRow], tint: Color, showsSeatRoles: Bool = false
     ) -> some View {
         let cards = rows.map {
             ClaudeAccountCard(row: $0, tint: tint, now: self.model.now,
                               seat: showsSeatRoles ? self.state.claudeSeat(for: $0.id) : nil,
-                              showsSeatRoles: showsSeatRoles)
+                              showsSeatRoles: showsSeatRoles,
+                              refreshText: self.state.claudeManualRefreshReadings[$0.id]?
+                                  .text(for: $0.measuredAt, now: self.model.now))
         }
         if showsSeatRoles {
             // Keep the card order through a handoff, even when a card changes section.
@@ -362,6 +364,12 @@ struct UsagePoolPopoverView: View {
                 if login.session == nil && login.account.weekly == nil {
                     Text("No usage reading").font(.system(size: 12)).foregroundStyle(self.secondaryText)
                 }
+                if login.account.id == self.state.codexAccount?.id,
+                   let text = self.state.codexManualRefreshReading?
+                   .text(for: login.account.measuredAt, now: self.model.now)
+                {
+                    Text(text).font(.system(size: 11)).foregroundStyle(self.secondaryText)
+                }
             }
             if let overflow {
                 Divider()
@@ -475,6 +483,12 @@ struct UsagePoolPopoverView: View {
         VStack(alignment: .leading, spacing: 9) {
             self.brand(.gx, showsPlan: false)
             if let budget = self.state.geminiBudget {
+                if let reading = self.state.geminiUsageReading,
+                   let text = reading.text(for: budget.updatedAt, now: self.model.now)
+                {
+                    Text(text)
+                        .font(.system(size: 11)).foregroundStyle(self.secondaryText)
+                }
                 let percent = budget.limit > 0 ? min(100, budget.used / budget.limit * 100) : 100
                 let remaining = Self.geminiUSD(max(0, budget.limit - budget.used))
                 self.geminiMeter("Monthly budget", percent: percent, tint: tint,

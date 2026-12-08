@@ -316,6 +316,7 @@ extension UsageStore {
                 self.handleSessionQuotaTransition(provider: provider, snapshot: backfilled)
                 self.lastKnownResetSnapshots[provider] = backfilled
                 self.snapshots[provider] = backfilled
+                self.recordProviderRefreshSuccess(provider, measuredAt: backfilled.updatedAt)
                 if let tokenSnapshot = self.tokenSnapshot(fromProviderSnapshot: backfilled, provider: provider) {
                     self.tokenSnapshots[provider] = tokenSnapshot
                     self.tokenErrors[provider] = nil
@@ -521,6 +522,7 @@ extension UsageStore {
         let shouldNotifyPermissionPrompt = Self.isPermissionPromptWaiting(error)
         await MainActor.run {
             guard self.isCurrentProviderRefreshGeneration(provider, generation: context.generation) else { return }
+            defer { self.recordManualProviderFailure(provider) }
             if provider == .claude,
                ClaudeUsageError.isClaudeOAuthUsageRateLimit(error)
             {
@@ -554,7 +556,8 @@ extension UsageStore {
             let preservesPriorData = Self.shouldPreservePriorSnapshot(
                 after: error,
                 hadPriorData: hadPriorData) ||
-                (provider == .claude && hadPriorData && ClaudeUsageFetcher.isCLIRateLimitError(error))
+                (provider == .claude && hadPriorData && ClaudeUsageFetcher.isCLIRateLimitError(error)) ||
+                (hadPriorData && Self.isManualCodexRateLimit(error))
             let shouldSurface =
                 self.failureGates[provider]?
                     .shouldSurfaceError(onFailureWithPriorData: hadPriorData) ?? true
@@ -597,6 +600,24 @@ extension UsageStore {
                 provider: provider, settings: self.settings, store: self)
             runtime.providerDidFail(context: context, provider: provider, error: error)
         }
+    }
+
+    func recordProviderRefreshSuccess(_ provider: UsageProvider, measuredAt: Date) {
+        self.manualProviderReadings[provider] = ManualUsageRefreshContext.active
+            ? UsageRefreshReading(measuredAt: measuredAt, isCached: false) : nil
+    }
+
+    func recordManualProviderFailure(_ provider: UsageProvider) {
+        guard ManualUsageRefreshContext.active, !Task.isCancelled else { return }
+        self.manualProviderReadings[provider] = UsageRefreshReading(
+            measuredAt: self.snapshot(for: provider)?.updatedAt, isCached: true)
+    }
+
+    static func isManualCodexRateLimit(_ error: Error) -> Bool {
+        guard ManualUsageRefreshContext.active,
+              case .serverError(429, _) = error as? CodexOAuthFetchError
+        else { return false }
+        return true
     }
 
     private func validatedClaudeOAuthTokenAccountFallback(

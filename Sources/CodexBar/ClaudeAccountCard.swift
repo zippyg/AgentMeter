@@ -7,6 +7,7 @@ struct ClaudeAccountCard: View {
     let now: Date
     var seat: UsagePoolPresentation.ClaudeMode.WorkSeat?
     var showsSeatRoles = false
+    var refreshText: String?
     @Environment(\.colorScheme) private var colorScheme
 
     private let labelWidth: CGFloat = 42
@@ -61,6 +62,10 @@ struct ClaudeAccountCard: View {
                         .lineLimit(1).minimumScaleFactor(0.85)
                         .padding(.leading, 13)
                 }
+            }
+            if let refreshText = self.refreshText {
+                Text(refreshText).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .padding(.leading, 13)
             }
         }
         .accessibilityElement(children: .contain)

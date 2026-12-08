@@ -191,11 +191,11 @@ struct ProvidersPane: View {
 
     private func triggerRefresh(for provider: UsageProvider) {
         Task { @MainActor in
-            await ProviderInteractionContext.$current.withValue(.userInitiated) {
+            await self.store.withManualUsageRefresh {
                 if provider == .codex {
                     await self.store.refreshCodexAccountScopedState(allowDisabled: true)
                 } else {
-                    await self.store.refreshProvider(provider, allowDisabled: true)
+                    await self.store.refreshProvider(provider, allowDisabled: true, forceClaudeLive: provider == .claude)
                 }
             }
         }

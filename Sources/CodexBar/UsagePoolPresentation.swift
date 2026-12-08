@@ -3,10 +3,28 @@ import CodexBarCore
 import Foundation
 import Observation
 
+struct UsageRefreshReading: Equatable {
+    let measuredAt: Date?
+    let isCached: Bool
+
+    func text(for latestReading: Date?, now: Date) -> String? {
+        if let latestReading, latestReading > (self.measuredAt ?? .distantPast) { return nil }
+        guard let measuredAt = self.measuredAt else { return self.isCached ? "No cached reading" : nil }
+        let readingTime = min(measuredAt, now)
+        guard self.isCached else { return UsageFormatter.updatedString(from: readingTime, now: now) }
+        let seconds = Int(now.timeIntervalSince(readingTime))
+        if seconds == 0 { return "Cached · just now" }
+        let age = seconds < 60 ? "\(seconds)s" : UsagePoolFleet.age(readingTime, now: now)
+        return "Cached · \(age) ago"
+    }
+}
+
 @MainActor
 @Observable
 final class UsagePoolPresentation {
-    let claudeMode: () -> ClaudeMode?
+    var claudeManualRefreshReadings: [String: UsageRefreshReading] = [:]
+    var codexManualRefreshReading: UsageRefreshReading?
+    var claudeMode: () -> ClaudeMode?
     private let overflowConfiguration: () -> CodexOverflowConfiguration?
     private let creditCapConfiguration: () -> UsagePoolCreditCap?
     private(set) var creditCap: UsagePoolCreditCap?
@@ -48,6 +66,7 @@ final class UsagePoolPresentation {
     private(set) var codexCredits: CreditsSnapshot?
     private(set) var geminiEnabled = false
     private(set) var geminiBudget: ProviderCostSnapshot?
+    var geminiUsageReading: UsageRefreshReading?
     private(set) var geminiBilling: GXBilling?
     private(set) var creditsPurchaseURL: URL?
     var creditsUsageText: String? {
@@ -527,7 +546,9 @@ final class UsagePoolPresentation {
         case 124: self.tab = self.tab.moved(1, geminiEnabled: self.geminiEnabled)
         default:
             let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-            if key == "r" { refresh() }
+            if key == "r" {
+                if !event.isARepeat { refresh() }
+            }
             else if let number = Int(key), (1...self.tabs.count).contains(number) {
                 self.tab = self.tabs[number - 1]
             } else { return false }

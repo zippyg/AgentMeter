@@ -164,6 +164,10 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
     var menuRefreshTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     var liveAgentMenuTask: Task<Void, Never>?
     var manualRefreshTask: Task<Void, Never>?
+    var manualRefreshUpdateTask: Task<Void, Never>?
+    private var manualRefreshStartingReadings: (
+        claude: [String: UsageRefreshReading], providers: [UsageProvider: UsageRefreshReading]
+    )?
     var storeMenuChangeTask: Task<Void, Never>?
     var usagePoolChangeTask: Task<Void, Never>?
     var closedMenuRebuildTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
@@ -549,6 +553,9 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
     }
 
     private func wireBindings() {
+        self.store.onManualUsageRefreshStateChange = { [weak self] in
+            self?.publishManualRefreshState()
+        }
         self.observeStoreChanges()
         self.observeUsagePoolChanges()
         self.observeStoreIconChanges()
@@ -567,8 +574,18 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
         withObservationTracking {
             _ = self.store.menuObservationToken
         } onChange: { [weak self] in
+            // These properties are main-actor isolated. Capture when they change, before the
+            // queued observer can run after the explicit completion update.
+            let changedDuringManualRefresh = MainActor.assumeIsolated {
+                self?.store.isManualUsageRefreshInProgress == true
+            }
             Task { @MainActor [weak self] in
                 guard let self, !self.hasPreparedForAppShutdown else { return }
+                if changedDuringManualRefresh || self.store.isManualUsageRefreshInProgress {
+                    self.observeStoreChanges()
+                    self.scheduleManualRefreshUpdate()
+                    return
+                }
                 // Observation fires once. Rearm after the coalescing interval and read the latest state.
                 self.storeMenuChangeTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: self?.observedRefreshInterval ?? .seconds(10))
@@ -583,11 +600,17 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
     }
 
     func flushPendingStoreMenuChange() {
-        guard let pending = self.storeMenuChangeTask else { return }
+        guard self.consumePendingStoreMenuChange() else { return }
+        self.handleObservedStoreMenuChange()
+    }
+
+    @discardableResult
+    private func consumePendingStoreMenuChange() -> Bool {
+        guard let pending = self.storeMenuChangeTask else { return false }
         pending.cancel()
         self.storeMenuChangeTask = nil
         self.observeStoreChanges()
-        self.handleObservedStoreMenuChange()
+        return true
     }
 
     private func observeUsagePoolChanges() {
@@ -597,8 +620,16 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
             _ = self.settings.poolAlertsEnabled
             _ = self.settings.configRevision
         } onChange: { [weak self] in
+            let changedDuringManualRefresh = MainActor.assumeIsolated {
+                self?.store.isManualUsageRefreshInProgress == true
+            }
             Task { @MainActor [weak self] in
                 guard let self, !self.hasPreparedForAppShutdown, self.usagePoolChangeTask == nil else { return }
+                if changedDuringManualRefresh || self.store.isManualUsageRefreshInProgress {
+                    self.observeUsagePoolChanges()
+                    self.scheduleManualRefreshUpdate()
+                    return
+                }
                 self.usagePoolChangeTask = Task { @MainActor [weak self] in
                     // Use a fixed window so continuing writes cannot postpone alerts or seat updates.
                     try? await Task.sleep(for: .milliseconds(250), tolerance: .zero)
@@ -622,12 +653,9 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
     }
 
     func handleObservedStoreMenuChange() {
-        if self.usagePoolPresentation.refreshing != self.store.isRefreshing {
-            self.usagePoolPresentation.refreshing = self.store.isRefreshing
-        }
         // In-place spinner sync for the persistent Refresh rows. Safe during menu tracking:
         // it mutates existing row views only and never rebuilds the menu.
-        self.updatePersistentRefreshRowsInProgress()
+        self.syncRefreshControls()
         let rootOpenHandledReadiness = self.consumeRootOpenHandledMenuObservationIfNeeded()
         // `refreshOpenMenus` is only consulted when a menu is currently open.
         // Computing the readiness signature serializes every enabled provider's
@@ -640,6 +668,60 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
             refreshOpenMenus: refreshOpenMenus,
             deferOpenParentMenuRebuild: true,
             allowStaleContentDuringDataRefresh: true)
+    }
+
+    var isRefreshControlInProgress: Bool {
+        self.manualRefreshTask != nil || self.store.isManualUsageRefreshInProgress || self.store.isRefreshing
+    }
+
+    func syncRefreshControls() {
+        let inProgress = self.isRefreshControlInProgress
+        if self.usagePoolPresentation.refreshing != inProgress {
+            self.usagePoolPresentation.refreshing = inProgress
+        }
+        self.updatePersistentRefreshRowsInProgress()
+    }
+
+    func publishManualRefreshState() {
+        guard !self.hasPreparedForAppShutdown else { return }
+        self.syncRefreshControls()
+        if self.store.isManualUsageRefreshInProgress {
+            self.manualRefreshStartingReadings = (self.store.claudeManualRefreshReadings, self.store.manualProviderReadings)
+            self.consumePendingStoreMenuChange()
+            self.consumePendingUsagePoolChange()
+            return
+        }
+        self.manualRefreshUpdateTask?.cancel()
+        self.manualRefreshUpdateTask = nil
+        self.manualRefreshStartingReadings = nil
+        self.publishManualRefreshResults()
+    }
+
+    private func scheduleManualRefreshUpdate() {
+        guard self.store.isManualUsageRefreshInProgress else { return }
+        let firstReading = self.manualRefreshStartingReadings.map {
+            $0.claude != self.store.claudeManualRefreshReadings || $0.providers != self.store.manualProviderReadings
+        } ?? false
+        if firstReading {
+            self.manualRefreshStartingReadings = nil
+            self.manualRefreshUpdateTask?.cancel()
+        } else if self.manualRefreshUpdateTask != nil {
+            return
+        }
+        self.manualRefreshUpdateTask = Task { @MainActor [weak self] in
+            // Let the first reading bypass the batch, even when startup changes already queued it.
+            if !firstReading { try? await Task.sleep(for: .milliseconds(250), tolerance: .zero) }
+            guard let self, !Task.isCancelled else { return }
+            self.manualRefreshUpdateTask = nil
+            self.publishManualRefreshResults()
+        }
+    }
+
+    private func publishManualRefreshResults() {
+        self.consumePendingStoreMenuChange()
+        self.invalidateMenus(refreshOpenMenus: true, prepareClosedMenusImmediately: true)
+        self.refreshUsagePoolPresentation()
+        self.scheduleMenuBarCountdownRefreshIfNeeded()
     }
 
     private func observeStoreIconChanges() {

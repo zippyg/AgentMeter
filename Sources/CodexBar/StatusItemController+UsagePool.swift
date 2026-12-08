@@ -215,7 +215,10 @@ extension StatusItemController {
                 }, uniquingKeysWith: max)
         }
         self.usagePoolPresentation.hideNames = self.settings.hidePersonalInfo
-        self.usagePoolPresentation.refreshing = self.store.isRefreshing
+        self.usagePoolPresentation.refreshing = self.isRefreshControlInProgress
+        self.usagePoolPresentation.claudeManualRefreshReadings = self.store.claudeManualRefreshReadings
+        self.usagePoolPresentation.codexManualRefreshReading = self.store.manualProviderReadings[.codex]
+        self.usagePoolPresentation.geminiUsageReading = self.store.manualProviderReadings[.gx]
         self.usagePoolPresentation.updateGemini(
             enabled: self.store.geminiEnabled, budget: self.store.snapshot(for: .gx)?.providerCost,
             environment: self.store.environmentBase, includeBilling: buildPanelDetails)
@@ -231,7 +234,7 @@ extension StatusItemController {
                 ?? self.store.metadata(for: .codex).dashboardURL,
             codexAccounts: self.store.isEnabled(.codex) ? self.store.usagePoolCodexSnapshots() : [],
             includePanelDetails: buildPanelDetails)
-        if !SettingsStore.isRunningTests {
+        if !SettingsStore.isRunningTests || self.poolAlertNotifier.postForTesting != nil {
             self.poolAlertNotifier.evaluate(
                 presentation: self.usagePoolPresentation, enabled: self.settings.poolAlertsEnabled,
                 providers: [UsageProvider.claude, .codex].filter { self.store.isEnabled($0) },

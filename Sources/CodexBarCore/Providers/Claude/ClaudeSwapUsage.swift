@@ -57,7 +57,7 @@ public enum ClaudeSwapUsage {
     }
 
     package struct Reading: Equatable, Sendable {
-        let measuredAt: Date?
+        package let measuredAt: Date?
         let failure: ReadFailure?
         let originalWindows: [AgentMeterUsageWindow]?
         let accountKey: String?
@@ -81,45 +81,69 @@ public enum ClaudeSwapUsage {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String?
     {
-        let paths = (environment["PATH"] ?? "").split(separator: ":").map(String.init) + [
+        self.pathDirectories(environment: environment, home: home)
+            .map { URL(fileURLWithPath: $0).appendingPathComponent("cswap").path }
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private static func pathDirectories(environment: [String: String], home: URL) -> [String] {
+        let paths = (environment["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init) + [
             home.appendingPathComponent(".local/bin").path,
             home.appendingPathComponent(".bun/bin").path,
             "/opt/homebrew/bin", "/usr/local/bin",
         ]
         return paths.filter { $0.hasPrefix("/") }
-            .map { URL(fileURLWithPath: $0).appendingPathComponent("cswap").path }
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     public static func fetch(forceLive: Bool = false) async throws -> [AgentMeterProviderSnapshot]? {
         try await self.fetch(
             forceLive: forceLive,
             environment: ProcessInfo.processInfo.environment,
-            home: FileManager.default.homeDirectoryForCurrentUser)
+            home: FileManager.default.homeDirectoryForCurrentUser,
+            loginPATH: forceLive ? LoginShellPathCache.shared.current : nil)
     }
 
     static func fetch(
-        forceLive: Bool, environment: [String: String], home: URL
+        forceLive: Bool, environment: [String: String], home: URL, loginPATH: [String]? = nil
     ) async throws -> [AgentMeterProviderSnapshot]? {
         let binary = self.executable(environment: environment, home: home)
-        let refreshBinary = forceLive ? binary.flatMap { self.pinExecutable(nextTo: $0, home: home) } : nil
-        return try await self.fetch(binary: binary, timeout: 10, refreshBinary: refreshBinary)
+        var environment = environment
+        if forceLive {
+            environment["PATH"] = PathBuilder.effectivePATH(purposes: [.rpc], env: environment, loginPATH: loginPATH)
+        }
+        let refreshBinary = forceLive ? self.pinExecutable(nextTo: binary, home: home, environment: environment) : nil
+        return try await self.fetch(
+            binary: binary, timeout: 10, refreshBinary: refreshBinary, forceLive: forceLive,
+            environment: environment, home: home)
     }
 
     static func pinExecutable(
-        nextTo binary: String, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String?
+        nextTo binary: String?,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment) -> String?
     {
-        let directory = URL(fileURLWithPath: binary).deletingLastPathComponent()
-        return [directory, home.appendingPathComponent(".local/bin")]
-            .map { $0.appendingPathComponent("cswap-pin").path }
+        let directories = [binary.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path },
+                           home.appendingPathComponent(".local/bin").path].compactMap { $0 }
+        return (directories + self.pathDirectories(environment: environment, home: home))
+            .map { URL(fileURLWithPath: $0).appendingPathComponent("cswap-pin").path }
             .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     static func fetch(
-        binary: String?, timeout: TimeInterval, refreshBinary: String? = nil, refreshTimeout: TimeInterval = 45
+        binary: String?, timeout: TimeInterval, refreshBinary: String? = nil, refreshTimeout: TimeInterval = 45,
+        forceLive: Bool = false,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) async throws -> [AgentMeterProviderSnapshot]? {
         guard let binary else { return nil }
-        let environment = self.childEnvironment()
+        var environment = self.childEnvironment(environment)
+        let live = forceLive || refreshBinary != nil
+        let startedAt = Date()
+        var refreshSucceeded = false
+        if live {
+            // cswap-pin uses /usr/bin/env python3. Finder's PATH can omit the installed interpreter.
+            environment["PATH"] = self.pathDirectories(environment: environment, home: home).joined(separator: ":")
+        }
         if let refreshBinary {
             do {
                 _ = try await SubprocessRunner.run(
@@ -129,11 +153,14 @@ public enum ClaudeSwapUsage {
                     timeout: refreshTimeout,
                     standardInput: FileHandle.nullDevice,
                     label: "cswap-pin-refresh")
+                refreshSucceeded = true
             } catch {
                 try Task.checkCancellation()
                 self.log.warning("cswap-pin refresh failed, reading cached Claude usage")
             }
             try Task.checkCancellation()
+        } else if live {
+            self.log.warning("cswap-pin not found, reading cached Claude usage")
         }
         let result = try await SubprocessRunner.run(
             binary: binary,
@@ -142,7 +169,10 @@ public enum ClaudeSwapUsage {
             timeout: timeout,
             standardInput: FileHandle.nullDevice,
             label: "cswap-list")
-        return try self.parse(Data(result.stdout.utf8))
+        let data = Data(result.stdout.utf8)
+        guard live else { return try self.parse(data) }
+        let cache = (try? UsagePoolClaudeCache.accounts(home: home, now: Date())) ?? []
+        return try self.parse(data, refreshStartedAt: startedAt, refreshSucceeded: refreshSucceeded, cache: cache)
     }
 
     /// Only what a uv-installed CLI needs to find its home, cache and locale. The app's own
@@ -169,6 +199,13 @@ public enum ClaudeSwapUsage {
     }
 
     public static func parse(_ data: Data, now: Date = Date()) throws -> [AgentMeterProviderSnapshot] {
+        try self.parse(data, now: now, refreshStartedAt: nil, refreshSucceeded: false, cache: [])
+    }
+
+    private static func parse(
+        _ data: Data, now: Date = Date(), refreshStartedAt: Date?, refreshSucceeded: Bool,
+        cache: [UsagePoolForecast.Account]
+    ) throws -> [AgentMeterProviderSnapshot] {
         guard data.count <= 2 * 1024 * 1024 else { throw FeedError.invalidFeed }
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               self.number(root["schemaVersion"]) == 1,
@@ -266,6 +303,17 @@ public enum ClaudeSwapUsage {
                 snapshot.claudeSwapReading = Reading(
                     measuredAt: readDate, failure: failure, originalWindows: originalWindows, accountKey: accountKey,
                     attempt: attempt)
+            }
+            if let refreshStartedAt {
+                let cached = accountKey.flatMap { key in
+                    cache.first { $0.id == snapshot.id && $0.claudeStatusLineAccountKey == key }
+                }
+                // The feed rounds absolute timestamps down to seconds and age to tenths.
+                // Its raw cache also exposes refusals hidden behind a last-good value.
+                let read = cached?.measuredAt ?? age.map { now.addingTimeInterval(-$0 + 0.05) } ?? fetchedAt
+                let confirmed = read.map { $0 >= refreshStartedAt } == true
+                let refused = cached?.claudeLastAttempt.map { $0.outcome != .success } ?? false
+                snapshot.claudeLiveRefreshSucceeded = refreshSucceeded && confirmed && !refused && status == .ok
             }
             return snapshot
         }

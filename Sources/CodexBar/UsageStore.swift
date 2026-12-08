@@ -14,6 +14,8 @@ extension UsageStore {
         _ = self.lastSourceLabels
         _ = self.lastFetchAttempts
         _ = self.claudeSwapAccounts
+        _ = self.claudeManualRefreshReadings
+        _ = self.manualProviderReadings
         _ = self.usagePoolClaudeAccounts
         _ = self.accountSnapshots
         _ = self.codexAccountSnapshots
@@ -44,6 +46,8 @@ extension UsageStore {
         _ = self.snapshots
         _ = self.errors
         _ = self.claudeSwapAccounts
+        _ = self.claudeManualRefreshReadings
+        _ = self.manualProviderReadings
         _ = self.usagePoolClaudeAccounts
         _ = self.claudeSwapModeRevision
         _ = self.codexAccountSnapshots
@@ -175,7 +179,12 @@ final class UsageStore {
     @ObservationIgnored var claudeSwapWatchCheckGrant = false
     @ObservationIgnored var claudeSwapWatchLastRefresh: ContinuousClock.Instant?
     @ObservationIgnored var claudeSwapPopoverVisible = false
+    @ObservationIgnored var lastClaudeSwapLiveRead: ContinuousClock.Instant?
     var claudeSwapAccounts: [AgentMeterProviderSnapshot]?
+    var claudeManualRefreshReadings: [String: UsageRefreshReading] = [:]
+    var manualProviderReadings: [UsageProvider: UsageRefreshReading] = [:]
+    private(set) var isManualUsageRefreshInProgress = false
+    @ObservationIgnored var onManualUsageRefreshStateChange: (() -> Void)?
     @ObservationIgnored var _test_claudeSwapFetch: (@Sendable (Bool) async throws -> [AgentMeterProviderSnapshot]?)?
     var accountSnapshots: [UsageProvider: [TokenAccountUsageSnapshot]] = [:]
     var codexAccountSnapshots: [CodexAccountUsageSnapshot] = []
@@ -619,6 +628,21 @@ final class UsageStore {
             startupConnectivityRetryAttempt: nil)
     }
 
+    func withManualUsageRefresh(_ operation: () async -> Void) async {
+        guard !self.isManualUsageRefreshInProgress, !self.isRefreshing, self.sessionIsActive else { return }
+        self.isManualUsageRefreshInProgress = true
+        self.onManualUsageRefreshStateChange?()
+        defer {
+            self.isManualUsageRefreshInProgress = false
+            self.onManualUsageRefreshStateChange?()
+        }
+        await ProviderInteractionContext.$current.withValue(.userInitiated) {
+            await ManualUsageRefreshContext.$active.withValue(true) {
+                await operation()
+            }
+        }
+    }
+
     func runRefresh(
         forceTokenUsage: Bool = false,
         forceClaudeLive: Bool = false,
@@ -982,6 +1006,10 @@ final class UsageStore {
             }
         }
     }
+}
+
+enum ManualUsageRefreshContext {
+    @TaskLocal static var active = false
 }
 
 extension UsageStore {

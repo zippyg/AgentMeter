@@ -3,10 +3,64 @@ import CodexBarCore
 import Foundation
 import SwiftUI
 import Testing
+import XCTest
 @testable import AgentMeter
 
 @MainActor
 struct ProvidersPaneCoverageTests {
+    @Test
+    func settingsRefreshButtonRunsManualRefreshAndClearsProgressAfterAThrow() async throws {
+        let settings = Self.makeSettingsStore(suite: "ProvidersPaneManualRefresh-\(UUID())")
+        settings.providerOrder = [.claude]
+        let store = Self.makeUsageStore(settings: settings)
+        let date = Date(timeIntervalSinceNow: -3600)
+        store._setSnapshotForTesting(UsageSnapshot(primary: nil, secondary: nil, updatedAt: date), provider: .claude)
+        store._setErrorForTesting("Test periodic error", provider: .claude)
+
+        let (release, signalRelease) = AsyncStream<Void>.makeStream()
+        defer { signalRelease.finish() }
+        let entered = XCTestExpectation(description: "Settings started a live read")
+        let completed = XCTestExpectation(description: "Settings cleared refresh progress")
+        store._test_claudeSwapFetch = { live in
+            #expect(live)
+            #expect(ManualUsageRefreshContext.active)
+            entered.fulfill()
+            for await _ in release { break }
+            throw ClaudeSwapUsage.FeedError.invalidFeed
+        }
+        store.onManualUsageRefreshStateChange = {
+            if !store.isManualUsageRefreshInProgress { completed.fulfill() }
+        }
+        defer { store.onManualUsageRefreshStateChange = nil }
+
+        let pane = ProvidersPane(settings: settings, store: store)
+        let panel = RefreshTestRendering.panel(pane)
+        defer { panel.close() }
+        let info = ProviderDetailInfoGrid(
+            provider: .claude, store: store, isEnabled: true, model: pane._test_menuCardModel(for: .claude),
+            labelWidth: 80)
+        let text = RefreshTestRendering.text(in: info, width: 400)
+        #expect(text.contains(UsageFormatter.updatedString(from: date)))
+        #expect(!text.contains("Cached ·"))
+        // The refresh button sits immediately left of the enable switch at the top of the detail.
+        let buttonCentre = NSPoint(x: 750, y: 647)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try #require(NSEvent.mouseEvent(
+                with: type, location: buttonCentre, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            panel.sendEvent(event)
+        }
+        let started = await XCTWaiter.fulfillment(of: [entered], timeout: 2)
+        try #require(started == .completed)
+        #expect(store.isManualUsageRefreshInProgress)
+
+        signalRelease.finish()
+        let finished = await XCTWaiter.fulfillment(of: [completed], timeout: 2)
+        #expect(finished == .completed)
+        #expect(!store.isManualUsageRefreshInProgress)
+        #expect(store.errors[.claude] == "claude-swap feed unavailable. Retry refresh.")
+    }
+
     @Test
     func `exercises providers pane views`() {
         let settings = Self.makeSettingsStore(suite: "ProvidersPaneCoverageTests")

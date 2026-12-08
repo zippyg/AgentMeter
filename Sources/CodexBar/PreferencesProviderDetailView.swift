@@ -250,11 +250,18 @@ private struct ProviderDetailHeaderView: View {
                 Button {
                     self.onRefresh()
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    if self.store.isManualUsageRefreshInProgress || self.store.refreshingProviders.contains(self.provider) {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .help(L("Refresh"))
+                .accessibilityLabel(L("Refresh"))
+                .disabled(self.store.isManualUsageRefreshInProgress || self.store.isRefreshing ||
+                    self.store.refreshingProviders.contains(self.provider))
 
                 Toggle("", isOn: self.$isEnabled)
                     .labelsHidden()
@@ -304,7 +311,7 @@ private struct ProviderDetailBrandIcon: View {
 }
 
 @MainActor
-private struct ProviderDetailInfoGrid: View {
+struct ProviderDetailInfoGrid: View {
     let provider: UsageProvider
     @Bindable var store: UsageStore
     let isEnabled: Bool
@@ -355,6 +362,17 @@ private struct ProviderDetailInfoGrid: View {
     }
 
     private var updatedText: String {
+        if self.provider == .claude,
+           let active = self.store.usagePoolClaudeAccounts.first(where: { $0.isCurrentLogin == true }),
+           let text = self.store.claudeManualRefreshText(for: active.id, measuredAt: active.measuredAt, now: Date())
+        {
+            return text
+        }
+        if let text = self.store.manualProviderReadings[self.provider]?.text(
+            for: self.store.snapshot(for: self.provider)?.updatedAt, now: Date())
+        {
+            return text
+        }
         if let updated = self.store.snapshot(for: self.provider)?.updatedAt {
             return UsageFormatter.updatedString(from: updated)
         }

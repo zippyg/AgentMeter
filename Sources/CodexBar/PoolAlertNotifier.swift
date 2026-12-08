@@ -8,6 +8,7 @@ final class PoolAlertNotifier {
     private let defaults: UserDefaults
     private var receipts: PoolAlertPlanner.Receipts
     private var hasEvaluatedMode = false
+    var postForTesting: ((PoolAlertPlanner.Post) -> Void)?
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
@@ -37,6 +38,10 @@ final class PoolAlertNotifier {
             self.defaults.set(try? JSONEncoder().encode(self.receipts), forKey: Self.receiptsKey)
         }
 
+        if let post = self.postForTesting {
+            plan.posts.forEach(post)
+            return
+        }
         AppNotifications.shared.removeDelivered(identifiers: plan.removals)
         for post in plan.posts {
             let tracked = self.tracks(post.id)

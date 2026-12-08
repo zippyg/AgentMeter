@@ -35,7 +35,8 @@ extension StatusItemController {
     func invalidateMenus(
         refreshOpenMenus: Bool = false,
         deferOpenParentMenuRebuild: Bool = false,
-        allowStaleContentDuringDataRefresh: Bool = false)
+        allowStaleContentDuringDataRefresh: Bool = false,
+        prepareClosedMenusImmediately: Bool = false)
     {
         #if DEBUG
         guard !self.isReleasedForTesting else { return }
@@ -55,14 +56,32 @@ extension StatusItemController {
             self.latestRequiredMenuRebuildVersion = self.menuContentVersion
         }
         guard self.isMenuRefreshEnabled else { return }
+        if prepareClosedMenusImmediately {
+            self.cancelAllClosedMenuRebuilds()
+            self.openMenuInvalidationRetryTask?.cancel()
+            self.openMenuInvalidationRetryTask = nil
+            self.closedMenusDeferredUntilNextOpen.removeAll()
+            // An open menu rebuilds on the next tracking-safe turn. Prepare the closed menus
+            // synchronously at completion, or on open if a manual read is still in progress.
+            if !self.store.isManualUsageRefreshInProgress {
+                for menu in self.attachedMenusForClosedPreparation() where self.openMenus[ObjectIdentifier(menu)] == nil {
+                    guard self.menuNeedsRefresh(menu) else { continue }
+                    self.populateMenu(menu, provider: self.menuProvider(for: menu))
+                    self.markMenuFresh(menu)
+                }
+            }
+        }
         if !self.openMenus.isEmpty {
             guard refreshOpenMenus else { return }
             self.refreshOpenMenusAllowingParentRebuild(
                 deferParentRebuildDuringTracking: deferOpenParentMenuRebuild)
-            self.scheduleOpenMenuInvalidationRetry(
-                deferParentRebuildDuringTracking: deferOpenParentMenuRebuild)
+            if !prepareClosedMenusImmediately {
+                self.scheduleOpenMenuInvalidationRetry(
+                    deferParentRebuildDuringTracking: deferOpenParentMenuRebuild)
+            }
             return
         }
+        guard !prepareClosedMenusImmediately else { return }
         if allowStaleContentDuringDataRefresh {
             if !self.cancelNonRequiredClosedMenuPreparation() {
                 self.prepareAttachedClosedMenusIfNeeded()

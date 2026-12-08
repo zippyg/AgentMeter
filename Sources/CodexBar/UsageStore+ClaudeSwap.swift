@@ -106,7 +106,15 @@ extension UsageStore {
         }
         // A watcher can fire between writes to the switcher's state files.
         guard !preserveOnEmpty || !accounts.isEmpty else { return }
-        if self.usagePoolClaudeAccounts != accounts { self.usagePoolClaudeAccounts = accounts }
+        if self.usagePoolClaudeAccounts != accounts {
+            let previousSignIns = Dictionary(uniqueKeysWithValues: self.usagePoolClaudeAccounts.map {
+                ($0.id, $0.claudeSignInKey)
+            })
+            for account in accounts where previousSignIns[account.id] != .some(account.claudeSignInKey) {
+                self.claudeManualRefreshReadings.removeValue(forKey: account.id)
+            }
+            self.usagePoolClaudeAccounts = accounts
+        }
         guard !accounts.isEmpty else { return }
         var updated = [String: Date]()
         for account in accounts {
@@ -146,15 +154,28 @@ extension UsageStore {
 
     /// A present but failing feed stays separate from the CLI login's legacy provider state.
     func refreshClaudeSwapAccounts(generation: UInt64?, forceLive: Bool = false) async -> Bool {
+        let clock = ContinuousClock()
+        let cooldownElapsed = self.lastClaudeSwapLiveRead.map { clock.now >= $0 + .seconds(60) } ?? true
+        let runLive = forceLive && cooldownElapsed
+        defer {
+            if runLive { self.lastClaudeSwapLiveRead = clock.now }
+        }
         do {
             let accounts: [AgentMeterProviderSnapshot]? = if let fetch = self._test_claudeSwapFetch {
-                try await fetch(forceLive)
+                try await fetch(runLive)
             } else if SettingsStore.isRunningTests {
                 nil
             } else {
-                try await ClaudeSwapUsage.fetch(forceLive: forceLive)
+                try await ClaudeSwapUsage.fetch(forceLive: runLive)
             }
             guard self.isCurrentProviderRefreshGeneration(.claude, generation: generation) else { return true }
+            if forceLive, accounts?.isEmpty != false {
+                if !SettingsStore.isRunningTests { self.reloadUsagePoolClaudeCache(preserveOnEmpty: true) }
+                if self.claudeSwapAccounts != nil || !self.usagePoolClaudeAccounts.isEmpty {
+                    self.recordClaudeManualRefresh(accounts: [])
+                    return true
+                }
+            }
             let hadFeed = self.claudeSwapAccounts != nil
             self.claudeSwapAccounts = accounts?.isEmpty == false ? accounts : nil
             if SettingsStore.isRunningTests {
@@ -165,8 +186,11 @@ extension UsageStore {
             }
             guard let accounts = self.claudeSwapAccounts else {
                 if hadFeed { self.snapshots.removeValue(forKey: .claude) }
+                if forceLive { self.claudeManualRefreshReadings = [:] }
                 return false
             }
+            if forceLive { self.recordClaudeManualRefresh(accounts: accounts) }
+            self.manualProviderReadings[.claude] = nil
             self.startClaudeGrantRefresh()
             // Only the explicitly active account may supply the single-provider icon/legacy widget.
             self.snapshots[.claude] = accounts.first { $0.isActiveCLI == true && $0.status == .ok }?
@@ -190,6 +214,12 @@ extension UsageStore {
             return true
         } catch {
             guard self.isCurrentProviderRefreshGeneration(.claude, generation: generation) else { return true }
+            guard !Task.isCancelled else { return true }
+            if forceLive {
+                if !SettingsStore.isRunningTests { self.reloadUsagePoolClaudeCache(preserveOnEmpty: true) }
+                self.recordClaudeManualRefresh(accounts: [])
+                if self.claudeSwapAccounts != nil || !self.usagePoolClaudeAccounts.isEmpty { return true }
+            }
             let now = Date()
             let message = "claude-swap feed unavailable. Retry refresh."
             self.claudeSwapAccounts = self.claudeSwapAccounts?.map {
@@ -214,6 +244,23 @@ extension UsageStore {
             self.persistWidgetSnapshot(reason: "claude-swap-error")
             return true
         }
+    }
+
+    private func recordClaudeManualRefresh(accounts: [AgentMeterProviderSnapshot]) {
+        let feed = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
+        var readings = Dictionary(uniqueKeysWithValues: self.usagePoolClaudeAccounts.map { account in
+            let refreshed = feed[account.id]?.claudeLiveRefreshSucceeded == true
+            return (account.id, UsageRefreshReading(measuredAt: account.measuredAt, isCached: !refreshed))
+        })
+        for account in accounts where readings[account.id] == nil {
+            readings[account.id] = UsageRefreshReading(
+                measuredAt: account.claudeSwapReading?.measuredAt, isCached: account.claudeLiveRefreshSucceeded != true)
+        }
+        self.claudeManualRefreshReadings = readings
+    }
+
+    func claudeManualRefreshText(for id: String, measuredAt: Date?, now: Date) -> String? {
+        self.claudeManualRefreshReadings[id]?.text(for: measuredAt, now: now)
     }
 
     func claudeSwapSnapshot(_ snapshot: AgentMeterSnapshot, nextRefreshAt: Date?) -> AgentMeterSnapshot {

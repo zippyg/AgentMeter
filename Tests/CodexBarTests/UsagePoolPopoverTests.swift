@@ -31,6 +31,56 @@ struct UsagePoolPopoverTests {
         #expect(dot.label == "Not read")
     }
 
+    @Test func claudeCardsMatchPeriodicRenderingBeforeManualRefresh() {
+        self.checkClaudeCardRendering(manual: false)
+    }
+
+    @Test func claudeCardsAddManualFreshnessToPeriodicRendering() {
+        self.checkClaudeCardRendering(manual: true)
+    }
+
+    private func checkClaudeCardRendering(manual: Bool) {
+        let now = Self.now
+        let old = now.addingTimeInterval(-3 * 3600)
+        let reset = now.addingTimeInterval(3600)
+        let week = RateWindow(usedPercent: 72, windowMinutes: 10080, resetsAt: reset, resetDescription: nil)
+        var unreadable = UsagePoolForecast.Account(id: "unreadable", displayName: "Unreadable", weekly: week, measuredAt: old)
+        unreadable.claudeReadFailure = .signInNeeded
+        let live = UsagePoolForecast.Account(id: "live", displayName: "Live seat", weekly: week, measuredAt: now)
+        var noSeat = UsagePoolForecast.Account(id: "no-seat", displayName: "Missing seat", weekly: week, measuredAt: old)
+        noSeat.claudeReadFailure = .noSeat
+        let state = UsagePoolPresentation(claudeMode: { nil })
+        state.update(accounts: [unreadable, live, noSeat], codex: nil, sources: [], now: now)
+        if manual {
+            state.claudeManualRefreshReadings = [
+                unreadable.id: .init(measuredAt: old, isCached: true),
+                live.id: .init(measuredAt: now, isCached: false),
+            ]
+        }
+        state.tab = .claude
+        let popover = UsagePoolPopoverView(state: state)
+        let cards = VStack(alignment: .leading) { popover.loginGroups(state.claudeCardRows, tint: .orange) }
+        let text = RefreshTestRendering.text(in: cards, width: UsagePoolPopoverView.panelWidth - 32)
+        let footer = RefreshTestRendering.text(in: popover, width: UsagePoolPopoverView.panelWidth)
+        // Copy rendered at 1d956ec for these same usage states, including the last good percentage.
+        let timestamp = UsagePoolViewModel.dateText(now, now: now)
+        let resetTime = UsagePoolViewModel.dateText(reset, now: now)
+        #expect(text.contains("Was 72% week, resets \(resetTime) · read 3h ago"))
+        #expect(text.contains("live · \(timestamp) · 28 left"))
+        #expect(text.contains("Sign in"))
+        #expect(text.contains("No seat"))
+        #expect(footer.contains("Updated \(timestamp)"))
+        #expect(text.contains("Updated just now") == manual)
+        #expect(text.contains("Cached · 3h ago") == manual)
+    }
+
+    @Test(arguments: [false, true])
+    func futureManualReadingsUseTheCurrentTime(cached: Bool) {
+        let future = Self.now.addingTimeInterval(300)
+        let reading = UsageRefreshReading(measuredAt: future, isCached: cached)
+        #expect(reading.text(for: future, now: Self.now) == (cached ? "Cached · just now" : "Updated just now"))
+    }
+
     @Test func exhaustedUsageUsesOnlyKnownPositivePaidCredits() {
         let window = Self.window(100, "2026-11-13T12:00:00Z")
         for (balance, suffix) in [(Double?.none, "exhausted"), (0, "exhausted"),
@@ -1112,11 +1162,11 @@ struct UsagePoolPopoverTests {
         var closes = 0
         var settingsOpened = 0
         func send(_ code: UInt16, _ characters: String, modifiers: NSEvent.ModifierFlags = [],
-                  type: NSEvent.EventType = .keyDown) throws -> Bool {
+                  type: NSEvent.EventType = .keyDown, repeatKey: Bool = false) throws -> Bool {
             let event = try #require(NSEvent.keyEvent(
                 with: type, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0,
                 context: nil, characters: characters, charactersIgnoringModifiers: characters,
-                isARepeat: false, keyCode: code))
+                isARepeat: repeatKey, keyCode: code))
             return state.handleKey(event, refresh: { refreshes += 1 }, close: { closes += 1 },
                                    settings: { settingsOpened += 1 })
         }
@@ -1130,6 +1180,7 @@ struct UsagePoolPopoverTests {
         #expect(state.tab == .spend)
         #expect(try send(15, "r"))
         #expect(try send(15, "R", modifiers: .shift))
+        #expect(try send(15, "r", repeatKey: true))
         #expect(refreshes == 2)
         #expect(try send(53, ""))
         #expect(closes == 1)

@@ -116,6 +116,7 @@ struct UsageMenuCardView: View {
         let email: String
         let subtitleText: String
         let subtitleStyle: SubtitleStyle
+        var refreshText: String?
         var usesLiveSubtitle: Bool = false
         let planText: String?
         let metrics: [Metric]
@@ -685,6 +686,7 @@ extension UsageMenuCardView.Model {
         let account: AccountInfo
         let isRefreshing: Bool
         let lastError: String?
+        let refreshReading: UsageRefreshReading?
         let quotaRefreshFailed: Bool
         let dashboardRefreshFailed: Bool
         let usageBarsShowUsed: Bool
@@ -716,6 +718,7 @@ extension UsageMenuCardView.Model {
             account: AccountInfo,
             isRefreshing: Bool,
             lastError: String?,
+            refreshReading: UsageRefreshReading? = nil,
             quotaRefreshFailed: Bool = false,
             dashboardRefreshFailed: Bool = false,
             usageBarsShowUsed: Bool,
@@ -746,6 +749,7 @@ extension UsageMenuCardView.Model {
             self.account = account
             self.isRefreshing = isRefreshing
             self.lastError = lastError
+            self.refreshReading = refreshReading
             self.quotaRefreshFailed = quotaRefreshFailed
             self.dashboardRefreshFailed = dashboardRefreshFailed
             self.usageBarsShowUsed = usageBarsShowUsed
@@ -818,6 +822,9 @@ extension UsageMenuCardView.Model {
             isRefreshing: input.isRefreshing,
             lastError: Self.lastError(input: input),
             now: input.now)
+        let measuredAt = input.claudeSwapAccount == nil
+            ? input.snapshot?.updatedAt : input.claudeSwapAccount?.claudeSwapReading?.measuredAt
+        let refreshText = input.isRefreshing ? nil : input.refreshReading?.text(for: measuredAt, now: input.now)
         let redacted = Self.redactedText(input: input, subtitle: subtitle)
         let placeholder = Self.placeholder(input: input)
         let resetCredits = input.provider == .codex ? input.snapshot?.codexResetCredits : nil
@@ -832,6 +839,7 @@ extension UsageMenuCardView.Model {
             email: redacted.email,
             subtitleText: redacted.subtitleText,
             subtitleStyle: subtitle.style,
+            refreshText: refreshText == subtitle.text ? nil : refreshText,
             usesLiveSubtitle: input.usesLiveSubtitle,
             planText: planText,
             metrics: metrics,
