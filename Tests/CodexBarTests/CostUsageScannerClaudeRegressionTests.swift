@@ -1,8 +1,39 @@
+import Darwin
 import Foundation
 import Testing
 @testable import CodexBarCore
 
 struct CostUsageScannerClaudeRegressionTests {
+    @Test(.enabled(if: geteuid() != 0))
+    func unreadableClaudeDirectoryPreservesCachedDays() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 12, day: 7)
+        let timestamp = env.isoString(for: day)
+        let transcript = try env.writeClaudeProjectFile(relativePath: "hidden-by-permissions/a.jsonl", contents: """
+            {"type":"assistant","timestamp":"\(timestamp)","sessionId":"perms","message":{"model":"claude-sonnet-4-6","id":"msg-perms","usage":{"input_tokens":10,"output_tokens":2}}}
+
+            """)
+        let directory = transcript.deletingLastPathComponent()
+        let fm = FileManager.default
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        let options = CostUsageScanner.Options(claudeProjectsRoots: [env.claudeProjectsRoot], cacheRoot: env.cacheRoot)
+        func scan(after seconds: TimeInterval) -> CostUsageDailyReport {
+            CostUsageScanner.loadDailyReport(
+                provider: .claude, since: day, until: day, now: day.addingTimeInterval(seconds), options: options)
+        }
+
+        let first = scan(after: 0)
+        try #require(first.summary?.totalTokens == 12)
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: directory.path)
+        let partial = scan(after: 301)
+        #expect(partial.summary == first.summary)
+        #expect(partial.data == first.data)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try fm.removeItem(at: transcript)
+        #expect(scan(after: 602).data.isEmpty)
+    }
+
     @Test
     func incrementalScanSkipsUnchangedPrefixesAndRescansReplacements() throws {
         let env = try CostUsageTestEnvironment()

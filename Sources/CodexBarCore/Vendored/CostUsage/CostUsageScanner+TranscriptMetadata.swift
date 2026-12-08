@@ -1,6 +1,8 @@
 import Foundation
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
 #endif
 
 extension CostUsageScanner {
@@ -13,7 +15,8 @@ extension CostUsageScanner {
         visit: (CodexFileMetadata) throws -> Void) throws -> Bool
     {
         let rootPath = root.path
-        guard FileManager.default.fileExists(atPath: rootPath) else { return true }
+        var info = stat()
+        if fstatat(AT_FDCWD, rootPath, &info, 0) != 0 { return errno == ENOENT || errno == ENOTDIR }
         #if canImport(Darwin)
         guard let rootName = strdup(rootPath) else { return false }
         defer { free(rootName) }

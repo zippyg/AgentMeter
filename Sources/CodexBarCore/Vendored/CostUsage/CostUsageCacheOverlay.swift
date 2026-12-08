@@ -21,7 +21,7 @@ enum CostUsageCacheOverlay {
         }
     }
 
-    enum Failure: Error { case database, staleSnapshot }
+    enum Failure: Error { case database, staleSnapshot, busy }
 
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -33,7 +33,14 @@ enum CostUsageCacheOverlay {
         defer { sqlite3_close(handle) }
         guard result == SQLITE_OK, let handle else { throw Failure.database }
         sqlite3_busy_timeout(handle, 1_000)
-        return try work(Database(handle: handle))
+        do {
+            return try work(Database(handle: handle))
+        } catch Failure.database {
+            switch sqlite3_errcode(handle) {
+            case SQLITE_BUSY, SQLITE_LOCKED: throw Failure.busy
+            default: throw Failure.database
+            }
+        }
     }
 
     private static func run(_ statement: OpaquePointer) throws {
@@ -115,6 +122,9 @@ enum CostUsageCacheOverlay {
         checkRevision: () -> Bool) throws
     {
         try Self.open(url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) { database in
+            // Keep each update atomic on disk and its journal tied to this snapshot.
+            try database.execute("PRAGMA journal_mode = DELETE")
+            try database.execute("PRAGMA synchronous = FULL")
             try database.execute("BEGIN IMMEDIATE")
             guard checkRevision() else { throw Failure.staleSnapshot }
             try database.execute("CREATE TABLE IF NOT EXISTS scan (id INTEGER PRIMARY KEY, snapshot TEXT, header BLOB)")

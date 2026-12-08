@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import CodexBarCore
 
@@ -599,6 +600,65 @@ struct CostUsageScannerTests {
         #expect(rollover.data == first.data)
         #expect(io.bytes == 0)
         #expect(io.launches == 0)
+    }
+
+    enum OverlayFailure: CaseIterable { case corrupt, missing, locked }
+
+    @Test(.enabled(if: CostUsageLogFile.systemZstdPath != nil), arguments: OverlayFailure.allCases)
+    func unchangedCompressedLogsSurviveOverlayFailure(_ failure: OverlayFailure) throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 10, day: 15)
+        let lines = try Self.codexTokenLines([176], session: "overlay-test")
+        let file = try env.writeCodexSessionFile(day: day, filename: "cached.jsonl.zst", contents: "")
+        try Self.zstd(Data((lines.joined(separator: "\n") + "\n").utf8)).write(to: file)
+        var options = CostUsageScanner.Options(
+            codexSessionsRoot: env.codexSessionsRoot, cacheRoot: env.cacheRoot,
+            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        options.refreshMinIntervalSeconds = 0
+        let first = CostUsageScanner.loadDailyReport(
+            provider: .codex, since: day, until: day, now: day, options: options)
+        try #require(first.summary?.totalTokens == 176)
+
+        let url = CostUsageCacheIO.cacheFileURL(provider: .codex, cacheRoot: env.cacheRoot)
+        let revision = CostUsageCacheIO.revision(for: url)
+        let overlay = URL(fileURLWithPath: revision.overlay.path)
+        let cache = try CostUsageCacheIO.read(at: url)
+        try CostUsageCacheOverlay.write(
+            url: overlay, snapshot: try #require(revision.snapshot.snapshotID), cache: cache, paths: [],
+            checkRevision: { true })
+        var lock: OpaquePointer?
+        defer {
+            if let lock {
+                sqlite3_exec(lock, "ROLLBACK", nil, nil, nil)
+                sqlite3_close(lock)
+            }
+        }
+        switch failure {
+        case .corrupt:
+            try Data("invalid SQLite".utf8).write(to: overlay)
+        case .missing:
+            try FileManager.default.removeItem(at: overlay)
+        case .locked:
+            try #require(sqlite3_open_v2(overlay.path, &lock, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+            try #require(sqlite3_exec(lock, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK)
+        }
+        let counter = TranscriptReadCounter()
+        let warm = CostUsageLogFile.$observeRead.withValue(counter.record) {
+            CostUsageScanner.loadDailyReport(
+                provider: .codex, since: day, until: day, now: day.addingTimeInterval(301), options: options)
+        }
+        #expect(warm.data == first.data)
+        #expect(warm.summary == first.summary)
+        #expect(counter.launches == 0)
+        #expect(counter.bytes == 0)
+        let updated = CostUsageCacheIO.revision(for: url)
+        if failure == .corrupt {
+            #expect(updated.snapshot != revision.snapshot)
+            #expect(!FileManager.default.fileExists(atPath: overlay.path))
+        } else if failure == .locked {
+            #expect(updated.snapshot == revision.snapshot)
+        }
     }
 
     private static func makeZstdLaunchCounter(in root: URL) throws -> (URL, URL) {
@@ -1224,7 +1284,12 @@ struct CostUsageTestEnvironment {
     let claudeProjectsRoot: URL
     let piSessionsRoot: URL
 
-    init(root: URL = FileManager.default.temporaryDirectory.appendingPathComponent(
+    static var temporaryDirectory: URL {
+        ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.temporaryDirectory
+    }
+
+    init(root: URL = CostUsageTestEnvironment.temporaryDirectory.appendingPathComponent(
         "codexbar-cost-usage-\(UUID().uuidString)", isDirectory: true)) throws
     {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

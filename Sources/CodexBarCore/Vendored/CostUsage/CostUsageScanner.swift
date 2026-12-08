@@ -2413,7 +2413,8 @@ enum CostUsageScanner {
         now: Date,
         nowMs: Int64,
         options: Options,
-        resuming: Bool) -> CodexRefreshPlan
+        resuming: Bool,
+        recoveringOverlay: Bool) -> CodexRefreshPlan
     {
         let refreshMs = Int64(max(0, options.refreshMinIntervalSeconds) * 1000)
         let roots = self.codexSessionsRoots(options: options)
@@ -2440,7 +2441,7 @@ enum CostUsageScanner {
                 sinceKey: range.scanSinceKey,
                 untilKey: range.scanUntilKey)
         }
-        let shouldInspectPriorityTurns = options.forceRescan || resuming
+        let shouldInspectPriorityTurns = options.forceRescan || resuming || recoveringOverlay
             || windowExpanded
             || rootsChanged
             || needsCostCacheMigration
@@ -2474,6 +2475,7 @@ enum CostUsageScanner {
                 range: range)
             : []
         let shouldRefresh = options.forceRescan
+            || recoveringOverlay
             || windowExpanded
             || rootsChanged
             || needsCostCacheMigration
@@ -2513,16 +2515,14 @@ enum CostUsageScanner {
         options: Options,
         checkCancellation: CancellationCheck?) throws -> CostUsageDailyReport
     {
-        let cacheURL = CostUsageCacheIO.cacheFileURL(provider: .codex, cacheRoot: options.cacheRoot)
-        var (cache, resuming, revision) = options.forceRescan
-            ? (CostUsageCache(), false, CostUsageCacheIO.revision(for: cacheURL))
-            : CostUsageCacheIO.loadForScan(
-                provider: .codex, cacheRoot: options.cacheRoot, useResidentCache: false)
+        var (cache, resuming, revision, overlayState) = CostUsageCacheIO.loadForScan(
+            provider: .codex, cacheRoot: options.cacheRoot, forceRescan: options.forceRescan)
         let canWriteChanges = !options.forceRescan && !resuming && cache.lastScanUnixMs != 0
         var changedPaths: Set<String> = []
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         let plan = Self.makeCodexRefreshPlan(
-            cache: cache, range: range, now: now, nowMs: nowMs, options: options, resuming: resuming)
+            cache: cache, range: range, now: now, nowMs: nowMs, options: options, resuming: resuming,
+            recoveringOverlay: overlayState != .available)
 
         if plan.shouldRefresh || resuming {
             try checkCancellation?()
@@ -2749,7 +2749,7 @@ enum CostUsageScanner {
             try checkCancellation?()
             CostUsageCacheIO.finishScan(
                 provider: .codex, cache: cache, cacheRoot: options.cacheRoot, changedPaths: changedPaths,
-                previous: canWriteChanges ? revision : nil, useResidentCache: false)
+                previous: canWriteChanges ? revision : nil, overlayState: overlayState)
         }
 
         CostUsageScanStatus.record(

@@ -119,8 +119,7 @@ struct CostUsageResumeTests {
                 })
         }
         #expect(!FileManager.default.fileExists(atPath: complete.path))
-        let (partial, resuming, _) = CostUsageCacheIO.loadForScan(
-            provider: provider, cacheRoot: env.cacheRoot, useResidentCache: false)
+        let (partial, resuming, _, _) = CostUsageCacheIO.loadForScan(provider: provider, cacheRoot: env.cacheRoot)
         #expect(resuming)
         #expect(partial.files.count == 250)
 

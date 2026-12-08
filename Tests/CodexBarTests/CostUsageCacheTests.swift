@@ -28,7 +28,9 @@ struct CostUsageCacheTests {
         var cache = CostUsageCache()
         cache.lastScanUnixMs = 1
         cache.files["removed"] = .init(mtimeUnixMs: 10, size: 20, days: [:], claudeRows: .init([]))
-        cache.files["kept"] = .init(mtimeUnixMs: 11, size: 21, days: [:], claudeRows: .init([]))
+        cache.files["kept"] = .init(
+            mtimeUnixMs: 11, size: 21, days: [:],
+            fileIdentity: (0..<1024).map { _ in UUID().uuidString }.joined(), claudeRows: .init([]))
         #expect(CostUsageCacheIO.save(provider: .claude, cache: cache, cacheRoot: root))
         let previous = CostUsageCacheIO.revision(for: url)
 
@@ -37,7 +39,7 @@ struct CostUsageCacheTests {
         cache.files["added"] = .init(mtimeUnixMs: 12, size: 22, days: [:], claudeRows: .init([]))
         let saved = try #require(CostUsageCacheIO.finishScan(
             provider: .claude, cache: cache, cacheRoot: root, changedPaths: ["removed", "added"],
-            previous: previous, useResidentCache: false))
+            previous: previous))
         #expect(saved.snapshot == previous.snapshot)
         #expect(saved != previous)
         let reloaded = try CostUsageCacheIO.read(at: url)
@@ -45,11 +47,77 @@ struct CostUsageCacheTests {
         #expect(reloaded.lastScanUnixMs == 2)
         #expect(CostUsageCacheIO.finishScan(
             provider: .claude, cache: CostUsageCache(), cacheRoot: root, changedPaths: [],
-            previous: previous, useResidentCache: false) == nil)
+            previous: previous) == nil)
 
-        #expect(CostUsageCacheIO.save(provider: .claude, cache: CostUsageCache(), cacheRoot: root))
-        #expect(try CostUsageCacheIO.read(at: url).files.isEmpty)
+        cache.files["added"]?.fileIdentity = String(repeating: "x", count: Int(saved.snapshot.size) + 1)
+        let compacted = try #require(CostUsageCacheIO.finishScan(
+            provider: .claude, cache: cache, cacheRoot: root, changedPaths: ["added"], previous: saved))
+        #expect(compacted.snapshot != saved.snapshot)
         #expect(!FileManager.default.fileExists(atPath: saved.overlay.path))
+        let folded = try CostUsageCacheIO.read(at: url)
+        #expect(Set(folded.files.keys) == ["kept", "added"])
+        #expect(folded.files["added"]?.fileIdentity == cache.files["added"]?.fileIdentity)
+    }
+
+    @Test
+    func agedSnapshotFoldsOverlayAndRemovesJournal() throws {
+        let root = try self.makeTemporaryCacheRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let url = CostUsageCacheIO.cacheFileURL(provider: .codex, cacheRoot: root)
+        var cache = CostUsageCache(lastScanUnixMs: 1)
+        cache.days["2026-05-18"] = ["gpt-5.5": [1, 2, 3]]
+        cache.files["kept"] = .init(
+            mtimeUnixMs: 1, size: 1, days: [:], fileIdentity: String(repeating: "x", count: 32_768))
+        try #require(CostUsageCacheIO.save(provider: .codex, cache: cache, cacheRoot: root))
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-8 * 24 * 60 * 60)],
+                             ofItemAtPath: url.path)
+        let previous = CostUsageCacheIO.revision(for: url)
+        let overlay = URL(fileURLWithPath: previous.overlay.path)
+        let journal = overlay.path + "-journal"
+        cache.lastScanUnixMs = 2
+        try CostUsageCacheOverlay.write(
+            url: overlay, snapshot: try #require(previous.snapshot.snapshotID), cache: cache, paths: [],
+            checkRevision: { true })
+        try Data().write(to: URL(fileURLWithPath: journal))
+        let withOverlay = CostUsageCacheIO.revision(for: url)
+        try #require(withOverlay.overlay.size <= withOverlay.snapshot.size)
+        let loaded = try CostUsageCacheIO.read(at: url)
+        let folded = try #require(CostUsageCacheIO.finishScan(
+            provider: .codex, cache: loaded, cacheRoot: root, changedPaths: [],
+            previous: withOverlay, skipWrite: true))
+        #expect(folded.snapshot != previous.snapshot)
+        #expect(!fm.fileExists(atPath: overlay.path))
+        #expect(!fm.fileExists(atPath: journal))
+        let rolledBack = try JSONDecoder().decode(CostUsageCache.self, from: Data(contentsOf: url))
+        #expect(rolledBack.producerKey == "codex:cu:pabb13d25fe728805")
+        #expect(rolledBack.days == cache.days)
+        #expect(rolledBack.lastScanUnixMs == 2)
+    }
+
+    @Test
+    func firstLoadRemovesOnlyOrphanedOverlays() throws {
+        let root = try self.makeTemporaryCacheRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        var cache = CostUsageCache(lastScanUnixMs: 1)
+        try #require(CostUsageCacheIO.save(provider: .claude, cache: cache, cacheRoot: root))
+        let revision = CostUsageCacheIO.revision(for: url)
+        let overlay = URL(fileURLWithPath: revision.overlay.path)
+        cache.lastScanUnixMs = 2
+        try CostUsageCacheOverlay.write(
+            url: overlay, snapshot: try #require(revision.snapshot.snapshotID), cache: cache, paths: [],
+            checkRevision: { true })
+        let orphan = url.appendingPathExtension("0:0:0:0:0.sqlite")
+        let unrelated = url.deletingLastPathComponent().appendingPathComponent("other.sqlite")
+        let orphanJournal = URL(fileURLWithPath: orphan.path + "-journal")
+        for file in [orphan, orphanJournal, unrelated] { try Data().write(to: file) }
+
+        #expect(CostUsageCacheIO.load(provider: .claude, cacheRoot: root).lastScanUnixMs == 2)
+        #expect(FileManager.default.fileExists(atPath: overlay.path))
+        #expect(FileManager.default.fileExists(atPath: unrelated.path))
+        #expect(!FileManager.default.fileExists(atPath: orphan.path))
+        #expect(!FileManager.default.fileExists(atPath: orphanJournal.path))
     }
 
     @Test
@@ -271,11 +339,11 @@ struct CostUsageCacheTests {
         let hash = CodexParserHash.value
 
         #expect(hash.range(of: #"^[0-9a-f]{16}$"#, options: .regularExpression) != nil)
-        #expect(CostUsageCacheIO.currentProducerKey(provider: .codex) == "codex:cu:p\(hash)")
+        #expect(CostUsageCacheIO.currentProducerKey(provider: .codex) == "codex:cu:pabb13d25fe728805")
     }
 
     private func makeTemporaryCacheRoot() throws -> URL {
-        let root = FileManager.default.temporaryDirectory
+        let root = CostUsageTestEnvironment.temporaryDirectory
             .appendingPathComponent("codexbar-cost-cache-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return root
@@ -458,6 +526,84 @@ struct CostUsageCacheMemoryTests {
         #expect(sameRows)
         #expect(next == expected.count)
         print("Claude corpus comparison: \(next) reconciled rows across \(current.data.count) days")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTMETER_PERIODIC_SOURCE"] != nil))
+    func measurePeriodicClaudePass() async throws {
+        let fm = FileManager.default
+        let source = try #require(ProcessInfo.processInfo.environment["AGENTMETER_PERIODIC_SOURCE"])
+        let root = CostUsageTestEnvironment.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let extra = root.appendingPathComponent("appends")
+        try fm.createDirectory(at: extra, withIntermediateDirectories: true)
+        let cache = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        try fm.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: URL(fileURLWithPath: source), to: cache)
+        let now = Date()
+        let since = try #require(Calendar.current.date(byAdding: .day, value: -29, to: now))
+        let timestamp = ISO8601DateFormatter().string(from: now)
+        let files = try (0..<5).map { index in
+            let file = extra.appendingPathComponent("periodic-\(index).jsonl")
+            try Data().write(to: file)
+            return file
+        }
+        let roots = CostUsageScanner.defaultClaudeProjectsRoots(options: .init()) + [extra]
+        func scan(at time: Date) async throws -> CostUsageDailyReport {
+            try await CostUsageScanExecutor.run { check in
+                var options = CostUsageScanner.Options(
+                    claudeProjectsRoots: roots, cacheRoot: root, claudeLogProviderFilter: .excludeVertexAI)
+                options.refreshMinIntervalSeconds = 1
+                return try CostUsageScanner.loadDailyReportCancellable(
+                    provider: .claude, since: since, until: now, now: time, options: options, checkCancellation: check)
+            }
+        }
+        let first = try await scan(at: now.addingTimeInterval(10))
+        #expect(!first.data.isEmpty)
+        let writer = Task.detached {
+            for tick in 0..<Int.max {
+                try Task.checkCancellation()
+                for (index, file) in files.enumerated() {
+                    let line = """
+                    {"type":"assistant","timestamp":"\(timestamp)","sessionId":"periodic-\(index)","message":{"model":"claude-sonnet-4-6","id":"periodic-\(index)-\(tick)","usage":{"input_tokens":10,"output_tokens":2}}}
+
+                    """
+                    let handle = try FileHandle(forWritingTo: file)
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: Data(line.utf8))
+                    try handle.close()
+                }
+                try await Task.sleep(for: .seconds(1))
+            }
+        }
+        defer { writer.cancel() }
+        for pass in 0..<5 {
+            try await Task.sleep(for: .seconds(1))
+            let start = Darwin.clock()
+            _ = try await scan(at: now.addingTimeInterval(Double(13 + pass * 3)))
+            let cpu = Double(Darwin.clock() - start) / Double(CLOCKS_PER_SEC)
+            try await Task.sleep(for: .milliseconds(300))
+            let memory = try Self.vmInfo()
+            print("Periodic pass \(pass + 1): CPU \(cpu)s, footprint \(memory.phys_footprint) bytes, "
+                + "RSS \(memory.resident_size) bytes")
+        }
+        writer.cancel()
+        do {
+            try await writer.value
+        } catch is CancellationError {}
+        let settledStart = Darwin.clock()
+        let settled = try await scan(at: now.addingTimeInterval(40))
+        let settledCPU = Double(Darwin.clock() - settledStart) / Double(CLOCKS_PER_SEC)
+        try await Task.sleep(for: .milliseconds(300))
+        let settledMemory = try Self.vmInfo()
+        print("Pass after synthetic appends stopped: CPU \(settledCPU)s, footprint \(settledMemory.phys_footprint) bytes")
+        let disk = try CostUsageCacheIO.read(at: cache)
+        let range = CostUsageScanner.CostUsageDayRange(since: since, until: now)
+        let rebuilt = CostUsageScanner.buildClaudeReportFromCache(cache: disk, range: range, modelsDevCacheRoot: root)
+        try #require(settled.summary == rebuilt.summary)
+        try #require(settled.data.map(\.date) == rebuilt.data.map(\.date))
+        try #require(settled.data.map(\.totalTokens) == rebuilt.data.map(\.totalTokens))
+        try #require(settled.data.map(\.costUSD) == rebuilt.data.map(\.costUSD))
+        print("Periodic aggregate matches full cache reconciliation across \(rebuilt.data.count) days")
     }
 
     private static func peakFootprint() throws -> Int {

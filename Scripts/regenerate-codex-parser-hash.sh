@@ -56,6 +56,8 @@ render_generated() {
 
 enum CodexParserHash {
     static let value = "$SHORT_HASH"
+    // Change this only when cached Codex usage becomes incompatible with earlier builds.
+    static let cacheCompatibleValue = "abb13d25fe728805"
 }
 SWIFT
 }

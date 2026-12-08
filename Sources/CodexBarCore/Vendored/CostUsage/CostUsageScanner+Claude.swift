@@ -808,17 +808,6 @@ extension CostUsageScanner {
         value.lowercased().contains("vertex")
     }
 
-    private static func claudeRootCandidates(for rootPath: String) -> [String] {
-        if rootPath.hasPrefix("/var/") {
-            return ["/private" + rootPath, rootPath]
-        }
-        if rootPath.hasPrefix("/private/var/") {
-            let trimmed = String(rootPath.dropFirst("/private".count))
-            return [rootPath, trimmed]
-        }
-        return [rootPath]
-    }
-
     private struct ClaudeReportChanges {
         var days: Set<String> = []
         var messages: Set<ClaudeStoredRows.IdentifierDigest> = []
@@ -1016,31 +1005,13 @@ extension CostUsageScanner {
     private static func scanClaudeRoot(
         root: URL,
         state: ClaudeScanState,
-        didProcessFile: (Bool) -> Void) throws
+        didProcessFile: (Bool) -> Void) throws -> Bool
     {
         try state.checkCancellation?()
-        let rootPath = root.path
-        let rootCandidates = Self.claudeRootCandidates(for: rootPath)
-        let prefixes = Set(rootCandidates).map { path in
-            path.hasSuffix("/") ? path : "\(path)/"
-        }
-        let rootExists = rootCandidates.contains { FileManager.default.fileExists(atPath: $0) }
-
-        guard rootExists else {
-            let stale = state.cache.files.keys.filter { path in
-                prefixes.contains(where: { path.hasPrefix($0) })
-            }
-            for path in stale {
-                let removed = state.cache.files.removeValue(forKey: path)
-                state.reportChanges?.record(removed?.claudeRows)
-                state.changedPaths.insert(path)
-            }
-            return
-        }
-
         // An append doesn't change its parent directory's mtime. Check each transcript.
-        _ = try Self.walkTranscriptMetadata(root: root, provider: .claude, checkCancellation: state.checkCancellation) {
-            metadata in
+        return try Self.walkTranscriptMetadata(
+            root: root, provider: .claude, checkCancellation: state.checkCancellation
+        ) { metadata in
             guard metadata.isRegularFile, metadata.size > 0 else { return }
             try autoreleasepool {
                 try didProcessFile(Self.processClaudeFile(metadata: metadata, state: state))
@@ -1057,14 +1028,14 @@ extension CostUsageScanner {
     {
         let cacheURL = CostUsageCacheIO.cacheFileURL(provider: provider, cacheRoot: options.cacheRoot)
         let canResume = provider == .claude && !options.forceRescan
-        let useResidentCache = canResume && options.refreshMinIntervalSeconds > 0
-        var (cache, resuming, revision) = if canResume {
+        let useReportMemo = canResume && options.refreshMinIntervalSeconds > 0
+        var (cache, resuming, revision, overlayState) = if provider == .claude {
             CostUsageCacheIO.loadForScan(
-                provider: provider, cacheRoot: options.cacheRoot, useResidentCache: useResidentCache)
+                provider: provider, cacheRoot: options.cacheRoot, forceRescan: options.forceRescan)
         } else {
             (options.forceRescan ? CostUsageCache() : CostUsageCacheIO.load(
                 provider: provider, cacheRoot: options.cacheRoot, persistMigration: false),
-                false, CostUsageCacheIO.revision(for: cacheURL))
+                false, CostUsageCacheIO.revision(for: cacheURL), CostUsageCacheIO.OverlayState.available)
         }
         let canWriteChanges = canResume && !resuming && cache.lastScanUnixMs != 0
         var changedPaths: Set<String> = []
@@ -1074,7 +1045,7 @@ extension CostUsageScanner {
 
         let refreshMs = Int64(max(0, options.refreshMinIntervalSeconds) * 1000)
         let windowExpanded = Self.requestedWindowExpandsCache(range: range, cache: cache)
-        let shouldRefresh = options.forceRescan || resuming
+        let shouldRefresh = options.forceRescan || resuming || overlayState != .available
             || windowExpanded
             || refreshMs == 0
             || cache.lastScanUnixMs == 0
@@ -1084,12 +1055,18 @@ extension CostUsageScanner {
         let providerFilter = options.claudeLogProviderFilter
         let supportingFiles = (Self.claudeSwapTimelineFiles()
             + [ModelsDevCache.cacheFileURL(cacheRoot: options.cacheRoot)]).map(Self.codexFileMetadata(fileURL:))
-        let previousReport = useResidentCache && !resuming ? Self.claudeReportLock.withLock {
-            Self.claudeReportMemo.flatMap { memo in
-                memo.revision == revision && memo.range == range && memo.filter == providerFilter
-                    && memo.supportingFiles == supportingFiles ? memo.report : nil
+        let previousReport: CostUsageDailyReport? = if useReportMemo, !resuming, overlayState == .available,
+                                                       CostUsageCacheIO.revision(for: cacheURL) == revision
+        {
+            Self.claudeReportLock.withLock {
+                Self.claudeReportMemo.flatMap { memo in
+                    memo.revision == revision && memo.range == range && memo.filter == providerFilter
+                        && memo.supportingFiles == supportingFiles ? memo.report : nil
+                }
             }
-        } : nil
+        } else {
+            nil
+        }
         var reportChanges = previousReport.map { _ in ClaudeReportChanges() }
         let sameWindow = cache.scanSinceKey == range.scanSinceKey && cache.scanUntilKey == range.scanUntilKey
         let pricing = CostUsagePricing.ClaudePricingResolver(
@@ -1111,17 +1088,19 @@ extension CostUsageScanner {
             cache = CostUsageCache()
 
             var progress = CostUsageCheckpointProgress()
+            var complete = true
             for root in roots {
-                try Self.scanClaudeRoot(root: root, state: scanState) { readFile in
+                let rootComplete = try Self.scanClaudeRoot(root: root, state: scanState) { readFile in
                     if canResume, progress.shouldSave(readFile: readFile) {
                         CostUsageCacheIO.save(
                             provider: provider, cache: scanState.cache, cacheRoot: options.cacheRoot, checkpoint: true)
                     }
                 }
+                complete = complete && rootComplete
             }
             try checkCancellation?()
 
-            let stale = scanState.cache.files.keys.filter { !scanState.touched.contains($0) }
+            let stale = complete ? scanState.cache.files.keys.filter { !scanState.touched.contains($0) } : []
             for key in stale {
                 let removed = scanState.cache.files.removeValue(forKey: key)
                 scanState.reportChanges?.record(removed?.claudeRows)
@@ -1131,9 +1110,11 @@ extension CostUsageScanner {
             cache = scanState.cache
             cache.roots = nil
             if previousReport == nil { cache.days = [:] }
-            cache.scanSinceKey = range.scanSinceKey
-            cache.scanUntilKey = range.scanUntilKey
-            skipWrite = canWriteChanges && useResidentCache && !needsMigration
+            if complete {
+                cache.scanSinceKey = range.scanSinceKey
+                cache.scanUntilKey = range.scanUntilKey
+            }
+            skipWrite = canWriteChanges && useReportMemo && !needsMigration
                 && sameWindow && changedPaths.isEmpty
             // Checking an unchanged tree must not defer the next scan that discovers a change.
             if !skipWrite { cache.lastScanUnixMs = nowMs }
@@ -1146,8 +1127,8 @@ extension CostUsageScanner {
                 at: Date(timeIntervalSince1970: Double(cache.lastScanUnixMs) / 1000))
         }
         let report = autoreleasepool {
-            if let previousReport, var changes = reportChanges {
-                if changes.days.isEmpty { return previousReport }
+            if let previousReport {
+                guard var changes = reportChanges, !changes.days.isEmpty else { return previousReport }
                 let selection = changes.selectRows(in: cache)
                 let refreshed = Self.buildClaudeReport(
                     cache: &cache, range: range, pricing: pricing,
@@ -1167,12 +1148,14 @@ extension CostUsageScanner {
             CostUsageScanExecutor.releaseFreeMallocPages()
             let saved = CostUsageCacheIO.finishScan(
                 provider: provider, cache: cache, cacheRoot: options.cacheRoot, changedPaths: changedPaths,
-                previous: canWriteChanges ? revision : nil, useResidentCache: useResidentCache,
+                previous: canWriteChanges ? revision : nil, overlayState: overlayState,
                 skipWrite: skipWrite)
             guard let saved else { return report }
             savedRevision = saved
         }
-        if useResidentCache, savedRevision.snapshot.fileId != nil {
+        if useReportMemo, savedRevision.snapshot.fileId != nil,
+           CostUsageCacheIO.revision(for: cacheURL) == savedRevision
+        {
             let memo = ClaudeReportMemo(
                 revision: savedRevision, range: range, filter: providerFilter,
                 supportingFiles: supportingFiles, report: report)
