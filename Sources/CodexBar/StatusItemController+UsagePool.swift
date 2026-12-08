@@ -215,7 +215,13 @@ extension StatusItemController {
                 }, uniquingKeysWith: max)
         }
         self.usagePoolPresentation.hideNames = self.settings.hidePersonalInfo
-        self.usagePoolPresentation.refreshing = self.store.isRefreshing
+        self.usagePoolPresentation.refreshing = self.isRefreshControlInProgress
+        self.usagePoolPresentation.claudeManualRefreshReadings = self.store.claudeManualRefreshReadings
+        self.usagePoolPresentation.codexManualRefreshReading = self.store.manualProviderReadings[.codex]
+        self.usagePoolPresentation.geminiUsageReading = self.store.manualProviderReadings[.gx]
+            ?? self.store.snapshot(for: .gx).map {
+                UsageRefreshReading(measuredAt: $0.updatedAt, isCached: self.store.errors[.gx] != nil)
+            }
         self.usagePoolPresentation.updateGemini(
             enabled: self.store.geminiEnabled, budget: self.store.snapshot(for: .gx)?.providerCost,
             environment: self.store.environmentBase, includeBilling: buildPanelDetails)

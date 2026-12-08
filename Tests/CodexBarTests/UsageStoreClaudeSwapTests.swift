@@ -6,6 +6,111 @@ import Testing
 
 @MainActor
 struct UsageStoreClaudeSwapTests {
+    @Test(arguments: ["success", "recordedPath", "missing", "nonzero", "timeout", "rateLimited", "hiddenRateLimit", "skipped"])
+    func manualRefreshShowsTheAgeOfTheReadingItReceived(result: String) async throws {
+        let store = try self.makeStore()
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let bin = home.appendingPathComponent(".local/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let cswap = bin.appendingPathComponent("cswap")
+        let recordedBin = home.appendingPathComponent("recorded")
+        try FileManager.default.createDirectory(at: recordedBin, withIntermediateDirectories: true)
+        let pin = (result == "recordedPath" ? recordedBin : bin).appendingPathComponent("cswap-pin")
+        let succeeded = result == "success" || result == "recordedPath"
+        let stamp = Date(timeIntervalSinceNow: -20 * 60).formatted(.iso8601)
+        let cached = """
+        {"schemaVersion":1,"activeAccountNumber":1,"accounts":[{"number":1,"active":true,
+         "email":"test@example.invalid","usageStatus":"ok","usageFetchedAt":"\(stamp)",
+         "usage":{"sevenDay":{"pct":50}}}]}
+        """
+        let fresh = """
+        {"schemaVersion":1,"activeAccountNumber":1,"accounts":[{"number":1,"active":true,
+         "email":"test@example.invalid","usageStatus":"ok","usageAgeSeconds":0,"usage":{"sevenDay":{"pct":50}}}]}
+        """
+        let rateLimited = """
+        {"schemaVersion":1,"activeAccountNumber":1,"accounts":[{"number":1,"active":true,
+         "email":"test@example.invalid","usageStatus":"unavailable","usageError":"http-429",
+         "lastGoodFetchedAt":"\(stamp)","lastGoodUsage":{"sevenDay":{"pct":50}}}]}
+        """
+        let output = switch result {
+        case "success", "recordedPath": fresh
+        case "rateLimited": rateLimited
+        default: cached
+        }
+        try self.writeExecutable("""
+        #!/bin/sh
+        [ "$1" = list ] && [ "$2" = --json ] || exit 1
+        if [ -f "${0%/*}/refreshed" ]; then
+        cat <<'EOF'
+        \(output)
+        EOF
+        else
+        cat <<'EOF'
+        \(cached)
+        EOF
+        fi
+        """, to: cswap)
+        if result != "missing" {
+            let command = switch result {
+            case "nonzero": "exit 3"
+            case "timeout": "exec /bin/sleep 30"
+            case "recordedPath": ": > \"${0%/*}/../.local/bin/refreshed\""
+            default: ": > \"${0%/*}/refreshed\""
+            }
+            try self.writeExecutable("#!/bin/sh\n[ \"$1\" = refresh ] || exit 1\n\(command)", to: pin)
+        }
+        if result == "hiddenRateLimit" {
+            let root = home.appendingPathComponent(".claude-swap-backup")
+            let cache = root.appendingPathComponent("cache")
+            try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+            try """
+            {"activeAccountNumber":1,"accounts":{"1":{"email":"test@example.invalid"}}}
+            """.write(to: root.appendingPathComponent("sequence.json"), atomically: true, encoding: .utf8)
+            let now = Date().timeIntervalSince1970
+            try """
+            {"schemaVersion":2,"accounts":{"1":{"email":"test@example.invalid","lastError":"http-429",
+            "fetchedAt":\(now - 1200),"lastAttemptAt":\(now),
+            "lastGood":{"seven_day":{"utilization":50}}}}}
+            """.write(to: cache.appendingPathComponent("usage.json"), atomically: true, encoding: .utf8)
+        }
+
+        let loginEnvironment = ["PATH": "/usr/bin:/bin"]
+        #expect(ClaudeSwapUsage.executable(environment: loginEnvironment, home: home) == cswap.path)
+        if result != "missing", result != "recordedPath" {
+            #expect(ClaudeSwapUsage.pinExecutable(nextTo: cswap.path, home: home, environment: loginEnvironment)
+                == pin.path)
+        }
+        store._test_claudeSwapFetch = { live in
+            if result != "missing", result != "timeout" {
+                return try await ClaudeSwapUsage.fetch(
+                    forceLive: live, environment: loginEnvironment, home: home, loginPATH: [recordedBin.path])
+            }
+            return try await ClaudeSwapUsage.fetch(
+                binary: cswap.path, timeout: 2,
+                refreshBinary: live && result != "missing" ? pin.path : nil, refreshTimeout: 0.2,
+                forceLive: live, environment: loginEnvironment, home: home)
+        }
+        await store.refreshProvider(.claude)
+        let old = try #require(store.usagePoolClaudeAccounts.first)
+        await store.refreshProvider(.claude, forceClaudeLive: true)
+        let account = try #require(store.usagePoolClaudeAccounts.first)
+        let text = try #require(store.claudeManualRefreshText(for: account.id, measuredAt: account.measuredAt, now: Date()))
+        #expect(account.weekly?.usedPercent == old.weekly?.usedPercent)
+        if succeeded {
+            #expect(account.measuredAt != old.measuredAt)
+            #expect(text == "Updated just now")
+        } else {
+            #expect(account.measuredAt == old.measuredAt)
+            #expect(text == "Cached · 20m ago")
+        }
+    }
+
+    private func writeExecutable(_ script: String, to url: URL) throws {
+        try script.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func cachedRefreshesSkipPinAndJoinAnInFlightLiveRead() async throws {
         let store = try self.makeStore()

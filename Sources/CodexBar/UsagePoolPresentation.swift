@@ -3,9 +3,27 @@ import CodexBarCore
 import Foundation
 import Observation
 
+struct UsageRefreshReading: Equatable {
+    let measuredAt: Date?
+    let isCached: Bool
+
+    func text(for latestReading: Date?, now: Date) -> String? {
+        if let latestReading, latestReading > (self.measuredAt ?? .distantPast) { return nil }
+        if self.isCached {
+            guard let measuredAt else { return "No cached reading" }
+            let seconds = Int(max(0, now.timeIntervalSince(measuredAt)))
+            let age = seconds < 60 ? "\(seconds)s" : UsagePoolFleet.age(measuredAt, now: now)
+            return "Cached · \(age) ago"
+        }
+        return self.measuredAt.map { UsageFormatter.updatedString(from: $0, now: now) }
+    }
+}
+
 @MainActor
 @Observable
 final class UsagePoolPresentation {
+    var claudeManualRefreshReadings: [String: UsageRefreshReading] = [:]
+    var codexManualRefreshReading: UsageRefreshReading?
     let claudeMode: () -> ClaudeMode?
     private let overflowConfiguration: () -> CodexOverflowConfiguration?
     private let creditCapConfiguration: () -> UsagePoolCreditCap?
@@ -48,6 +66,7 @@ final class UsagePoolPresentation {
     private(set) var codexCredits: CreditsSnapshot?
     private(set) var geminiEnabled = false
     private(set) var geminiBudget: ProviderCostSnapshot?
+    var geminiUsageReading: UsageRefreshReading?
     private(set) var geminiBilling: GXBilling?
     private(set) var creditsPurchaseURL: URL?
     var creditsUsageText: String? {

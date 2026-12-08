@@ -7,6 +7,7 @@ struct ClaudeAccountCard: View {
     let now: Date
     var seat: UsagePoolPresentation.ClaudeMode.WorkSeat?
     var showsSeatRoles = false
+    var refreshText: String?
     @Environment(\.colorScheme) private var colorScheme
 
     private let labelWidth: CGFloat = 42
@@ -56,7 +57,7 @@ struct ClaudeAccountCard: View {
             case .unreadable:
                 let state = self.unreadableState
                 self.header(trailing: state.text, tone: state.tone)
-                if let seen = self.lastSeenText {
+                if let seen = self.refreshText ?? self.lastSeenText {
                     Text(seen).font(.system(size: 11)).foregroundStyle(.secondary)
                         .lineLimit(1).minimumScaleFactor(0.85)
                         .padding(.leading, 13)
@@ -114,6 +115,7 @@ struct ClaudeAccountCard: View {
 
     /// "live · 08:36" for a fresh reading, otherwise how old it is.
     var freshnessText: String {
+        if let refreshText = self.refreshText { return refreshText }
         let freshness = self.freshness
         guard freshness.tone == .green, let measured = self.row.measuredAt else {
             return freshness.label ?? freshness.help

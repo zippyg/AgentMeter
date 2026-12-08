@@ -32,13 +32,14 @@ struct StatusItemControllerShutdownTests {
         let store = UsageStore(
             fetcher: fetcher, browserDetection: BrowserDetection(cacheTTL: 0), settings: settings,
             startupBehavior: .testing, environmentBase: [:])
+        let statusBar = TestStatusBar()
         let controller = StatusItemController(
             store: store,
             settings: settings,
             account: AccountInfo(email: nil, plan: nil),
             updater: DisabledUpdaterController(),
             preferencesSelection: PreferencesSelection(),
-            statusBar: .system)
+            statusBar: statusBar)
         controller.menuRefreshEnabledOverrideForTesting = true
 
         let menu = controller.makeMenu()
@@ -49,7 +50,7 @@ struct StatusItemControllerShutdownTests {
         #expect(controller.openMenus[key] === menu)
         #expect(controller.mergedMenu != nil)
         #expect(controller.statusItem.menu == nil)
-        #expect(controller.statusItem.button?.target === controller)
+        #expect(statusBar.removedItems.isEmpty)
 
         controller.prepareForAppShutdown()
         controller.prepareForAppShutdown()
@@ -59,6 +60,7 @@ struct StatusItemControllerShutdownTests {
         #expect(controller.menuRefreshTasks.isEmpty)
         #expect(controller.providerSwitcherShortcutEventMonitor == nil)
         #expect(controller.statusItem.menu == nil)
+        #expect(statusBar.removedItems.contains { $0 === controller.statusItem })
         #expect(controller.statusItems.isEmpty)
         #expect(controller.providerMenus.isEmpty)
         #expect(controller.mergedMenu == nil)
@@ -162,6 +164,99 @@ struct StatusItemControllerShutdownTests {
         #expect(controller.usagePoolChangeTask == nil)
     }
 
+    enum RefreshSurface: CaseIterable {
+        case closed, popover, menu
+    }
+
+    @Test(arguments: RefreshSurface.allCases)
+    func manualRefreshPublishesDuringAndAfterTheRead(surface: RefreshSurface) async throws {
+        let controller = self.makeController()
+        defer {
+            controller.prepareForAppShutdown()
+            StatusItemController.menuCardRenderingEnabled = !SettingsStore.isRunningTests
+            StatusItemController.resetMenuRefreshEnabledForTesting()
+        }
+        if surface == .popover { controller.usagePoolPanel = ShownPoolPanel() }
+        let menu = try #require(controller.mergedMenu)
+        var refreshRow: PersistentMenuActionItemView?
+        if surface == .menu {
+            controller.menuWillOpen(menu)
+            refreshRow = try #require(
+                menu.items.first { $0.title == "Refresh" }?.view as? PersistentMenuActionItemView)
+        }
+
+        let menuScheduled = XCTestExpectation(description: "Background menu change queued")
+        let poolScheduled = XCTestExpectation(description: "Background pool change queued")
+        controller.onStoreMenuChangeScheduledForTesting = { menuScheduled.fulfill() }
+        controller.onUsagePoolChangeScheduledForTesting = { poolScheduled.fulfill() }
+        let initial = Date(timeIntervalSinceNow: -600)
+        controller.store.usagePoolClaudeAccounts = [self.claudeUsage(at: initial)]
+        let scheduled = await XCTWaiter.fulfillment(of: [menuScheduled, poolScheduled], timeout: 2)
+        try #require(scheduled == .completed)
+        controller.onStoreMenuChangeScheduledForTesting = nil
+        controller.onUsagePoolChangeScheduledForTesting = nil
+        let pendingMenu = try #require(controller.storeMenuChangeTask)
+        let pendingPool = try #require(controller.usagePoolChangeTask)
+
+        let (started, signalStart) = AsyncStream<Void>.makeStream()
+        let (release, signalRelease) = AsyncStream<Void>.makeStream()
+        let fresh = Date()
+        controller._test_manualRefreshOperation = {
+            signalStart.yield(())
+            for await _ in release { break }
+        }
+        controller.refreshNow()
+        let task = try #require(controller.manualRefreshTask)
+        defer { signalRelease.finish() }
+        #expect(controller.usagePoolPresentation.refreshing)
+        if let refreshRow { #expect(refreshRow.isInProgressForTesting) }
+        var starts = started.makeAsyncIterator()
+        await starts.next()
+        #expect(pendingMenu.isCancelled)
+        #expect(pendingPool.isCancelled)
+
+        let version = controller.menuContentVersion
+        controller.store.usagePoolClaudeAccounts = [self.claudeUsage(at: fresh)]
+        controller.store.snapshots[.gx] = UsageSnapshot(
+            primary: nil, secondary: nil, tertiary: nil, updatedAt: fresh, identity: nil)
+        for _ in 0..<100 {
+            if controller.usagePoolPresentation.activeClaudeAccount?.measuredAt == fresh,
+               controller.menuContentVersion > version
+            {
+                break
+            }
+            await Task.yield()
+        }
+        #expect(controller.usagePoolPresentation.activeClaudeAccount?.measuredAt == fresh)
+        #expect(controller.usagePoolPresentation.geminiUsageReading?.measuredAt == fresh)
+        #expect(controller.menuContentVersion > version)
+        #expect(controller.storeMenuChangeTask == nil)
+        #expect(controller.usagePoolChangeTask == nil)
+        #expect(controller.usagePoolPresentation.refreshing)
+
+        signalRelease.finish()
+        await task.value
+        #expect(!controller.usagePoolPresentation.refreshing)
+        if let refreshRow { #expect(!refreshRow.isInProgressForTesting) }
+        #expect(controller.manualRefreshTask == nil)
+        if surface == .menu {
+            await controller.openMenuRebuildTasks[ObjectIdentifier(menu)]?.value
+        }
+        let menuIsFresh = !controller.menuNeedsRefresh(menu)
+        #expect(menuIsFresh)
+    }
+
+    private func claudeUsage(at date: Date) -> UsagePoolForecast.Account {
+        UsagePoolForecast.Account(
+            id: "claude:cswap:1", displayName: "Test seat",
+            weekly: RateWindow(usedPercent: 10, windowMinutes: 10080, resetsAt: nil, resetDescription: nil),
+            measuredAt: date, isActive: true, isCurrentLogin: true)
+    }
+
+    private final class ShownPoolPanel: UsagePoolPanel {
+        override var isShown: Bool { true }
+    }
+
     @Test
     func `status menu quit defers shutdown until menu tracking can unwind`() {
         let controller = self.makeController()
@@ -199,11 +294,15 @@ struct StatusItemControllerShutdownTests {
 
     // These tests drive NSMenu directly without registering an item with the system menu bar.
     private final class TestStatusBar: NSStatusBar {
+        var removedItems: [NSStatusItem] = []
+
         override func statusItem(withLength length: CGFloat) -> NSStatusItem {
             NSStatusItem()
         }
 
-        override func removeStatusItem(_ item: NSStatusItem) {}
+        override func removeStatusItem(_ item: NSStatusItem) {
+            self.removedItems.append(item)
+        }
     }
 
     private func makeController() -> StatusItemController {

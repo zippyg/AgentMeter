@@ -913,7 +913,7 @@ extension StatusItemController {
             })
 
         if action == .refresh {
-            row.setInProgress(self.manualRefreshTask != nil || self.store.isRefreshing)
+            row.setInProgress(self.isRefreshControlInProgress)
             self.persistentRefreshRows.add(row)
         }
 

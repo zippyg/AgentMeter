@@ -29,12 +29,11 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
 
     func performStoreRefresh(
         forceTokenUsage: Bool,
-        forceClaudeLive: Bool = false,
         refreshOpenMenusWhenComplete: Bool,
         interaction: ProviderInteraction) async
     {
         await ProviderInteractionContext.$current.withValue(interaction) {
-            await self.store.refresh(forceTokenUsage: forceTokenUsage, forceClaudeLive: forceClaudeLive)
+            await self.store.refresh(forceTokenUsage: forceTokenUsage)
             guard !Task.isCancelled, !self.hasPreparedForAppShutdown else { return }
             self.store.scheduleStorageFootprintRefreshForOverview(force: true)
             if refreshOpenMenusWhenComplete {
@@ -53,8 +52,7 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
 
     @objc func refreshNow() {
         guard !self.hasPreparedForAppShutdown,
-              self.manualRefreshTask == nil,
-              !self.store.isRefreshing
+              !self.isRefreshControlInProgress
         else { return }
 
         let task = Task { @MainActor [weak self] in
@@ -62,25 +60,24 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
             defer {
                 self.manualRefreshTask = nil
                 self.menuCardRefreshMonitor.isManualRefreshInFlight = false
-                self.updatePersistentRefreshRowsInProgress()
+                self.syncRefreshControls()
             }
             guard !Task.isCancelled, !self.hasPreparedForAppShutdown else { return }
-            #if DEBUG
-            if let operation = self._test_manualRefreshOperation {
-                await operation()
-                guard !Task.isCancelled, !self.hasPreparedForAppShutdown else { return }
-                return
+            await self.store.withManualUsageRefresh {
+                #if DEBUG
+                if let operation = self._test_manualRefreshOperation {
+                    await operation()
+                    return
+                }
+                #endif
+                await self.store.refresh(forceTokenUsage: true, forceClaudeLive: true)
             }
-            #endif
-            await self.performStoreRefresh(
-                forceTokenUsage: true,
-                forceClaudeLive: true,
-                refreshOpenMenusWhenComplete: true,
-                interaction: .userInitiated)
+            guard !Task.isCancelled, !self.hasPreparedForAppShutdown else { return }
+            self.store.scheduleStorageFootprintRefreshForOverview(force: true)
         }
         self.manualRefreshTask = task
         self.menuCardRefreshMonitor.isManualRefreshInFlight = true
-        self.updatePersistentRefreshRowsInProgress()
+        self.syncRefreshControls()
     }
 
     nonisolated func performPersistentRefreshAction() {

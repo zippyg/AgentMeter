@@ -685,6 +685,7 @@ extension UsageMenuCardView.Model {
         let account: AccountInfo
         let isRefreshing: Bool
         let lastError: String?
+        let refreshReading: UsageRefreshReading?
         let quotaRefreshFailed: Bool
         let dashboardRefreshFailed: Bool
         let usageBarsShowUsed: Bool
@@ -716,6 +717,7 @@ extension UsageMenuCardView.Model {
             account: AccountInfo,
             isRefreshing: Bool,
             lastError: String?,
+            refreshReading: UsageRefreshReading? = nil,
             quotaRefreshFailed: Bool = false,
             dashboardRefreshFailed: Bool = false,
             usageBarsShowUsed: Bool,
@@ -746,6 +748,7 @@ extension UsageMenuCardView.Model {
             self.account = account
             self.isRefreshing = isRefreshing
             self.lastError = lastError
+            self.refreshReading = refreshReading
             self.quotaRefreshFailed = quotaRefreshFailed
             self.dashboardRefreshFailed = dashboardRefreshFailed
             self.usageBarsShowUsed = usageBarsShowUsed
@@ -813,11 +816,20 @@ extension UsageMenuCardView.Model {
             enabled: input.tokenCostUsageEnabled,
             snapshot: tokenUsageSnapshot,
             error: input.tokenError)
-        let subtitle = Self.subtitle(
-            snapshot: input.snapshot,
-            isRefreshing: input.isRefreshing,
-            lastError: Self.lastError(input: input),
-            now: input.now)
+        let subtitle: (text: String, style: SubtitleStyle)
+        let measuredAt = input.claudeSwapAccount == nil
+            ? input.snapshot?.updatedAt : input.claudeSwapAccount?.claudeSwapReading?.measuredAt
+        if !input.isRefreshing, let reading = input.refreshReading,
+           let text = reading.text(for: measuredAt, now: input.now)
+        {
+            subtitle = (text, reading.isCached ? .error : .info)
+        } else {
+            subtitle = Self.subtitle(
+                snapshot: input.snapshot,
+                isRefreshing: input.isRefreshing,
+                lastError: Self.lastError(input: input),
+                now: input.now)
+        }
         let redacted = Self.redactedText(input: input, subtitle: subtitle)
         let placeholder = Self.placeholder(input: input)
         let resetCredits = input.provider == .codex ? input.snapshot?.codexResetCredits : nil

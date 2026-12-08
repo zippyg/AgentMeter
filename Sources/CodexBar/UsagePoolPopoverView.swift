@@ -74,7 +74,6 @@ struct UsagePoolPopoverView: View {
                     .help("Settings, Command comma")
                 Button("Pair iPhone", action: self.pairPhone).font(.subheadline)
                 Spacer()
-                Text("Updated \(self.time(self.model.now))").font(.subheadline).foregroundStyle(self.secondaryText)
             }.buttonStyle(.plain).padding(.horizontal, 16).padding(.vertical, 10)
         }
         .frame(width: Self.panelWidth)
@@ -173,7 +172,9 @@ struct UsagePoolPopoverView: View {
         let cards = rows.map {
             ClaudeAccountCard(row: $0, tint: tint, now: self.model.now,
                               seat: showsSeatRoles ? self.state.claudeSeat(for: $0.id) : nil,
-                              showsSeatRoles: showsSeatRoles)
+                              showsSeatRoles: showsSeatRoles,
+                              refreshText: self.refreshText(for: $0.id, measuredAt: $0.measuredAt,
+                                                            isCached: $0.readingStatus != .live))
         }
         if showsSeatRoles {
             // Keep the card order through a handoff, even when a card changes section.
@@ -362,6 +363,11 @@ struct UsagePoolPopoverView: View {
                 if login.session == nil && login.account.weekly == nil {
                     Text("No usage reading").font(.system(size: 12)).foregroundStyle(self.secondaryText)
                 }
+                if let text = self.refreshText(
+                    for: login.account.id, measuredAt: login.account.measuredAt, isCached: login.account.refusedSince != nil)
+                {
+                    Text(text).font(.system(size: 11)).foregroundStyle(self.secondaryText)
+                }
             }
             if let overflow {
                 Divider()
@@ -381,6 +387,20 @@ struct UsagePoolPopoverView: View {
                 .accessibilityElement(children: .combine)
             }
         }.poolCard()
+    }
+
+    private func refreshText(for id: String, measuredAt: Date?, isCached: Bool) -> String? {
+        let now = self.model.now
+        if let text = self.state.claudeManualRefreshReadings[id]?.text(for: measuredAt, now: now) {
+            return text
+        }
+        if id == self.state.codexAccount?.id,
+           let text = self.state.codexManualRefreshReading?.text(for: measuredAt, now: now)
+        {
+            return text
+        }
+        guard let measuredAt else { return nil }
+        return UsageRefreshReading(measuredAt: measuredAt, isCached: isCached).text(for: measuredAt, now: now)
     }
 
     private func overviewBadgeText(_ provider: UsageProvider, overflow: Bool) -> Color {
@@ -475,6 +495,12 @@ struct UsagePoolPopoverView: View {
         VStack(alignment: .leading, spacing: 9) {
             self.brand(.gx, showsPlan: false)
             if let budget = self.state.geminiBudget {
+                if let reading = self.state.geminiUsageReading,
+                   let text = reading.text(for: budget.updatedAt, now: self.model.now)
+                {
+                    Text(text)
+                        .font(.system(size: 11)).foregroundStyle(self.secondaryText)
+                }
                 let percent = budget.limit > 0 ? min(100, budget.used / budget.limit * 100) : 100
                 let remaining = Self.geminiUSD(max(0, budget.limit - budget.used))
                 self.geminiMeter("Monthly budget", percent: percent, tint: tint,

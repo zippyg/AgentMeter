@@ -52,7 +52,7 @@ extension StatusItemController {
     /// an in-place AppKit mutation on the existing row views — it never rebuilds the menu, so it
     /// is safe to call during NSMenu tracking.
     func updatePersistentRefreshRowsInProgress() {
-        let inProgress = self.manualRefreshTask != nil || self.store.isRefreshing
+        let inProgress = self.isRefreshControlInProgress
         for row in self.persistentRefreshRows.allObjects {
             row.setInProgress(inProgress)
         }

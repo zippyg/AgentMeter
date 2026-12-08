@@ -1229,8 +1229,10 @@ extension UsageStore {
                 return ResolvedCodexAccountOutcome(snapshot: nil, usage: nil, sourceLabel: nil)
             }
             let errorMessage = self.tokenAccountSnapshotErrorMessage(error)
-            if Self.shouldPreserveCodexAccountSnapshotOnFailure(errorMessage),
-               let priorSnapshot,
+            if let priorSnapshot,
+               Self.shouldPreserveCodexAccountSnapshotOnFailure(errorMessage) ||
+               (Self.isManualCodexRateLimit(error) &&
+                Self.codexVisibleAccountMatchesCurrentProjection(priorSnapshot.account, account: account)),
                let priorUsage = priorSnapshot.snapshot
             {
                 let snapshot = CodexAccountUsageSnapshot(
@@ -1288,6 +1290,7 @@ extension UsageStore {
             self.lastKnownResetSnapshots[.codex] = snapshot
             self.lastCodexAccountScopedRefreshGuard = Self.codexScopedRefreshGuard(for: account)
             self.snapshots[.codex] = snapshot
+            self.manualProviderReadings[.codex] = nil
             if let sourceLabel {
                 self.lastSourceLabels[.codex] = sourceLabel
             }
@@ -1301,6 +1304,12 @@ extension UsageStore {
         case let .failure(error):
             guard let message = self.tokenAccountErrorMessage(error) else {
                 self.errors[.codex] = nil
+                return
+            }
+            defer { self.recordManualProviderFailure(.codex) }
+            if Self.isManualCodexRateLimit(error), let snapshot {
+                self.snapshots[.codex] = snapshot
+                self.errors[.codex] = message
                 return
             }
             let hadPriorData = self.snapshots[.codex] != nil
@@ -1347,6 +1356,7 @@ extension UsageStore {
                 self.handleSessionQuotaTransition(provider: provider, snapshot: backfilled)
                 self.lastKnownResetSnapshots[provider] = backfilled
                 self.snapshots[provider] = backfilled
+                self.manualProviderReadings[provider] = nil
                 self.lastSourceLabels[provider] = result.sourceLabel
                 self.errors[provider] = nil
                 self.failureGates[provider]?.recordSuccess()
@@ -1360,6 +1370,7 @@ extension UsageStore {
         case let .failure(error):
             await MainActor.run {
                 guard self.isCurrentProviderRefreshGeneration(provider, generation: generation) else { return }
+                defer { self.recordManualProviderFailure(provider) }
                 if provider == .claude,
                    ClaudeUsageError.isClaudeOAuthUsageRateLimit(error),
                    let account,

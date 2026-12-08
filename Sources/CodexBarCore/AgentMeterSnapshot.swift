@@ -160,6 +160,7 @@ public struct AgentMeterProviderSnapshot: Codable, Equatable, Sendable {
     public let accountDisplayHint: String?
     // Local presentation metadata. The snapshot wire format stays unchanged.
     package var claudeSwapReading: ClaudeSwapUsage.Reading?
+    package var claudeLiveRefreshSucceeded: Bool?
     public let plan: String?
     public let windows: [AgentMeterUsageWindow]
     public let spend: AgentMeterSpendSummary?
@@ -283,6 +284,7 @@ public struct AgentMeterProviderSnapshot: Codable, Equatable, Sendable {
             nextRefreshAt: nextRefreshAt ?? self.nextRefreshAt,
             lastError: lastError ?? self.lastError)
         snapshot.claudeSwapReading = self.claudeSwapReading
+        snapshot.claudeLiveRefreshSucceeded = self.claudeLiveRefreshSucceeded
         return snapshot
     }
 
