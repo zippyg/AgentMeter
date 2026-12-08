@@ -49,6 +49,7 @@ extension StatusItemController {
         panel.onClose = { [weak self, weak panel] dismissingClick in
             guard let self, let panel, self.usagePoolPanel === panel else { return }
             self.usagePoolPanel = nil
+            self.updateTokenCostVisibility()
             self.store.setClaudeSwapPopoverVisible(false)
             self.usagePoolDismissingClick = dismissingClick
         }
@@ -82,6 +83,7 @@ extension StatusItemController {
         panel.setContent(host, size: NSSize(width: 380, height: host.fittingSize.height))
         if !forQA { NSApp.activate(ignoringOtherApps: true) }
         panel.show(relativeTo: button.bounds, of: button, makeKey: !forQA)
+        self.updateTokenCostVisibility(opened: panel.isShown)
         self.store.setClaudeSwapPopoverVisible(true)
         if !forQA {
             panel.makeFirstResponder(host)

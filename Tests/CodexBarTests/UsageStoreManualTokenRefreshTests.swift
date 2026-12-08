@@ -61,6 +61,47 @@ private actor TokenRefreshRecorder {
 @Suite(.serialized)
 struct UsageStoreManualTokenRefreshTests {
     @Test
+    func `cost timer slows when closed and catches up on opening`() async throws {
+        let store = Self.makeStore()
+        var scans = 0
+        store._test_tokenSnapshotLoad = { _ in
+            scans += 1
+            throw CancellationError()
+        }
+        store.startTokenTimer()
+        defer { store.tokenTimerTask?.cancel() }
+
+        let closedTimer = try #require(store.tokenTimerTask)
+        #expect(store.tokenCostRefreshInterval == 600)
+        store.lastTokenFetchScope[.codex] =
+            "\(store.tokenCostScope(for: .codex))|historyDays=\(store.settings.costUsageHistoryDays)"
+        store.lastTokenFetchAt[.codex] = Date().addingTimeInterval(-360)
+        await store.refreshTokenUsage(.codex, force: false, scheduled: true)
+        #expect(scans == 0)
+
+        store.lastTokenFetchAt[.codex] = Date().addingTimeInterval(-120)
+        store.updateTokenCostVisibility(true, opened: true)
+        let openTimer = try #require(store.tokenTimerTask)
+        #expect(closedTimer.isCancelled)
+        #expect(store.tokenCostRefreshInterval == 300)
+        let catchUp = try #require(store.tokenRefreshSequenceTask)
+        await catchUp.value
+        #expect(scans == 1)
+
+        store.updateTokenCostVisibility(true, opened: true)
+        await store.tokenRefreshSequenceTask?.value
+        #expect(!openTimer.isCancelled)
+        #expect(scans == 1)
+
+        store.lastTokenFetchAt[.codex] = Date().addingTimeInterval(-360)
+        await store.refreshTokenUsage(.codex, force: false, scheduled: true)
+        #expect(scans == 2)
+        store.updateTokenCostVisibility(false)
+        #expect(openTimer.isCancelled)
+        #expect(store.tokenCostRefreshInterval == 600)
+    }
+
+    @Test
     func `manual seat refresh completes while a new cost scan is running`() async throws {
         let store = Self.makeStore()
         let gate = TokenRefreshGate()

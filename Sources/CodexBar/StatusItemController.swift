@@ -160,7 +160,11 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
     var mergedMenu: NSMenu?
     var providerMenus: [UsageProvider: NSMenu] = [:]
     var fallbackMenu: NSMenu?
-    var openMenus: [ObjectIdentifier: NSMenu] = [:]
+    var openMenus: [ObjectIdentifier: NSMenu] = [:] {
+        didSet {
+            self.updateTokenCostVisibility(opened: self.openMenus.count > oldValue.count)
+        }
+    }
     var menuRefreshTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     var liveAgentMenuTask: Task<Void, Never>?
     var manualRefreshTask: Task<Void, Never>?
@@ -566,8 +570,16 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
         self.observeManagedCodexCoordinatorChanges()
     }
 
+    private var isUsageSurfaceVisible: Bool {
+        self.usagePoolPanel?.isShown == true || !self.openMenus.isEmpty
+    }
+
+    func updateTokenCostVisibility(opened: Bool = false) {
+        self.store.updateTokenCostVisibility(self.isUsageSurfaceVisible, opened: opened)
+    }
+
     private var observedRefreshInterval: Duration {
-        self.usagePoolPanel?.isShown == true || !self.openMenus.isEmpty ? .seconds(1) : .seconds(10)
+        self.isUsageSurfaceVisible ? .seconds(1) : .seconds(10)
     }
 
     private func observeStoreChanges() {
