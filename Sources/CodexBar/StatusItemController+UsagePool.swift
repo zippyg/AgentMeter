@@ -203,6 +203,7 @@ extension StatusItemController {
     }
 
     func refreshUsagePoolPresentation(now: Date = Date(), includePanelDetails: Bool = false) {
+        self.consumePendingUsagePoolChange()
         let buildPanelDetails = includePanelDetails || self.usagePoolPanel?.isShown == true
         if buildPanelDetails {
             self.usagePoolPresentation.cachedCostDates = Dictionary(

@@ -107,6 +107,39 @@ struct StatusItemControllerShutdownTests {
     }
 
     @Test
+    func `pool changes share one refresh within a fixed window`() async throws {
+        let controller = self.makeController()
+        defer {
+            controller.prepareForAppShutdown()
+            StatusItemController.menuCardRenderingEnabled = !SettingsStore.isRunningTests
+            StatusItemController.resetMenuRefreshEnabledForTesting()
+        }
+        let baseline = controller.usagePoolPresentation.model.now
+        let hideNames = controller.usagePoolPresentation.hideNames
+        controller.settings.hidePersonalInfo = !hideNames
+        try await Task.sleep(for: .milliseconds(50))
+        let pending = try #require(controller.usagePoolChangeTask)
+        #expect(controller.usagePoolPresentation.model.now == baseline)
+        controller.store.claudeSwapModeRevision &+= 1
+        #expect(controller.usagePoolPresentation.model.now == baseline)
+
+        await pending.value
+        #expect(controller.usagePoolChangeTask == nil)
+        #expect(controller.usagePoolPresentation.hideNames == !hideNames)
+        let refreshTime = controller.usagePoolPresentation.model.now
+        #expect(refreshTime > baseline)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(controller.usagePoolPresentation.model.now == refreshTime)
+
+        controller.store.claudeSwapModeRevision &+= 1
+        try await Task.sleep(for: .milliseconds(50))
+        let next = try #require(controller.usagePoolChangeTask)
+        controller.refreshUsagePoolPresentation(includePanelDetails: true)
+        #expect(next.isCancelled)
+        #expect(controller.usagePoolChangeTask == nil)
+    }
+
+    @Test
     func `status menu quit defers shutdown until menu tracking can unwind`() {
         let controller = self.makeController()
         defer {
