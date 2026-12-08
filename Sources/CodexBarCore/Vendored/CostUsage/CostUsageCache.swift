@@ -12,6 +12,7 @@ enum CostUsageCacheIO {
         "codex:cu:p234e51301e09ffc7",
         "codex:cu:p002eecef69a30763",
         "codex:cu:pe124366aba063e28",
+        "codex:cu:pabb13d25fe728805",
     ]
 
     private static func artifactVersion(for provider: UsageProvider) -> Int {
@@ -110,11 +111,101 @@ enum CostUsageCacheIO {
         completed.deletingPathExtension().appendingPathExtension("checkpoint.\(completed.pathExtension)")
     }
 
-    static func loadForScan(provider: UsageProvider, cacheRoot: URL?) -> (CostUsageCache, Bool) {
+    struct Revision: Equatable {
+        let snapshot: CostUsageScanner.CodexFileMetadata
+        let overlay: CostUsageScanner.CodexFileMetadata
+    }
+
+    private struct ResidentCache {
+        let revision: Revision
+        let cache: CostUsageCache
+    }
+
+    private static let residentLock = NSLock()
+    private nonisolated(unsafe) static var residentCaches: [UsageProvider: ResidentCache] = [:]
+
+    static func revision(for completed: URL) -> Revision {
+        let snapshot = CostUsageScanner.codexFileMetadata(fileURL: completed)
+        let overlayURL = completed.appendingPathExtension("\(snapshot.snapshotID ?? "missing").sqlite")
+        return Revision(snapshot: snapshot, overlay: CostUsageScanner.codexFileMetadata(fileURL: overlayURL))
+    }
+
+    static func loadForScan(
+        provider: UsageProvider, cacheRoot: URL?, useResidentCache: Bool
+    ) -> (CostUsageCache, Bool, Revision) {
+        let completed = self.cacheFileURL(provider: provider, cacheRoot: cacheRoot)
+        let revision = self.revision(for: completed)
         if let interrupted = self.loadCheckpoint(provider: provider, cacheRoot: cacheRoot) {
-            return (interrupted, true)
+            return (interrupted, true, revision)
         }
-        return (self.load(provider: provider, cacheRoot: cacheRoot, persistMigration: false), false)
+        if let resident = self.residentLock.withLock({ self.residentCaches[provider] }),
+           resident.revision == revision
+        {
+            return (resident.cache, false, revision)
+        }
+        let cache = self.load(provider: provider, cacheRoot: cacheRoot, persistMigration: false)
+        if useResidentCache, cache.lastScanUnixMs != 0, revision.snapshot.fileId != nil,
+           self.revision(for: completed) == revision
+        {
+            self.remember(cache, revision: revision, provider: provider)
+        }
+        return (cache, false, revision)
+    }
+
+    private static func remember(_ cache: CostUsageCache, revision: Revision, provider: UsageProvider) {
+        let resident = ResidentCache(revision: revision, cache: cache)
+        self.residentLock.withLock { self.residentCaches[provider] = resident }
+    }
+
+    @discardableResult
+    static func finishScan(
+        provider: UsageProvider, cache: CostUsageCache, cacheRoot: URL?, changedPaths: Set<String>,
+        previous: Revision?, useResidentCache: Bool, skipWrite: Bool = false) -> Revision?
+    {
+        let completed = self.cacheFileURL(provider: provider, cacheRoot: cacheRoot)
+        if let previous {
+            guard self.revision(for: completed) == previous else { return nil }
+        }
+        var cache = cache
+        cache.producerKey = self.currentProducerKey(provider: provider)
+        let saved: Bool
+        var updatedOverlay = false
+        #if canImport(SQLite3)
+        if skipWrite {
+            saved = true
+        } else if let previous, let snapshotID = previous.snapshot.snapshotID {
+            func matchesRevision() -> Bool {
+                let current = self.revision(for: completed)
+                // sqlite3_open creates an empty database for the first overlay transaction.
+                return current.snapshot == previous.snapshot && (current.overlay == previous.overlay
+                    || (previous.overlay.fileId == nil && current.overlay.size == 0))
+            }
+            do {
+                try CostUsageCacheOverlay.write(
+                    url: URL(fileURLWithPath: previous.overlay.path), snapshot: snapshotID, cache: cache, paths: changedPaths,
+                    checkRevision: matchesRevision)
+                try? FileManager.default.removeItem(at: self.checkpointURL(for: completed))
+                saved = true
+                updatedOverlay = true
+            } catch CostUsageCacheOverlay.Failure.staleSnapshot {
+                return nil
+            } catch {
+                guard matchesRevision() else { return nil }
+                // A cache is disposable. Replacing its snapshot invalidates a damaged overlay.
+                saved = self.save(provider: provider, cache: cache, cacheRoot: cacheRoot)
+            }
+        } else {
+            saved = self.save(provider: provider, cache: cache, cacheRoot: cacheRoot)
+        }
+        #else
+        saved = skipWrite || self.save(provider: provider, cache: cache, cacheRoot: cacheRoot)
+        #endif
+        guard saved else { return nil }
+        let revision = self.revision(for: completed)
+        if updatedOverlay, revision.snapshot != previous?.snapshot { return nil }
+        if skipWrite, revision != previous { return nil }
+        if useResidentCache { self.remember(cache, revision: revision, provider: provider) }
+        return revision
     }
 
     private static func loadCheckpoint(provider: UsageProvider, cacheRoot: URL?) -> CostUsageCache? {
@@ -124,8 +215,11 @@ enum CostUsageCacheIO {
         guard let modified = (try? checkpoint.resourceValues(forKeys: keys))?.contentModificationDate else {
             return nil
         }
-        if let completedAt = (try? completed.resourceValues(forKeys: keys))?.contentModificationDate,
-           completedAt >= modified
+        let overlayURL = URL(fileURLWithPath: self.revision(for: completed).overlay.path)
+        let completedAt = [completed, overlayURL].compactMap {
+            (try? $0.resourceValues(forKeys: keys))?.contentModificationDate
+        }.max()
+        if let completedAt, completedAt >= modified
         {
             return nil
         }
@@ -134,12 +228,13 @@ enum CostUsageCacheIO {
             compatibleProducerKeys: [])
     }
 
+    @discardableResult
     static func save(
         provider: UsageProvider,
         cache: CostUsageCache,
         cacheRoot: URL? = nil,
         producerKey: String? = nil,
-        checkpoint: Bool = false)
+        checkpoint: Bool = false) -> Bool
     {
         defer { CostUsageScanExecutor.releaseFreeMallocPages() }
         let completed = self.cacheFileURL(provider: provider, cacheRoot: cacheRoot)
@@ -167,14 +262,20 @@ enum CostUsageCacheIO {
         let tmp = dir.appendingPathComponent(".tmp-\(UUID().uuidString).json", isDirectory: false)
         do {
             try self.write(cache, to: tmp, compressed: url.pathExtension == "lzfse")
+            let oldOverlay = checkpoint ? nil : self.revision(for: completed).overlay
             // Both paths are in the same directory. Rename replaces the cache atomically.
             guard rename(tmp.path, url.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
             if !checkpoint { try? FileManager.default.removeItem(at: checkpointURL) }
+            if let oldOverlay, oldOverlay.fileId != nil {
+                try? FileManager.default.removeItem(atPath: oldOverlay.path)
+            }
+            return true
         } catch {
             try? FileManager.default.removeItem(at: tmp)
             CostUsageScanner.log.warning(
                 "Could not save cost usage cache",
                 metadata: ["cache": url.lastPathComponent, "error": error.localizedDescription])
+            return false
         }
     }
 
@@ -183,6 +284,18 @@ enum CostUsageCacheIO {
 
     // Decode one files dictionary member at a time for both the legacy and compressed formats.
     static func read(at url: URL) throws -> CostUsageCache {
+        let revision = self.revision(for: url)
+        var cache = try self.readSnapshot(at: url)
+        #if canImport(SQLite3)
+        if let snapshotID = revision.snapshot.snapshotID, revision.overlay.size > 0 {
+            try CostUsageCacheOverlay.read(
+                url: URL(fileURLWithPath: revision.overlay.path), snapshot: snapshotID, cache: &cache)
+        }
+        #endif
+        return cache
+    }
+
+    private static func readSnapshot(at url: URL) throws -> CostUsageCache {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let chunkSize = 64 * 1024

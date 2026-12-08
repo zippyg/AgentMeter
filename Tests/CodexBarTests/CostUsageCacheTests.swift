@@ -20,6 +20,39 @@ struct CostUsageCacheTests {
     }
 
     @Test
+    func periodicCacheAppliesEditsAndKeepsTheSnapshot() throws {
+        let root = try self.makeTemporaryCacheRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let url = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        var cache = CostUsageCache()
+        cache.lastScanUnixMs = 1
+        cache.files["removed"] = .init(mtimeUnixMs: 10, size: 20, days: [:], claudeRows: .init([]))
+        cache.files["kept"] = .init(mtimeUnixMs: 11, size: 21, days: [:], claudeRows: .init([]))
+        #expect(CostUsageCacheIO.save(provider: .claude, cache: cache, cacheRoot: root))
+        let previous = CostUsageCacheIO.revision(for: url)
+
+        cache.lastScanUnixMs = 2
+        cache.files.removeValue(forKey: "removed")
+        cache.files["added"] = .init(mtimeUnixMs: 12, size: 22, days: [:], claudeRows: .init([]))
+        let saved = try #require(CostUsageCacheIO.finishScan(
+            provider: .claude, cache: cache, cacheRoot: root, changedPaths: ["removed", "added"],
+            previous: previous, useResidentCache: false))
+        #expect(saved.snapshot == previous.snapshot)
+        #expect(saved != previous)
+        let reloaded = try CostUsageCacheIO.read(at: url)
+        #expect(Set(reloaded.files.keys) == ["kept", "added"])
+        #expect(reloaded.lastScanUnixMs == 2)
+        #expect(CostUsageCacheIO.finishScan(
+            provider: .claude, cache: CostUsageCache(), cacheRoot: root, changedPaths: [],
+            previous: previous, useResidentCache: false) == nil)
+
+        #expect(CostUsageCacheIO.save(provider: .claude, cache: CostUsageCache(), cacheRoot: root))
+        #expect(try CostUsageCacheIO.read(at: url).files.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: saved.overlay.path))
+    }
+
+    @Test
     func `cache load requires matching producer key`() throws {
         let root = try self.makeTemporaryCacheRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -83,8 +116,8 @@ struct CostUsageCacheTests {
         #expect(loaded.days.isEmpty)
     }
 
-    @Test
-    func `current codex cache accepts parser compatible 0_33 producer`() throws {
+    @Test(arguments: ["codex:cu:p3c27f997569eb3c5", "codex:cu:pabb13d25fe728805"])
+    func `current codex cache accepts compatible producers`(producer: String) throws {
         let root = try self.makeTemporaryCacheRoot()
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -95,7 +128,7 @@ struct CostUsageCacheTests {
             provider: .codex,
             cache: cache,
             cacheRoot: root,
-            producerKey: "codex:cu:p3c27f997569eb3c5")
+            producerKey: producer)
 
         let loaded = CostUsageCacheIO.load(provider: .codex, cacheRoot: root)
 
