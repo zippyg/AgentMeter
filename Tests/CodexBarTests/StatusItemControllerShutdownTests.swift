@@ -124,6 +124,7 @@ struct StatusItemControllerShutdownTests {
         #expect(controller.usagePoolPresentation.model.now == baseline)
 
         await pending.value
+        #expect(!pending.isCancelled)
         #expect(controller.usagePoolChangeTask == nil)
         #expect(controller.usagePoolPresentation.hideNames == !hideNames)
         let refreshTime = controller.usagePoolPresentation.model.now

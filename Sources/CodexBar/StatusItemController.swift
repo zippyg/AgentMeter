@@ -598,6 +598,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
                     // Use a fixed window so continuing writes cannot postpone alerts or seat updates.
                     try? await Task.sleep(for: .milliseconds(250), tolerance: .zero)
                     guard let self, !Task.isCancelled else { return }
+                    self.consumePendingUsagePoolChange(cancel: false)
                     self.refreshUsagePoolPresentation()
                     self.scheduleMenuBarCountdownRefreshIfNeeded()
                 }
@@ -605,9 +606,9 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
         }
     }
 
-    func consumePendingUsagePoolChange() {
+    func consumePendingUsagePoolChange(cancel: Bool = true) {
         guard let pending = self.usagePoolChangeTask else { return }
-        pending.cancel()
+        if cancel { pending.cancel() }
         self.usagePoolChangeTask = nil
         self.observeUsagePoolChanges()
     }
