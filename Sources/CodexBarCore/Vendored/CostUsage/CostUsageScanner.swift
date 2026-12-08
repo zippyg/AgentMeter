@@ -13,7 +13,7 @@ enum CostUsageScanner {
     static let codexActiveSessionLookbackDays = 30
     static let costScale = 1_000_000_000.0
 
-    enum ClaudeLogProviderFilter {
+    enum ClaudeLogProviderFilter: Equatable {
         case all
         case vertexAIOnly
         case excludeVertexAI
@@ -61,7 +61,7 @@ enum CostUsageScanner {
         let forkedFromId: String?
         let rows: [CodexUsageRow]
         var rolloutTimestamp: String? = nil
-        var scanWindow: CodexScanWindow? = nil
+        var scanWindow: FileScanWindow? = nil
     }
 
     struct CodexUsageRow: Codable, Equatable {
@@ -92,14 +92,29 @@ enum CostUsageScanner {
     }
 
     /// A missing bound means the complete log had no usage beyond that edge.
-    struct CodexScanWindow: Codable {
+    struct FileScanWindow: Codable {
         let since: String?
         let until: String?
+
+        func appending(_ delta: Self) -> Self {
+            Self(
+                since: [self.since, delta.since].compactMap(\.self).max(),
+                until: [self.until, delta.until].compactMap(\.self).min())
+        }
 
         func covers(_ range: CostUsageDayRange) -> Bool {
             (self.since.map { $0 <= range.scanSinceKey } ?? true) &&
                 (self.until.map { $0 >= range.scanUntilKey } ?? true)
         }
+    }
+
+    struct CodexCheckpoint: Codable {
+        let since: String
+        let until: String
+        let prioritySource: String
+        let priorityTurns: [String: String]
+        var visited: Set<String>
+        var lostDaysOutsideScanWindow: Bool
     }
 
     struct CodexScanState {
@@ -220,14 +235,13 @@ enum CostUsageScanner {
         let rootsChanged: Bool
         let windowExpanded: Bool
         let needsCostCacheMigration: Bool
-        let modelsDevCatalog: ModelsDevCatalog?
-        let codexPricingKey: String
+        let modelsDevCatalog: ModelsDevCatalog
         let codexPriorityMetadataKey: String
         let hasPriorityMetadata: Bool
         let priorityTurns: [String: CodexPriorityTurnMetadata]
         let priorityTurnKeys: [String: String]
         let priorityTurnIDsByDay: [String: [String]]
-        let pricingChanged: Bool
+        let changedPriceModels: Set<String>
         let priorityMetadataChanged: Bool
         let priorityTurnsChanged: Bool
         let needsTurnIDCacheMigration: Bool
@@ -436,6 +450,7 @@ enum CostUsageScanner {
         let parsedBytes: Int64
         let endOffset: Int64?
         let finalAccount: String?
+        var scanWindow: FileScanWindow? = nil
     }
 
     enum ClaudePathRole: String, Codable {
@@ -494,19 +509,9 @@ enum CostUsageScanner {
         try checkCancellation?()
 
         switch provider {
-        case .codex:
-            return try self.loadCodexDaily(
-                range: range,
-                now: now,
-                options: options,
-                checkCancellation: checkCancellation)
-        case .claude:
-            return try self.loadClaudeDaily(
-                provider: .claude,
-                range: range,
-                now: now,
-                options: options,
-                checkCancellation: checkCancellation)
+        case .codex, .claude:
+            return try self.loadLocalDaily(
+                provider: provider, range: range, now: now, options: options, checkCancellation: checkCancellation)
         case .vertexai:
             var filtered = options
             if filtered.claudeLogProviderFilter == .all {
@@ -528,9 +533,41 @@ enum CostUsageScanner {
         }
     }
 
+    private static func loadLocalDaily(
+        provider: UsageProvider,
+        range: CostUsageDayRange,
+        now: Date,
+        options: Options,
+        checkCancellation: CancellationCheck?) throws -> CostUsageDailyReport
+    {
+        func scan() throws -> CostUsageDailyReport {
+            if provider == .codex {
+                return try self.loadCodexDaily(
+                    range: range, now: now, options: options, checkCancellation: checkCancellation)
+            }
+            return try self.loadClaudeDaily(
+                provider: provider, range: range, now: now, options: options, checkCancellation: checkCancellation)
+        }
+
+        guard !options.forceRescan, options.refreshMinIntervalSeconds > 0 else { return try scan() }
+        let roots = provider == .codex
+            ? self.codexSessionsRoots(options: options) : self.defaultClaudeProjectsRoots(options: options)
+        let supportingFiles = if provider == .codex {
+            self.codexPriorityDatabases(options: options).flatMap { [$0, URL(fileURLWithPath: $0.path + "-wal")] }
+        } else {
+            self.claudeSwapTimelineFiles()
+        }
+        let sideFiles = supportingFiles + [ModelsDevCache.cacheFileURL(cacheRoot: options.cacheRoot)]
+        return try self.scanOrReuseReport(provider: provider, inputs: {
+            try self.idleScanInputs(
+                provider: provider, roots: roots, sideFiles: sideFiles, range: range,
+                options: options, checkCancellation: checkCancellation)
+        }, scan: scan)
+    }
+
     // MARK: - Day keys
 
-    struct CostUsageDayRange {
+    struct CostUsageDayRange: Equatable {
         let sinceKey: String
         let untilKey: String
         let scanSinceKey: String
@@ -541,6 +578,13 @@ enum CostUsageScanner {
             self.untilKey = Self.dayKey(from: until)
             self.scanSinceKey = Self.dayKey(from: Calendar.current.date(byAdding: .day, value: -1, to: since) ?? since)
             self.scanUntilKey = Self.dayKey(from: Calendar.current.date(byAdding: .day, value: 1, to: until) ?? until)
+        }
+
+        init(sinceKey: String, untilKey: String) {
+            self.sinceKey = sinceKey
+            self.untilKey = untilKey
+            self.scanSinceKey = sinceKey
+            self.scanUntilKey = untilKey
         }
 
         static func dayKey(from date: Date) -> String {
@@ -677,45 +721,11 @@ enum CostUsageScanner {
         self.codexRootsFingerprint(self.codexSessionsRoots(options: options))
     }
 
-    private static func codexPricingKey(modelsDevArtifact: ModelsDevCacheArtifact?) -> String {
-        guard let modelsDevArtifact else {
-            let fingerprint = CostUsagePricing.codexBuiltInPricingFingerprint()
-            return "builtin-\(Self.sha256Hex(Data(fingerprint.utf8)))"
-        }
-        let fingerprint = self.modelsDevPricingFingerprint(modelsDevArtifact.catalog)
-        return "models-dev-v\(modelsDevArtifact.version)-\(Self.sha256Hex(Data(fingerprint.utf8)))"
-    }
-
-    private static func modelsDevPricingFingerprint(_ catalog: ModelsDevCatalog) -> String {
-        var parts: [String] = []
-        for providerID in catalog.providers.keys.sorted() {
-            guard let provider = catalog.providers[providerID] else { continue }
-            parts.append("provider=\(providerID)|\(provider.id ?? "")")
-            for modelKey in provider.models.keys.sorted() {
-                guard let model = provider.models[modelKey] else { continue }
-                let cost = model.cost
-                let contextOver200K = cost?.contextOver200K
-                parts.append([
-                    "model=\(modelKey)",
-                    model.id,
-                    Self.optionalDoubleFingerprint(cost?.input),
-                    Self.optionalDoubleFingerprint(cost?.output),
-                    Self.optionalDoubleFingerprint(cost?.cacheRead),
-                    Self.optionalDoubleFingerprint(cost?.cacheWrite),
-                    Self.optionalDoubleFingerprint(contextOver200K?.input),
-                    Self.optionalDoubleFingerprint(contextOver200K?.output),
-                    Self.optionalDoubleFingerprint(contextOver200K?.cacheRead),
-                    Self.optionalDoubleFingerprint(contextOver200K?.cacheWrite),
-                    model.limit?.context.map(String.init) ?? "nil",
-                ].joined(separator: "|"))
-            }
-        }
-        return parts.joined(separator: "\n")
-    }
-
-    private static func optionalDoubleFingerprint(_ value: Double?) -> String {
-        guard let value else { return "nil" }
-        return String(format: "%.17g", value)
+    private static func codexPriorityDatabases(options: Options) -> [URL] {
+        let overflowDatabase = Self.codexOverflowConfiguration(options: options)?.homeURL
+            .appendingPathComponent("logs_2.sqlite")
+        return [options.codexTraceDatabaseURL ?? Self.defaultCodexPriorityDatabaseURL()]
+            + (overflowDatabase.map { [$0] } ?? [])
     }
 
     private static func codexPriorityMetadataKey(databaseURL: URL?) -> String {
@@ -2312,8 +2322,8 @@ enum CostUsageScanner {
             readToEnd = false
         }
 
-        let scanWindow: CodexScanWindow? = if readToEnd, startOffset == 0, forkedFromId == nil, subagentParentId == nil {
-            CodexScanWindow(
+        let scanWindow: FileScanWindow? = if readToEnd {
+            FileScanWindow(
                 since: hasEarlierUsage ? range.scanSinceKey : nil,
                 until: hasLaterUsage ? range.scanUntilKey : nil)
         } else {
@@ -2351,13 +2361,13 @@ enum CostUsageScanner {
         fileURL: URL,
         context: CodexFileScanContext,
         cache: inout CostUsageCache,
-        state: inout CodexScanState) throws
+        state: inout CodexScanState) throws -> Bool
     {
         try context.checkCancellation?()
         let metadata = Self.codexFileMetadata(fileURL: fileURL)
         if let fileId = metadata.fileId, state.seenFileIds.contains(fileId) {
             Self.dropCachedCodexFile(path: metadata.path, cached: cache.files[metadata.path], cache: &cache)
-            return
+            return false
         }
 
         let cached = cache.files[metadata.path]
@@ -2369,20 +2379,20 @@ enum CostUsageScanner {
             context.resources.fileIndex.rememberMetadata(
                 metadata, sessionId: cachedSessionId, timestamp: cached.codexRolloutTimestamp)
             Self.dropCachedCodexFile(path: metadata.path, cached: cached, cache: &cache)
-            return
+            return false
         }
         if cached == nil, let rollout = context.resources.fileIndex.cachedRolloutIdentity(for: metadata),
            state.seenSessionIds.contains(rollout)
         {
-            return
+            return false
         }
 
         let input = CodexFileScanInput(fileURL: fileURL, metadata: metadata, cached: cached)
         if Self.keepCachedCodexFileIfFresh(input: input, context: context, cache: &cache, state: &state) {
-            return
+            return false
         }
         if try Self.appendCodexFileIncrementIfPossible(input: input, context: context, cache: &cache, state: &state) {
-            return
+            return true
         }
         do {
             try Self.rescanCodexFile(input: input, context: context, cache: &cache, state: &state)
@@ -2394,6 +2404,7 @@ enum CostUsageScanner {
                 "Codex cost usage could not read a compressed session file",
                 metadata: ["path": metadata.path, "error": error.localizedDescription])
         }
+        return true
     }
 
     private static func makeCodexRefreshPlan(
@@ -2401,7 +2412,8 @@ enum CostUsageScanner {
         range: CostUsageDayRange,
         now: Date,
         nowMs: Int64,
-        options: Options) -> CodexRefreshPlan
+        options: Options,
+        resuming: Bool) -> CodexRefreshPlan
     {
         let refreshMs = Int64(max(0, options.refreshMinIntervalSeconds) * 1000)
         let roots = self.codexSessionsRoots(options: options)
@@ -2410,17 +2422,16 @@ enum CostUsageScanner {
         let windowExpanded = Self.requestedWindowExpandsCache(range: range, cache: cache)
         let needsCostCacheMigration = cache.files.values.contains { Self.needsCodexCostCache($0, range: range) }
         let modelsDevLoad = ModelsDevCache.load(now: now, cacheRoot: options.cacheRoot)
-        let modelsDevCatalog = modelsDevLoad.artifact?.catalog
-        let codexPricingKey = Self.codexPricingKey(modelsDevArtifact: modelsDevLoad.artifact)
-        let overflowDatabase = Self.codexOverflowConfiguration(options: options)?.homeURL
-            .appendingPathComponent("logs_2.sqlite")
-        let priorityDatabases = [options.codexTraceDatabaseURL ?? Self.defaultCodexPriorityDatabaseURL()]
-            + (overflowDatabase.map { [$0] } ?? [])
+        // Use one catalog snapshot throughout the scan, including a scan started without a catalog.
+        let modelsDevCatalog = modelsDevLoad.artifact?.catalog ?? ModelsDevCatalog(providers: [:])
+        let changedPriceModels = Set((cache.codexCatalogPriceKeys ?? [:]).compactMap { model, oldKey in
+            Self.codexCatalogPriceKey(model, catalog: modelsDevCatalog) != oldKey ? model : nil
+        })
+        let priorityDatabases = Self.codexPriorityDatabases(options: options)
         let metadataKeys = priorityDatabases.map { Self.codexPriorityMetadataKey(databaseURL: $0) }
         let hasPriorityMetadata = metadataKeys.contains { $0.hasPrefix("sqlite:") }
         let codexPriorityMetadataKey = (metadataKeys.filter { $0.hasPrefix("sqlite:") }
             + metadataKeys.filter { !$0.hasPrefix("sqlite:") }).joined(separator: "|")
-        let pricingChanged = cache.codexPricingKey != nil && cache.codexPricingKey != codexPricingKey
         let priorityMetadataChanged = Self.codexPriorityMetadataChanged(
             old: cache.codexPriorityMetadataKey,
             new: codexPriorityMetadataKey)
@@ -2429,12 +2440,12 @@ enum CostUsageScanner {
                 sinceKey: range.scanSinceKey,
                 untilKey: range.scanUntilKey)
         }
-        let shouldInspectPriorityTurns = options.forceRescan
+        let shouldInspectPriorityTurns = options.forceRescan || resuming
             || windowExpanded
             || rootsChanged
             || needsCostCacheMigration
             || needsTurnIDCacheMigration
-            || pricingChanged
+            || !changedPriceModels.isEmpty
             || priorityMetadataChanged
             || refreshMs == 0
             || cache.lastScanUnixMs == 0
@@ -2467,7 +2478,7 @@ enum CostUsageScanner {
             || rootsChanged
             || needsCostCacheMigration
             || needsTurnIDCacheMigration
-            || pricingChanged
+            || !changedPriceModels.isEmpty
             || priorityMetadataChanged
             || priorityTurnsChanged
             || refreshMs == 0
@@ -2482,13 +2493,12 @@ enum CostUsageScanner {
             windowExpanded: windowExpanded,
             needsCostCacheMigration: needsCostCacheMigration,
             modelsDevCatalog: modelsDevCatalog,
-            codexPricingKey: codexPricingKey,
             codexPriorityMetadataKey: codexPriorityMetadataKey,
             hasPriorityMetadata: hasPriorityMetadata,
             priorityTurns: priorityTurns,
             priorityTurnKeys: priorityTurnKeys,
             priorityTurnIDsByDay: priorityTurnIDsByDay,
-            pricingChanged: pricingChanged,
+            changedPriceModels: changedPriceModels,
             priorityMetadataChanged: priorityMetadataChanged,
             priorityTurnsChanged: priorityTurnsChanged,
             needsTurnIDCacheMigration: needsTurnIDCacheMigration,
@@ -2503,18 +2513,38 @@ enum CostUsageScanner {
         options: Options,
         checkCancellation: CancellationCheck?) throws -> CostUsageDailyReport
     {
-        var cache = CostUsageCacheIO.load(provider: .codex, cacheRoot: options.cacheRoot)
+        var (cache, resuming) = options.forceRescan ? (CostUsageCache(), false) : CostUsageCacheIO.loadForScan(
+            provider: .codex, cacheRoot: options.cacheRoot)
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
-        let plan = Self.makeCodexRefreshPlan(cache: cache, range: range, now: now, nowMs: nowMs, options: options)
+        let plan = Self.makeCodexRefreshPlan(
+            cache: cache, range: range, now: now, nowMs: nowMs, options: options, resuming: resuming)
 
-        if plan.shouldRefresh {
+        if plan.shouldRefresh || resuming {
             try checkCancellation?()
-            if options.forceRescan {
-                cache = CostUsageCache()
-            }
-            if plan.pricingChanged || plan.priorityMetadataChanged {
-                for path in cache.files.keys {
+            let previousCheckpoint = cache.codexCheckpoint
+            let canReusePriorityWork = previousCheckpoint?.since == range.scanSinceKey
+                && previousCheckpoint?.until == range.scanUntilKey
+                && previousCheckpoint?.prioritySource == plan.codexPriorityMetadataKey
+                && previousCheckpoint?.priorityTurns == plan.priorityTurnKeys
+            var checkpoint = CodexCheckpoint(
+                since: range.scanSinceKey, until: range.scanUntilKey,
+                prioritySource: plan.codexPriorityMetadataKey, priorityTurns: plan.priorityTurnKeys,
+                visited: canReusePriorityWork ? previousCheckpoint?.visited ?? [] : [],
+                lostDaysOutsideScanWindow: previousCheckpoint?.lostDaysOutsideScanWindow ?? false)
+            cache.codexCheckpoint = nil
+            if plan.priorityMetadataChanged {
+                for path in cache.files.keys where !checkpoint.visited.contains(path) {
                     cache.files[path]?.codexScanWindow = nil
+                }
+            }
+            if !plan.changedPriceModels.isEmpty {
+                for path in cache.files.keys {
+                    try checkCancellation?()
+                    guard var usage = cache.files[path], let batches = usage.codexPricingBatches,
+                          batches.contains(where: { !$0.models.isDisjoint(with: plan.changedPriceModels) })
+                    else { continue }
+                    Self.repriceCodexFile(&usage, batches: batches, catalog: plan.modelsDevCatalog)
+                    cache.files[path] = usage
                 }
             }
 
@@ -2569,7 +2599,8 @@ enum CostUsageScanner {
             }
 
             let filePathsInScan = Set(files.map(\.path))
-            var scanState = CodexScanState()
+            var scanState = CodexScanState(lostDaysOutsideScanWindow: checkpoint.lostDaysOutsideScanWindow)
+            var progress = CostUsageCheckpointProgress()
             let fileIndex = CodexSessionFileIndex(
                 files: files,
                 roots: plan.roots,
@@ -2578,7 +2609,7 @@ enum CostUsageScanner {
                     cache: cache,
                     roots: plan.roots,
                     knownExistingPaths: filePathsInScan),
-                savedMetadata: plan.rootsChanged ? [:] : cache.codexSessionIndex ?? [:],
+                savedMetadata: plan.rootsChanged && !resuming ? [:] : cache.codexSessionIndex ?? [:],
                 checkCancellation: checkCancellation)
             let inheritedResolver = CodexInheritedTotalsResolver(
                 fileIndex: fileIndex,
@@ -2591,23 +2622,45 @@ enum CostUsageScanner {
                 priorityTurns: plan.priorityTurns)
             for fileURL in files {
                 try checkCancellation?()
-                let expandsFileWindow = plan.windowExpanded &&
+                let path = fileURL.path
+                let reusePriorityWork = checkpoint.visited.contains(path)
+                let expandsFileWindow = (plan.windowExpanded || resuming) &&
                     cache.files[fileURL.path]?.codexScanWindow?.covers(range) != true
-                try Self.scanCodexFile(
-                    fileURL: fileURL,
-                    context: CodexFileScanContext(
-                        range: range,
-                        forceFullScan: options
-                            .forceRescan || expandsFileWindow || plan.pricingChanged || plan.priorityMetadataChanged,
-                        dropDeferredCodexRows: options.forceRescan || plan.pricingChanged || plan
-                            .priorityMetadataChanged
-                            || plan.needsTurnIDCacheMigration,
-                        requiresTurnIDCache: plan.needsTurnIDCacheMigration,
-                        changedPriorityTurnIDs: plan.changedPriorityTurnIDs,
-                        resources: resources,
-                        checkCancellation: checkCancellation),
-                    cache: &cache,
-                    state: &scanState)
+                let cached = cache.files[path]
+                let needsPricingInputs = cached != nil && cached?.codexPricingBatches == nil
+                if needsPricingInputs, cached?.days.keys.contains(where: {
+                    $0 < range.scanSinceKey || $0 > range.scanUntilKey
+                }) == true {
+                    // Cached totals from older builds cannot be repriced outside the days we read here.
+                    scanState.lostDaysOutsideScanWindow = true
+                }
+                let context = CodexFileScanContext(
+                    range: range,
+                    forceFullScan: options.forceRescan || expandsFileWindow || needsPricingInputs
+                        || (plan.priorityMetadataChanged && !reusePriorityWork),
+                    dropDeferredCodexRows: options.forceRescan || needsPricingInputs
+                        || plan.priorityMetadataChanged || plan.needsTurnIDCacheMigration,
+                    requiresTurnIDCache: plan.needsTurnIDCacheMigration && !reusePriorityWork,
+                    changedPriorityTurnIDs: reusePriorityWork ? [] : plan.changedPriorityTurnIDs,
+                    resources: resources,
+                    checkCancellation: checkCancellation)
+                let readFile = try autoreleasepool {
+                    try Self.scanCodexFile(fileURL: fileURL, context: context, cache: &cache, state: &scanState)
+                }
+                if readFile, plan.priorityMetadataChanged || !plan.changedPriorityTurnIDs.isEmpty
+                    || plan.needsTurnIDCacheMigration
+                {
+                    checkpoint.visited.insert(path)
+                }
+                if !options.forceRescan, progress.shouldSave(readFile: readFile) {
+                    checkpoint.lostDaysOutsideScanWindow = scanState.lostDaysOutsideScanWindow
+                    cache.codexCheckpoint = checkpoint
+                    cache.codexSessionIndex = fileIndex.savedMetadata
+                    cache.codexCatalogPriceKeys = Self.codexCatalogPriceKeys(cache: cache, catalog: plan.modelsDevCatalog)
+                    CostUsageCacheIO.save(
+                        provider: .codex, cache: cache, cacheRoot: options.cacheRoot, checkpoint: true)
+                    cache.codexCheckpoint = nil
+                }
             }
             try checkCancellation?()
 
@@ -2639,8 +2692,8 @@ enum CostUsageScanner {
                 }
             }
 
-            let shouldRetainWiderWindow = !options.forceRescan && !plan.pricingChanged && !plan
-                .priorityMetadataChanged && !plan.needsTurnIDCacheMigration && !scanState.lostDaysOutsideScanWindow
+            let shouldRetainWiderWindow = !options.forceRescan && !plan.priorityMetadataChanged
+                && !plan.needsTurnIDCacheMigration && !scanState.lostDaysOutsideScanWindow
             let retainedSinceKey = shouldRetainWiderWindow
                 ? [cachedSinceKey, range.scanSinceKey].compactMap(\.self).min() ?? range.scanSinceKey
                 : range.scanSinceKey
@@ -2658,7 +2711,7 @@ enum CostUsageScanner {
             cache.roots = plan.rootsFingerprint
             cache.scanSinceKey = retainedSinceKey
             cache.scanUntilKey = retainedUntilKey
-            cache.codexPricingKey = plan.codexPricingKey
+            cache.codexCatalogPriceKeys = Self.codexCatalogPriceKeys(cache: cache, catalog: plan.modelsDevCatalog)
             cache.codexPriorityMetadataKey = plan.codexPriorityMetadataKey
             cache.codexSessionIndex = fileIndex.savedMetadata.isEmpty ? nil : fileIndex.savedMetadata.filter {
                 FileManager.default.fileExists(atPath: $0.key)

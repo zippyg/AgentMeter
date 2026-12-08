@@ -11,6 +11,7 @@ enum CostUsageCacheIO {
         "codex:cu:p729401cc9d1a6c56",
         "codex:cu:p234e51301e09ffc7",
         "codex:cu:p002eecef69a30763",
+        "codex:cu:pe124366aba063e28",
     ]
 
     private static func artifactVersion(for provider: UsageProvider) -> Int {
@@ -105,14 +106,45 @@ enum CostUsageCacheIO {
         return decoded
     }
 
+    static func checkpointURL(for completed: URL) -> URL {
+        completed.deletingPathExtension().appendingPathExtension("checkpoint.\(completed.pathExtension)")
+    }
+
+    static func loadForScan(provider: UsageProvider, cacheRoot: URL?) -> (CostUsageCache, Bool) {
+        if let interrupted = self.loadCheckpoint(provider: provider, cacheRoot: cacheRoot) {
+            return (interrupted, true)
+        }
+        return (self.load(provider: provider, cacheRoot: cacheRoot, persistMigration: false), false)
+    }
+
+    private static func loadCheckpoint(provider: UsageProvider, cacheRoot: URL?) -> CostUsageCache? {
+        let completed = self.cacheFileURL(provider: provider, cacheRoot: cacheRoot)
+        let checkpoint = self.checkpointURL(for: completed)
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
+        guard let modified = (try? checkpoint.resourceValues(forKeys: keys))?.contentModificationDate else {
+            return nil
+        }
+        if let completedAt = (try? completed.resourceValues(forKeys: keys))?.contentModificationDate,
+           completedAt >= modified
+        {
+            return nil
+        }
+        return self.loadCache(
+            at: checkpoint, expectedProducerKey: self.currentProducerKey(provider: provider),
+            compatibleProducerKeys: [])
+    }
+
     static func save(
         provider: UsageProvider,
         cache: CostUsageCache,
         cacheRoot: URL? = nil,
-        producerKey: String? = nil)
+        producerKey: String? = nil,
+        checkpoint: Bool = false)
     {
         defer { CostUsageScanExecutor.releaseFreeMallocPages() }
-        let url = self.cacheFileURL(provider: provider, cacheRoot: cacheRoot)
+        let completed = self.cacheFileURL(provider: provider, cacheRoot: cacheRoot)
+        let checkpointURL = self.checkpointURL(for: completed)
+        let url = checkpoint ? checkpointURL : completed
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let cutoff = Date().addingTimeInterval(-3600)
@@ -137,6 +169,7 @@ enum CostUsageCacheIO {
             try self.write(cache, to: tmp, compressed: url.pathExtension == "lzfse")
             // Both paths are in the same directory. Rename replaces the cache atomically.
             guard rename(tmp.path, url.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            if !checkpoint { try? FileManager.default.removeItem(at: checkpointURL) }
         } catch {
             try? FileManager.default.removeItem(at: tmp)
             CostUsageScanner.log.warning(
@@ -403,17 +436,33 @@ enum CostUsageCacheIO {
     }
 }
 
+struct CostUsageCheckpointProgress {
+    private var lastSave = ContinuousClock.now
+    private var files = 0
+
+    mutating func shouldSave(readFile: Bool) -> Bool {
+        if readFile { self.files += 1 }
+        guard self.files > 0, self.files >= 250 || ContinuousClock.now - self.lastSave >= .seconds(60) else {
+            return false
+        }
+        self.files = 0
+        self.lastSave = ContinuousClock.now
+        return true
+    }
+}
+
 struct CostUsageCache: Codable {
     var version: Int = 1
     var producerKey: String?
     var lastScanUnixMs: Int64 = 0
     var scanSinceKey: String?
     var scanUntilKey: String?
-    var codexPricingKey: String?
+    var codexCatalogPriceKeys: [String: String]?
     var codexPriorityMetadataKey: String?
     var codexPriorityTurnKeys: [String: String]?
     var codexPriorityTurnIDsByDay: [String: [String]]?
     var codexSessionIndex: [String: CostUsageScanner.CodexSessionIndexEntry]?
+    var codexCheckpoint: CostUsageScanner.CodexCheckpoint?
 
     /// filePath -> file usage
     var files: [String: CostUsageFileUsage] = [:]
@@ -441,7 +490,7 @@ struct CostUsageFileUsage: Codable {
     var lastCodexTurnID: String?
     var sessionId: String?
     var codexRolloutTimestamp: String?
-    var codexScanWindow: CostUsageScanner.CodexScanWindow?
+    var codexScanWindow: CostUsageScanner.FileScanWindow?
     var forkedFromId: String?
     var codexCostNanos: [String: [String: Int64]]?
     var codexPrioritySurchargeNanos: [String: [String: Int64]]?
@@ -451,7 +500,9 @@ struct CostUsageFileUsage: Codable {
     var codexPriorityTokens: [String: [String: Int]]?
     var codexTurnIDs: [String]?
     var codexRows: [CostUsageScanner.CodexUsageRow]?
+    var codexPricingBatches: [CostUsageScanner.CodexPricingBatch]?
     var claudeRows: CostUsageScanner.ClaudeStoredRows?
+    var claudeScanWindow: CostUsageScanner.FileScanWindow?
 }
 
 struct CostUsageCodexTotals: Codable {

@@ -609,7 +609,7 @@ extension CostUsageScanner {
 
     // MARK: - File scan orchestration
 
-    struct CodexFileMetadata {
+    struct CodexFileMetadata: Equatable {
         let path: String
         let mtimeUnixMs: Int64
         let size: Int64
@@ -811,9 +811,18 @@ extension CostUsageScanner {
                 splitMaps.priorityTokens),
             codexTurnIDs: Self.mergeCodexTurnIDs(migratedCached.codexTurnIDs, rows: delta.rows),
             codexRows: migratedCached.codexRows)
+        if var batches = migratedCached.codexPricingBatches {
+            if !delta.rows.isEmpty {
+                batches.append(CodexPricingBatch(rows: delta.rows, priorityTurns: context.resources.priorityTurns))
+            }
+            cache.files[input.metadata.path]?.codexPricingBatches = batches
+        }
         cache.files[input.metadata.path]?.fileIdentity = input.metadata.fileId
         cache.files[input.metadata.path]?.checkpointFingerprint = CostUsageJsonl.checkpointFingerprint(
             fileURL: input.fileURL, offset: delta.parsedBytes)
+        if let oldWindow = migratedCached.codexScanWindow, let deltaWindow = delta.scanWindow {
+            cache.files[input.metadata.path]?.codexScanWindow = oldWindow.appending(deltaWindow)
+        }
         Self.rememberScannedCodexFile(
             fileURL: input.fileURL,
             metadata: input.metadata,
@@ -872,6 +881,20 @@ extension CostUsageScanner {
                 input.metadata, sessionId: sessionId, timestamp: rolloutTimestamp)
             cache.files.removeValue(forKey: input.metadata.path)
             return
+        }
+        var pricingBatches: [CodexPricingBatch]? = []
+        if !usageDays.isEmpty {
+            pricingBatches = migratedCached?.codexPricingBatches?.compactMap { batch in
+                var outside = batch
+                outside.days = batch.days.filter {
+                    !CostUsageDayRange.isInRange(
+                        dayKey: $0.key, since: context.range.scanSinceKey, until: context.range.scanUntilKey)
+                }
+                return outside.days.isEmpty ? nil : outside
+            }
+        }
+        if !parsed.rows.isEmpty {
+            pricingBatches?.append(CodexPricingBatch(rows: parsed.rows, priorityTurns: context.resources.priorityTurns))
         }
         Self.mergeFileDays(existing: &usageDays, delta: parsed.days)
         let splitMaps = Self.codexModeSplitMaps(
@@ -942,6 +965,7 @@ extension CostUsageScanner {
         cache.files[input.metadata.path]?.checkpointFingerprint = CostUsageJsonl.checkpointFingerprint(
             fileURL: input.fileURL, offset: parsed.parsedBytes)
         cache.files[input.metadata.path]?.codexScanWindow = parsed.scanWindow
+        cache.files[input.metadata.path]?.codexPricingBatches = pricingBatches
         Self.applyFileDays(cache: &cache, fileDays: cache.files[input.metadata.path]?.days ?? [:], sign: 1)
         Self.rememberScannedCodexFile(
             fileURL: input.fileURL,

@@ -49,18 +49,6 @@ private actor TokenRefreshGate {
     }
 }
 
-private actor CompletionFlag {
-    private var completed = false
-
-    func markCompleted() {
-        self.completed = true
-    }
-
-    func isCompleted() -> Bool {
-        self.completed
-    }
-}
-
 private actor TokenRefreshRecorder {
     private(set) var calls: [(provider: UsageProvider, force: Bool)] = []
 
@@ -73,79 +61,62 @@ private actor TokenRefreshRecorder {
 @Suite(.serialized)
 struct UsageStoreManualTokenRefreshTests {
     @Test
-    func `manual refresh waits for token-cost refresh before completing`() async {
+    func `manual seat refresh completes while a new cost scan is running`() async throws {
         let store = Self.makeStore()
         let gate = TokenRefreshGate()
-        let completion = CompletionFlag()
-        store._test_providerRefreshOverride = { _ in }
+        var refreshedSeat = false
+        store._test_providerRefreshOverride = { _ in
+            refreshedSeat = ManualUsageRefreshContext.active
+        }
         store._test_tokenUsageRefreshOverride = { provider, force in
             await gate.start(provider: provider, force: force)
             await gate.waitForRelease()
             await gate.finish()
         }
 
-        let task = Task { @MainActor in
-            await store.refresh(forceTokenUsage: true)
-            await completion.markCompleted()
-        }
-
+        await store.withManualUsageRefresh { await store.refresh(forceTokenUsage: true) }
+        let costTask = try #require(store.tokenRefreshSequenceTask)
         await gate.waitForStart()
-        #expect(await completion.isCompleted() == false)
+        #expect(refreshedSeat)
+        #expect(!store.isManualUsageRefreshInProgress)
         #expect(await gate.hasFinished() == false)
-
         await gate.release()
-        await task.value
-
-        #expect(await completion.isCompleted())
-        #expect(await gate.hasFinished())
+        await costTask.value
         #expect(await gate.calls.map(\.provider) == [.codex])
         #expect(await gate.calls.map(\.force) == [true])
     }
 
     @Test
-    func `manual refresh drains scheduled token-cost refresh before forced pass`() async {
+    func `manual seat refresh leaves the current cost scan running`() async throws {
         let store = Self.makeStore()
-        let scheduledGate = TokenRefreshGate()
-        let forcedGate = TokenRefreshGate()
+        let gate = TokenRefreshGate()
+        var manualSeatReadings = 0
         let recorder = TokenRefreshRecorder()
-        let completion = CompletionFlag()
-        store._test_providerRefreshOverride = { _ in }
+        store._test_providerRefreshOverride = { _ in
+            if ManualUsageRefreshContext.active { manualSeatReadings += 1 }
+        }
         store._test_tokenUsageRefreshOverride = { provider, force in
             await recorder.record(provider: provider, force: force)
-            if force {
-                await forcedGate.start(provider: provider, force: force)
-                await forcedGate.waitForRelease()
-                await forcedGate.finish()
-            } else {
-                await scheduledGate.start(provider: provider, force: force)
-                await scheduledGate.waitForRelease()
-                await scheduledGate.finish()
-            }
+            guard !force else { return }
+            await gate.start(provider: provider, force: force)
+            await gate.waitForRelease()
+            await gate.finish()
         }
 
-        await store.refresh(forceTokenUsage: false)
-        await scheduledGate.waitForStart()
+        await store.refresh()
+        let costTask = try #require(store.tokenRefreshSequenceTask)
+        await gate.waitForStart()
+        await store.withManualUsageRefresh { await store.refresh(forceTokenUsage: true) }
 
-        let task = Task { @MainActor in
-            await store.refresh(forceTokenUsage: true)
-            await completion.markCompleted()
-        }
-
-        try? await Task.sleep(for: .milliseconds(50))
-        #expect(await completion.isCompleted() == false)
-
-        await scheduledGate.release()
-        await forcedGate.waitForStart()
-        #expect(await completion.isCompleted() == false)
-
-        await forcedGate.release()
-        await task.value
-
-        #expect(await completion.isCompleted())
-        #expect(await scheduledGate.hasFinished())
-        #expect(await forcedGate.hasFinished())
-        #expect(await recorder.calls.map(\.provider) == [.codex, .codex])
-        #expect(await recorder.calls.map(\.force) == [false, true])
+        #expect(manualSeatReadings == 1)
+        #expect(!store.isManualUsageRefreshInProgress)
+        #expect(!costTask.isCancelled)
+        #expect(await gate.hasFinished() == false)
+        await gate.release()
+        await costTask.value
+        #expect(await gate.hasFinished())
+        #expect(await recorder.calls.map(\.provider) == [.codex])
+        #expect(await recorder.calls.map(\.force) == [false])
     }
 
     @Test
@@ -185,6 +156,7 @@ struct UsageStoreManualTokenRefreshTests {
             await recorder.record(provider: provider, force: force)
         }
         await store.refresh(forceTokenUsage: true)
+        await store.tokenRefreshSequenceTask?.value
         #expect(await recorder.calls.isEmpty)
         #expect(store.overviewTokenSnapshots.isEmpty)
     }

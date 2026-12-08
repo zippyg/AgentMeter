@@ -563,6 +563,44 @@ struct CostUsageScannerTests {
         }
     }
 
+    @Test(.enabled(if: CostUsageLogFile.systemZstdPath != nil), arguments: [false, true])
+    func unchangedCompressedLogsAreNotReadAtRollover(withRelatedSessions: Bool) throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 10, day: 15)
+        let previousDay = try #require(Calendar.current.date(byAdding: .day, value: -1, to: day))
+        let nextDay = try #require(Calendar.current.date(byAdding: .day, value: 1, to: day))
+        let parent = "rollover-parent"
+        var sessions = [try Self.codexTokenLines([100], session: parent)]
+        if withRelatedSessions {
+            var fork = try Self.codexTokenLines([120], session: "rollover-fork")
+            fork[0] = #"{"type":"session_meta","payload":{"id":"rollover-fork","forked_from_id":"rollover-parent","timestamp":"2026-10-15T12:00:03Z"}}"#
+            var child = try Self.codexTokenLines([30], session: "rollover-child")
+            child[0] = #"{"type":"session_meta","payload":{"id":"rollover-child","session_id":"rollover-parent","parent_thread_id":"rollover-parent"}}"#
+            sessions += [fork, child]
+        }
+        for (index, lines) in sessions.enumerated() {
+            let file = try env.writeCodexSessionFile(day: day, filename: "\(index).jsonl.zst", contents: "")
+            try Self.zstd(Data((lines.joined(separator: "\n") + "\n").utf8)).write(to: file)
+        }
+
+        var options = CostUsageScanner.Options(
+            codexSessionsRoot: env.codexSessionsRoot, cacheRoot: env.cacheRoot,
+            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        options.refreshMinIntervalSeconds = 0
+        let first = CostUsageScanner.loadDailyReport(
+            provider: .codex, since: previousDay, until: day, now: day, options: options)
+        #expect(first.summary?.totalTokens == (withRelatedSessions ? 150 : 100))
+        let io = TranscriptReadCounter()
+        let rollover = CostUsageLogFile.$observeRead.withValue(io.record) {
+            CostUsageScanner.loadDailyReport(
+                provider: .codex, since: day, until: nextDay, now: nextDay, options: options)
+        }
+        #expect(rollover.data == first.data)
+        #expect(io.bytes == 0)
+        #expect(io.launches == 0)
+    }
+
     private static func makeZstdLaunchCounter(in root: URL) throws -> (URL, URL) {
         let executable = root.appendingPathComponent("counting-zstd")
         let launches = root.appendingPathComponent("counting-zstd.calls")

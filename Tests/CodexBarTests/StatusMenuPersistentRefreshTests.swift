@@ -539,35 +539,42 @@ struct StatusMenuPersistentRefreshTests {
     }
 
     @Test
-    func `slow background sweep leaves the popover refresh icon idle`() async {
+    func `manual refresh can start during a periodic sweep`() async throws {
         let settings = self.makeSettings()
         settings.refreshFrequency = .manual
         settings.statusChecksEnabled = false
         let controller = self.makeController(settings: settings)
-        let started = ManualRefreshGate()
-        let finish = ManualRefreshGate()
-        guard let provider = controller.store.enabledProvidersForBackgroundWork().first else {
-            Issue.record("Expected a provider in the background sweep")
-            return
-        }
+        let backgroundStarted = ManualRefreshGate()
+        let manualStarted = ManualRefreshGate()
+        let finishManual = ManualRefreshGate()
+        let provider = try #require(controller.store.enabledProvidersForBackgroundWork().first)
         controller.store._test_providerRefreshOverride = {
             guard $0 == provider else { return }
-            started.resume()
-            await finish.wait()
+            if ManualUsageRefreshContext.active {
+                manualStarted.resume()
+                await finishManual.wait()
+            } else {
+                backgroundStarted.resume()
+                try? await Task.sleep(for: .seconds(60))
+            }
         }
-        let task = Task { await controller.store.refresh() }
-        await started.wait()
-
-        #expect(controller.store.refreshingProviders.contains(provider))
+        let background = Task { await controller.store.refresh() }
+        defer { background.cancel() }
+        await backgroundStarted.wait()
         #expect(controller.store.isRefreshing)
         controller.refreshUsagePoolPresentation()
         #expect(!controller.usagePoolPresentation.refreshing)
-        #expect(controller.usagePoolPresentation.refreshDisabled)
+        #expect(!controller.usagePoolPresentation.refreshDisabled)
 
-        task.cancel()
-        finish.resume()
-        await task.value
-        controller.syncRefreshControls()
+        controller.refreshNow()
+        let manual = try #require(controller.manualRefreshTask)
+        #expect(controller.usagePoolPresentation.refreshing)
+        await manualStarted.wait()
+        #expect(controller.store.isManualUsageRefreshInProgress)
+        finishManual.resume()
+        await manual.value
+        await background.value
+
         #expect(!controller.usagePoolPresentation.refreshing)
         #expect(!controller.usagePoolPresentation.refreshDisabled)
     }

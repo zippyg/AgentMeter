@@ -17,8 +17,8 @@ package enum CostUsageJsonl {
     /// truncate-and-regrow rewrites without reading the prefix on every append.
     static func checkpointFingerprint(fileURL: URL, offset: Int64) -> UInt64? {
         guard offset > 0, !CostUsageLogFile.isCompressed(fileURL),
-              let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
-        defer { try? handle.close() }
+              let handle = try? CostUsageLogFile.Reader(url: fileURL) else { return nil }
+        defer { handle.close() }
         do {
             let tailSize = Int(min(256, offset))
             let headSize = Int(min(64, offset - Int64(tailSize)))

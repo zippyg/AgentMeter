@@ -162,7 +162,7 @@ struct CostUsageScannerBreakdownTests {
         #expect(first.data[0].totalTokens == 110)
         #expect((first.data[0].costUSD ?? 0) > 0)
         let firstCache = CostUsageCacheIO.load(provider: .codex, cacheRoot: env.cacheRoot)
-        #expect(firstCache.codexPricingKey?.hasPrefix("builtin-") == true)
+        #expect(firstCache.codexCatalogPriceKeys?["gpt-5.2-codex"] == "builtin")
 
         let secondTokenCount: [String: Any] = [
             "type": "event_msg",
@@ -334,18 +334,30 @@ struct CostUsageScannerBreakdownTests {
         #expect(samePricing.summary?.totalCostUSD == oldDailyCost)
         #expect(samePricingCache.scanSinceKey == "2026-05-04")
 
+        var unrelated = try Self.modelsDevCatalog(model: model, input: 1, output: 2, cacheRead: 0.5)
+        let other = try Self.modelsDevCatalog(model: "unused-model", input: 5, output: 7, cacheRead: 0.7)
+        unrelated.providers["openai"]?.models["unused-model"] = other.providers["openai"]?.models["unused-model"]
+        ModelsDevCache.save(catalog: unrelated, fetchedAt: day, cacheRoot: env.cacheRoot)
+        let unchangedIO = TranscriptReadCounter()
+        let unchanged = CostUsageLogFile.$observeRead.withValue(unchangedIO.record) {
+            CostUsageScanner.loadDailyReport(
+                provider: .codex, since: olderDay, until: day, now: day.addingTimeInterval(2), options: options)
+        }
+        #expect(unchangedIO.bytes == 0)
+        #expect(unchanged.summary == first.summary)
+
         try ModelsDevCache.save(
             catalog: Self.modelsDevCatalog(model: model, input: 10, output: 20, cacheRead: 5),
             fetchedAt: Date(timeIntervalSince1970: 2),
             cacheRoot: env.cacheRoot)
 
         options.refreshMinIntervalSeconds = 60
-        let narrowRepriced = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day.addingTimeInterval(2),
-            options: options)
+        let changedIO = TranscriptReadCounter()
+        let narrowRepriced = CostUsageLogFile.$observeRead.withValue(changedIO.record) {
+            CostUsageScanner.loadDailyReport(
+                provider: .codex, since: day, until: day, now: day.addingTimeInterval(3), options: options)
+        }
+        #expect(changedIO.bytes == 0)
         let newDailyCost = (80.0 * 10.0 / 1_000_000.0)
             + (20.0 * 5.0 / 1_000_000.0)
             + (10.0 * 20.0 / 1_000_000.0)

@@ -676,7 +676,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
     }
 
     var isRefreshControlDisabled: Bool {
-        self.hasPreparedForAppShutdown || self.isRefreshControlInProgress || self.store.isRefreshing
+        self.hasPreparedForAppShutdown || self.isRefreshControlInProgress
     }
 
     func syncRefreshControls() {

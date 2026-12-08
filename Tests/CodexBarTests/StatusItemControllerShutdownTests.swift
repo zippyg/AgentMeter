@@ -90,7 +90,7 @@ struct StatusItemControllerShutdownTests {
         #expect(controller.menuContentVersion == baseline + 1)
         #expect(controller.usagePoolPresentation.model.now == poolTime)
         #expect(!controller.usagePoolPresentation.refreshing)
-        #expect(controller.usagePoolPresentation.refreshDisabled)
+        #expect(!controller.usagePoolPresentation.refreshDisabled)
     }
 
     @Test
@@ -118,7 +118,7 @@ struct StatusItemControllerShutdownTests {
         #expect(controller.storeMenuChangeTask == nil)
         #expect(controller.menuContentVersion > baseline)
         #expect(!controller.usagePoolPresentation.refreshing)
-        #expect(controller.usagePoolPresentation.refreshDisabled)
+        #expect(!controller.usagePoolPresentation.refreshDisabled)
     }
 
     @Test

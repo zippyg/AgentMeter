@@ -51,13 +51,24 @@ enum CostUsageLogFile {
             metadata: ["skipped": "\(count)", "reason": ReadError.zstdUnavailable.errorDescription ?? ""])
     }
 
+    enum ReadEvent {
+        case zstdLaunch
+        case bytes(Int)
+    }
+
+    @TaskLocal static var observeRead: (@Sendable (ReadEvent) -> Void)?
+
     /// Reads a session log's decompressed bytes in order. Seeking forward discards bytes.
     final class Reader {
         private let handle: FileHandle
         private let process: Process?
+        private let observeRead: (@Sendable (ReadEvent) -> Void)?
 
         init(url: URL) throws {
-            guard CostUsageLogFile.isCompressed(url) else {
+            let compressed = CostUsageLogFile.isCompressed(url)
+            self.observeRead = compressed || url.pathExtension.lowercased() == "jsonl"
+                ? CostUsageLogFile.observeRead : nil
+            guard compressed else {
                 self.handle = try FileHandle(forReadingFrom: url)
                 self.process = nil
                 return
@@ -72,6 +83,7 @@ enum CostUsageLogFile {
             process.standardInput = FileHandle.nullDevice
             do {
                 try process.run()
+                self.observeRead?(.zstdLaunch)
             } catch {
                 throw ReadError.zstdUnavailable
             }
@@ -81,6 +93,7 @@ enum CostUsageLogFile {
 
         func read(upToCount count: Int) throws -> Data? {
             let data = try self.handle.read(upToCount: count)
+            if let data { self.observeRead?(.bytes(data.count)) }
             if data?.isEmpty ?? true, let process = self.process {
                 process.waitUntilExit()
                 guard process.terminationStatus == 0 else {
