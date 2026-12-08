@@ -389,7 +389,7 @@ extension CostUsageScanner {
         return nil
     }
 
-    private static func mergeClaudeRows(existing: [ClaudeUsageRow], delta: [ClaudeUsageRow]) -> [ClaudeUsageRow] {
+    private static func mergeClaudeRows(existing: ClaudeStoredRows, delta: [ClaudeUsageRow]) -> [ClaudeUsageRow] {
         var keyedRows: [ClaudeRowKey: ClaudeUsageRow] = [:]
         var unkeyedRows: [ClaudeUsageRow] = []
 
@@ -429,14 +429,16 @@ extension CostUsageScanner {
         // Only request-less rows need aliases. Most current logs always include request IDs.
         var unresolved: Set<ClaudeRowKey> = []
         for file in cache.files.values {
-            for row in file.claudeRows ?? [] where row.requestId == nil {
+            guard let rows = file.claudeRows else { continue }
+            for row in rows where row.requestId == nil {
                 if let key = Self.claudeCanonicalRowKey(row) { unresolved.insert(key) }
             }
         }
         var sessionRequests: [ClaudeRowKey: ClaudeRowKey] = [:]
         if !unresolved.isEmpty {
             for file in cache.files.values {
-                for row in file.claudeRows ?? [] {
+                guard let rows = file.claudeRows else { continue }
+                for row in rows {
                     guard row.requestId != nil, let sessionID = row.sessionId, let messageID = row.messageId
                     else { continue }
                     let sessionKey = ClaudeRowKey.session(session: sessionID, message: messageID)
@@ -501,7 +503,7 @@ extension CostUsageScanner {
             size: size,
             days: [:],
             parsedBytes: parsedBytes,
-            claudeRows: rows)
+            claudeRows: ClaudeStoredRows(rows))
         usage.finalClaudeAccount = finalAccount
         usage.checkpointFingerprint = checkpointFingerprint
         usage.fileIdentity = fileIdentity
@@ -685,13 +687,12 @@ extension CostUsageScanner {
             return
         }
 
-        if let cached = state.cache.files[path], !state.forceFullScan {
+        if let cached = state.cache.files[path], let rows = cached.claudeRows, !state.forceFullScan {
             let startOffset = cached.parsedBytes ?? cached.size
             let canIncremental = identity != nil && cached.fileIdentity == identity
                 // A final record without a newline may already contribute. Replace this file
                 // on growth so even records without message IDs cannot be counted twice.
                 && size > cached.size && startOffset > 0 && startOffset == cached.size
-                && cached.claudeRows != nil
                 && cached.checkpointFingerprint.map {
                     $0 == CostUsageJsonl.checkpointFingerprint(fileURL: url, offset: startOffset)
                 } == true
@@ -705,7 +706,7 @@ extension CostUsageScanner {
                     pricingResolver: state.pricing,
                     includeDayTotals: false,
                     checkCancellation: state.checkCancellation)
-                let mergedRows = Self.mergeClaudeRows(existing: cached.claudeRows ?? [], delta: delta.rows)
+                let mergedRows = Self.mergeClaudeRows(existing: rows, delta: delta.rows)
                 state.cache.files[path] = Self.makeClaudeFileUsage(
                     mtimeMs: mtimeMs,
                     size: size,

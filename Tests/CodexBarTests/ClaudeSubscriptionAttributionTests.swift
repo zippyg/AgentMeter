@@ -23,7 +23,7 @@ struct ClaudeSubscriptionAttributionTests {
         var cache = CostUsageCache()
         for file in [live, seat] {
             let parsed = CostUsageScanner.parseClaudeFile(fileURL: file, range: range, providerFilter: .all)
-            cache.files[file.path] = .init(mtimeUnixMs: 0, size: 0, days: parsed.days, claudeRows: parsed.rows)
+            cache.files[file.path] = .init(mtimeUnixMs: 0, size: 0, days: parsed.days, claudeRows: .init(parsed.rows))
             for (date, models) in parsed.days {
                 for (model, packed) in models {
                     let previous = cache.days[date, default: [:]][model] ?? Array(repeating: 0, count: packed.count)

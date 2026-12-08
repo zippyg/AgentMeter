@@ -292,23 +292,8 @@ enum CostUsageCacheIO {
 
     private static func decodeFileRecord(_ data: Data, decoder: JSONDecoder) throws -> (String, CostUsageFileUsage) {
         var entries = try decoder.decode([String: CostUsageFileUsage].self, from: data)
-        guard entries.count == 1, let path = entries.keys.first, var usage = entries.removeValue(forKey: path)
+        guard entries.count == 1, let path = entries.keys.first, let usage = entries.removeValue(forKey: path)
         else { throw CacheError.invalidRecord }
-        // Session IDs and account/model names recur in most rows of a transcript. Share the storage
-        // within this file without keeping an unbounded intern table across the corpus.
-        var strings: [String: String] = [:]
-        func shared(_ value: String) -> String {
-            if let existing = strings[value] { return existing }
-            strings[value] = value
-            return value
-        }
-        usage.claudeRows?.withUnsafeMutableBufferPointer { rows in
-            for index in rows.indices {
-                rows[index].model = shared(rows[index].model)
-                if let session = rows[index].sessionId { rows[index].sessionId = shared(session) }
-                if let account = rows[index].account { rows[index].account = shared(account) }
-            }
-        }
         return (path, usage)
     }
 
@@ -427,7 +412,7 @@ struct CostUsageFileUsage: Codable {
     var codexPriorityTokens: [String: [String: Int]]?
     var codexTurnIDs: [String]?
     var codexRows: [CostUsageScanner.CodexUsageRow]?
-    var claudeRows: [CostUsageScanner.ClaudeUsageRow]?
+    var claudeRows: CostUsageScanner.ClaudeStoredRows?
 }
 
 struct CostUsageCodexTotals: Codable {
