@@ -10,6 +10,7 @@ enum CostUsageCacheIO {
         "codex:cu:p3c27f997569eb3c5",
         "codex:cu:p729401cc9d1a6c56",
         "codex:cu:p234e51301e09ffc7",
+        "codex:cu:p002eecef69a30763",
     ]
 
     private static func artifactVersion(for provider: UsageProvider) -> Int {
@@ -412,6 +413,7 @@ struct CostUsageCache: Codable {
     var codexPriorityMetadataKey: String?
     var codexPriorityTurnKeys: [String: String]?
     var codexPriorityTurnIDsByDay: [String: [String]]?
+    var codexSessionIndex: [String: CostUsageScanner.CodexSessionIndexEntry]?
 
     /// filePath -> file usage
     var files: [String: CostUsageFileUsage] = [:]
@@ -439,6 +441,7 @@ struct CostUsageFileUsage: Codable {
     var lastCodexTurnID: String?
     var sessionId: String?
     var codexRolloutTimestamp: String?
+    var codexScanWindow: CostUsageScanner.CodexScanWindow?
     var forkedFromId: String?
     var codexCostNanos: [String: [String: Int64]]?
     var codexPrioritySurchargeNanos: [String: [String: Int64]]?

@@ -629,7 +629,9 @@ final class UsageStore {
     }
 
     func withManualUsageRefresh(_ operation: () async -> Void) async {
-        guard !self.isManualUsageRefreshInProgress, !self.isRefreshing, self.sessionIsActive else { return }
+        guard !Task.isCancelled, !self.isManualUsageRefreshInProgress,
+              !self.isRefreshing, self.sessionIsActive
+        else { return }
         self.isManualUsageRefreshInProgress = true
         self.onManualUsageRefreshStateChange?()
         defer {
@@ -649,7 +651,7 @@ final class UsageStore {
         startupConnectivityRetryAttempt: Int?,
         coalesceProviderRefreshesOverride: Bool? = nil) async
     {
-        guard self.sessionIsActive else { return }
+        guard !Task.isCancelled, self.sessionIsActive else { return }
         guard !self.isRefreshing else { return }
         self.prepareRefreshState()
         let refreshPhase = Self.refreshPhase(hasCompletedInitialRefresh: self.hasCompletedInitialRefresh)
@@ -700,13 +702,12 @@ final class UsageStore {
                 }
             }
 
+            guard !Task.isCancelled, self.sessionIsActive else { return }
             if !forceTokenUsage {
-                guard self.sessionIsActive else { return }
                 self.scheduleCreditsRefreshIfNeeded(minimumSnapshotUpdatedAt: refreshStartedAt)
             }
 
             if forceTokenUsage {
-                guard self.sessionIsActive else { return }
                 await self.refreshTokenUsageSequenceNow(force: true)
             } else {
                 // Token-cost usage can be slow; run it outside regular/menu-open refreshes so we don't block UI.
@@ -715,8 +716,8 @@ final class UsageStore {
 
             // OpenAI web scrape depends on the current Codex account email (which can change after login/account
             // switch). Run this after Codex usage refresh so we don't accidentally scrape with stale credentials.
+            guard !Task.isCancelled, self.sessionIsActive else { return }
             self.syncOpenAIWebState()
-            guard self.sessionIsActive else { return }
             let refreshPolicy = OpenAIWebRefreshPolicyContext(
                 accessEnabled: self.isEnabled(.codex) &&
                     self.settings.openAIWebAccessEnabled &&
@@ -747,7 +748,7 @@ final class UsageStore {
             }
 
             if forceTokenUsage, self.openAIDashboardRequiresLogin {
-                guard self.sessionIsActive else { return }
+                guard !Task.isCancelled, self.sessionIsActive else { return }
                 await self.refreshProvider(.codex)
                 await self.refreshCreditsNow(minimumSnapshotUpdatedAt: refreshStartedAt)
             }
@@ -825,9 +826,8 @@ final class UsageStore {
         self.tokenRefreshSequenceTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             defer {
-                Task { @MainActor [weak self] in
-                    self?.tokenRefreshSequenceTask = nil
-                }
+                // Cancellation paths clear the handle. An older task must not clear a replacement.
+                if !Task.isCancelled { self.tokenRefreshSequenceTask = nil }
             }
             await self.refreshTokenUsageSequence(force: force, startup: startup)
         }
@@ -1676,18 +1676,27 @@ extension UsageStore {
                 } else { nil }
                 return (snapshot, overview)
             }
-            let (snapshot, overview) = try await withThrowingTaskGroup(
-                of: (CostUsageTokenSnapshot, CostUsageTokenSnapshot?).self) { group in
-                group.addTask(priority: .utility) { try await loadSnapshots() }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                    throw CostUsageError.timedOut(seconds: Int(timeoutSeconds))
+            let result: (CostUsageTokenSnapshot, CostUsageTokenSnapshot?)
+            if provider == .codex, !force {
+                // A local backfill can outlast the interactive deadline. Let it finish and save
+                // its cache instead of restarting from the one-day snapshot on every timer pass.
+                result = try await loadSnapshots()
+            } else {
+                result = try await withThrowingTaskGroup(
+                    of: (CostUsageTokenSnapshot, CostUsageTokenSnapshot?).self) { group in
+                    group.addTask(priority: .utility) { try await loadSnapshots() }
+                    group.addTask {
+                        try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                        throw CostUsageError.timedOut(seconds: Int(timeoutSeconds))
+                    }
+                    defer { group.cancelAll() }
+                    guard let snapshot = try await group.next() else { throw CancellationError() }
+                    return snapshot
                 }
-                defer { group.cancelAll() }
-                guard let snapshot = try await group.next() else { throw CancellationError() }
-                return snapshot
             }
+            let (snapshot, overview) = result
 
+            try Task.checkCancellation()
             guard self.sessionIsActive, self.settings.costUsageEnabled, self.isEnabled(provider) else { return }
             if provider == .claude || provider == .codex {
                 await self.publishOverviewTokenSnapshot(

@@ -51,9 +51,7 @@ extension StatusItemController: StatusItemMenuPersistentActionDelegate {
     }
 
     @objc func refreshNow() {
-        guard !self.hasPreparedForAppShutdown,
-              !self.isRefreshControlInProgress
-        else { return }
+        guard !self.isRefreshControlDisabled else { return }
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }

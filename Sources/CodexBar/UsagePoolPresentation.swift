@@ -77,6 +77,7 @@ final class UsagePoolPresentation {
     var accountLabels: [String: String] = [:]
     var errors: [String] = []
     var refreshing = false
+    var refreshDisabled = false
     var liveAgentCount: LiveAgentCount?
     private(set) var accounts: [UsagePoolForecast.Account] = []
     private(set) var currentClaudeMode: ClaudeMode?

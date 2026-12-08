@@ -250,7 +250,7 @@ private struct ProviderDetailHeaderView: View {
                 Button {
                     self.onRefresh()
                 } label: {
-                    if self.store.isManualUsageRefreshInProgress || self.store.refreshingProviders.contains(self.provider) {
+                    if self.store.isManualUsageRefreshInProgress {
                         ProgressView().controlSize(.mini)
                     } else {
                         Image(systemName: "arrow.clockwise")

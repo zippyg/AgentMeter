@@ -61,6 +61,7 @@ enum CostUsageScanner {
         let forkedFromId: String?
         let rows: [CodexUsageRow]
         var rolloutTimestamp: String? = nil
+        var scanWindow: CodexScanWindow? = nil
     }
 
     struct CodexUsageRow: Codable, Equatable {
@@ -75,6 +76,30 @@ enum CostUsageScanner {
     struct CodexRolloutIdentity: Hashable {
         let sessionId: String
         let timestamp: String?
+    }
+
+    struct CodexSessionIndexEntry: Codable {
+        let size: Int64
+        let mtimeUnixMs: Int64
+        let fileIdentity: String
+        let sessionId: String
+        let rolloutTimestamp: String?
+
+        func matches(_ metadata: CodexFileMetadata) -> Bool {
+            self.size == metadata.size && self.mtimeUnixMs == metadata.mtimeUnixMs &&
+                self.fileIdentity == metadata.fileId
+        }
+    }
+
+    /// A missing bound means the complete log had no usage beyond that edge.
+    struct CodexScanWindow: Codable {
+        let since: String?
+        let until: String?
+
+        func covers(_ range: CostUsageDayRange) -> Bool {
+            (self.since.map { $0 <= range.scanSinceKey } ?? true) &&
+                (self.until.map { $0 >= range.scanUntilKey } ?? true)
+        }
     }
 
     struct CodexScanState {
@@ -214,28 +239,47 @@ enum CostUsageScanner {
         private let files: [URL]
         private let filePaths: Set<String>
         private let roots: [URL]
+        private let cachedFiles: [String: CostUsageFileUsage]
         private let checkCancellation: CancellationCheck?
         private var nextUnindexedFile = 0
         private var didIndexRoots = false
         private var fileURLBySessionId: [String: URL] = [:]
         private var missingSessionIds: Set<String> = []
+        private(set) var savedMetadata: [String: CodexSessionIndexEntry]
 
         init(
             files: [URL],
             roots: [URL],
+            cachedFiles: [String: CostUsageFileUsage],
             cachedSessionFiles: [String: URL] = [:],
+            savedMetadata: [String: CodexSessionIndexEntry] = [:],
             checkCancellation: CancellationCheck? = nil)
         {
             self.files = files
             self.filePaths = Set(files.map(\.path))
             self.roots = roots
+            self.cachedFiles = cachedFiles
             self.fileURLBySessionId = cachedSessionFiles
+            self.savedMetadata = savedMetadata
             self.checkCancellation = checkCancellation
         }
 
         func remember(fileURL: URL, sessionId: String?) {
+            self.savedMetadata.removeValue(forKey: fileURL.path)
             guard let sessionId, !sessionId.isEmpty else { return }
             self.fileURLBySessionId[sessionId] = fileURL
+        }
+
+        func rememberMetadata(_ metadata: CodexFileMetadata, sessionId: String, timestamp: String?) {
+            guard let identity = metadata.fileId else { return }
+            self.savedMetadata[metadata.path] = CodexSessionIndexEntry(
+                size: metadata.size, mtimeUnixMs: metadata.mtimeUnixMs, fileIdentity: identity,
+                sessionId: sessionId, rolloutTimestamp: timestamp)
+        }
+
+        func cachedRolloutIdentity(for metadata: CodexFileMetadata) -> CodexRolloutIdentity? {
+            guard let entry = self.savedMetadata[metadata.path], entry.matches(metadata) else { return nil }
+            return CodexRolloutIdentity(sessionId: entry.sessionId, timestamp: entry.rolloutTimestamp)
         }
 
         func fileURL(for sessionId: String) throws -> URL? {
@@ -250,10 +294,7 @@ enum CostUsageScanner {
                 try self.checkCancellation?()
                 let fileURL = self.files[self.nextUnindexedFile]
                 self.nextUnindexedFile += 1
-                guard let indexedSessionId = try CostUsageScanner.parseCodexSessionIdentifier(
-                    fileURL: fileURL,
-                    checkCancellation: self.checkCancellation)
-                else {
+                guard let indexedSessionId = try self.sessionID(in: fileURL) else {
                     continue
                 }
                 self.fileURLBySessionId[indexedSessionId] = fileURL
@@ -288,15 +329,31 @@ enum CostUsageScanner {
                     try self.checkCancellation?()
                     guard CostUsageLogFile.isCodexSessionLog(fileURL) else { continue }
                     guard !self.filePaths.contains(fileURL.path) else { continue }
-                    guard let indexedSessionId = try CostUsageScanner.parseCodexSessionIdentifier(
-                        fileURL: fileURL,
-                        checkCancellation: self.checkCancellation)
-                    else {
+                    guard let indexedSessionId = try self.sessionID(in: fileURL) else {
                         continue
                     }
                     self.fileURLBySessionId[indexedSessionId] = fileURL
                 }
             }
+        }
+
+        private func sessionID(in fileURL: URL) throws -> String? {
+            let metadata = CostUsageScanner.codexFileMetadata(fileURL: fileURL)
+            if let cached = self.cachedFiles[metadata.path],
+               cached.sessionId != nil || cached.codexScanWindow != nil || CostUsageLogFile.isCompressed(fileURL),
+               cached.size == metadata.size, cached.mtimeUnixMs == metadata.mtimeUnixMs,
+               let fileID = metadata.fileId, cached.fileIdentity == fileID
+            {
+                return cached.sessionId
+            }
+            if let cached = self.cachedRolloutIdentity(for: metadata) {
+                return cached.sessionId
+            }
+            guard let parsed = try CostUsageScanner.parseCodexSessionMetadata(
+                fileURL: fileURL, checkCancellation: self.checkCancellation), let sessionId = parsed.sessionId
+            else { return nil }
+            self.rememberMetadata(metadata, sessionId: sessionId, timestamp: parsed.forkTimestamp)
+            return sessionId
         }
     }
 
@@ -1326,13 +1383,6 @@ enum CostUsageScanner {
         }
     }
 
-    private static func parseCodexSessionIdentifier(
-        fileURL: URL,
-        checkCancellation: CancellationCheck? = nil) throws -> String?
-    {
-        try self.parseCodexSessionMetadata(fileURL: fileURL, checkCancellation: checkCancellation)?.sessionId
-    }
-
     private static func parseCodexSessionMetadata(
         fileURL: URL,
         checkCancellation: CancellationCheck? = nil) throws -> CodexSessionMetadata?
@@ -1621,13 +1671,22 @@ enum CostUsageScanner {
         var rawTotalsBaseline = initialRawTotalsBaseline ?? initialTotals
         var sawDivergentTotals = initialHasDivergentTotals
         var deferredError: Error?
+        var hasEarlierUsage = false
+        var hasLaterUsage = false
+        var readToEnd = true
 
         var days: [String: [String: [Int]]] = [:]
         var rows: [CodexUsageRow] = []
 
         func add(dayKey: String, model: String, input: Int, cached: Int, output: Int) {
-            guard CostUsageDayRange.isInRange(dayKey: dayKey, since: range.scanSinceKey, until: range.scanUntilKey)
-            else { return }
+            if dayKey < range.scanSinceKey {
+                hasEarlierUsage = true
+                return
+            }
+            if dayKey > range.scanUntilKey {
+                hasLaterUsage = true
+                return
+            }
             let normModel = CostUsagePricing.normalizeCodexModel(model)
 
             var dayModels = days[dayKey] ?? [:]
@@ -2250,8 +2309,16 @@ enum CostUsageScanner {
                 "Codex cost usage failed while scanning session file",
                 metadata: ["path": fileURL.path, "error": error.localizedDescription])
             parsedBytes = startOffset
+            readToEnd = false
         }
 
+        let scanWindow: CodexScanWindow? = if readToEnd, startOffset == 0, forkedFromId == nil, subagentParentId == nil {
+            CodexScanWindow(
+                since: hasEarlierUsage ? range.scanSinceKey : nil,
+                until: hasLaterUsage ? range.scanUntilKey : nil)
+        } else {
+            nil
+        }
         return CodexParseResult(
             days: days,
             parsedBytes: parsedBytes,
@@ -2266,7 +2333,8 @@ enum CostUsageScanner {
             sessionId: sessionId,
             forkedFromId: forkedFromId,
             rows: rows,
-            rolloutTimestamp: rolloutTimestamp)
+            rolloutTimestamp: rolloutTimestamp,
+            scanWindow: scanWindow)
     }
 
     private static func codexTurnID(from payload: [String: Any]) -> String? {
@@ -2294,10 +2362,18 @@ enum CostUsageScanner {
 
         let cached = cache.files[metadata.path]
         if let cached, let cachedSessionId = cached.sessionId,
+           cached.size == metadata.size, cached.mtimeUnixMs == metadata.mtimeUnixMs,
            cached.fileIdentity == nil || cached.fileIdentity == metadata.fileId,
            state.seenSessionIds.contains(.init(sessionId: cachedSessionId, timestamp: cached.codexRolloutTimestamp))
         {
+            context.resources.fileIndex.rememberMetadata(
+                metadata, sessionId: cachedSessionId, timestamp: cached.codexRolloutTimestamp)
             Self.dropCachedCodexFile(path: metadata.path, cached: cached, cache: &cache)
+            return
+        }
+        if cached == nil, let rollout = context.resources.fileIndex.cachedRolloutIdentity(for: metadata),
+           state.seenSessionIds.contains(rollout)
+        {
             return
         }
 
@@ -2436,6 +2512,11 @@ enum CostUsageScanner {
             if options.forceRescan {
                 cache = CostUsageCache()
             }
+            if plan.pricingChanged || plan.priorityMetadataChanged {
+                for path in cache.files.keys {
+                    cache.files[path]?.codexScanWindow = nil
+                }
+            }
 
             let cachedSinceKey = cache.scanSinceKey
             let cachedUntilKey = cache.scanUntilKey
@@ -2492,10 +2573,12 @@ enum CostUsageScanner {
             let fileIndex = CodexSessionFileIndex(
                 files: files,
                 roots: plan.roots,
+                cachedFiles: cache.files,
                 cachedSessionFiles: Self.cachedCodexSessionIndex(
                     cache: cache,
                     roots: plan.roots,
                     knownExistingPaths: filePathsInScan),
+                savedMetadata: plan.rootsChanged ? [:] : cache.codexSessionIndex ?? [:],
                 checkCancellation: checkCancellation)
             let inheritedResolver = CodexInheritedTotalsResolver(
                 fileIndex: fileIndex,
@@ -2508,12 +2591,14 @@ enum CostUsageScanner {
                 priorityTurns: plan.priorityTurns)
             for fileURL in files {
                 try checkCancellation?()
+                let expandsFileWindow = plan.windowExpanded &&
+                    cache.files[fileURL.path]?.codexScanWindow?.covers(range) != true
                 try Self.scanCodexFile(
                     fileURL: fileURL,
                     context: CodexFileScanContext(
                         range: range,
                         forceFullScan: options
-                            .forceRescan || plan.windowExpanded || plan.pricingChanged || plan.priorityMetadataChanged,
+                            .forceRescan || expandsFileWindow || plan.pricingChanged || plan.priorityMetadataChanged,
                         dropDeferredCodexRows: options.forceRescan || plan.pricingChanged || plan
                             .priorityMetadataChanged
                             || plan.needsTurnIDCacheMigration,
@@ -2562,12 +2647,22 @@ enum CostUsageScanner {
             let retainedUntilKey = shouldRetainWiderWindow
                 ? [cachedUntilKey, range.scanUntilKey].compactMap(\.self).max() ?? range.scanUntilKey
                 : range.scanUntilKey
+            if plan.windowExpanded {
+                // A narrow scan can prune aggregate days while leaving valid per-file totals.
+                cache.days.removeAll(keepingCapacity: true)
+                for usage in cache.files.values {
+                    Self.applyFileDays(cache: &cache, fileDays: usage.days, sign: 1)
+                }
+            }
             Self.pruneDays(cache: &cache, sinceKey: retainedSinceKey, untilKey: retainedUntilKey)
             cache.roots = plan.rootsFingerprint
             cache.scanSinceKey = retainedSinceKey
             cache.scanUntilKey = retainedUntilKey
             cache.codexPricingKey = plan.codexPricingKey
             cache.codexPriorityMetadataKey = plan.codexPriorityMetadataKey
+            cache.codexSessionIndex = fileIndex.savedMetadata.isEmpty ? nil : fileIndex.savedMetadata.filter {
+                FileManager.default.fileExists(atPath: $0.key)
+            }
             if plan.hasPriorityMetadata {
                 cache.codexPriorityTurnKeys = Self.mergePriorityTurnKeys(
                     existing: shouldRetainWiderWindow ? cache.codexPriorityTurnKeys : nil,
