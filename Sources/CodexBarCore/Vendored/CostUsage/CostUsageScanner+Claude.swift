@@ -454,7 +454,7 @@ extension CostUsageScanner {
         fileURL.path.contains("/subagents/") ? .subagent : .parent
     }
 
-    enum ClaudeRowKey: Hashable, Comparable {
+    private enum ClaudeRowKey: Hashable, Comparable {
         case request(message: String, request: String)
         case session(session: String, message: String)
 
@@ -518,57 +518,53 @@ extension CostUsageScanner {
         let row: UInt32
     }
 
+    enum ClaudeDigestKey: Hashable {
+        typealias Digest = ClaudeStoredRows.IdentifierDigest
+        case request(message: Digest, request: Digest)
+        case session(session: String, message: Digest)
+    }
+
+    private struct ClaudeRequestAlias {
+        let key: ClaudeRowKey
+        let digestKey: ClaudeDigestKey
+    }
+
     static func forEachReconciledClaudeRow(
-        cache: CostUsageCache, hashRowKey: (ClaudeRowKey) -> Int = { $0.hashValue },
+        cache: CostUsageCache,
+        includeIdentifiers: Bool = true,
+        hashRowKey: (ClaudeDigestKey) -> Int = { $0.hashValue },
         visit: (ClaudeUsageRow) -> Void)
     {
-        // Only request-less rows need aliases. Most current logs always include request IDs.
-        var unresolved: Set<ClaudeRowKey> = []
-        for file in cache.files.values {
-            guard let rows = file.claudeRows else { continue }
-            for row in rows where row.requestId == nil {
-                if let key = Self.claudeCanonicalRowKey(row) { unresolved.insert(key) }
-            }
-        }
-        var sessionRequests: [ClaudeRowKey: ClaudeRowKey] = [:]
-        if !unresolved.isEmpty {
-            for file in cache.files.values {
-                guard let rows = file.claudeRows else { continue }
-                for row in rows {
-                    guard row.requestId != nil, let sessionID = row.sessionId, let messageID = row.messageId
-                    else { continue }
-                    let sessionKey = ClaudeRowKey.session(session: sessionID, message: messageID)
-                    guard unresolved.contains(sessionKey), let requestKey = Self.claudeCanonicalRowKey(row)
-                    else { continue }
-                    if let oldRequest = sessionRequests[sessionKey], oldRequest != requestKey {
-                        // Ambiguous mappings keep the request-less row separate.
-                        sessionRequests.removeValue(forKey: sessionKey)
-                        unresolved.remove(sessionKey)
-                    } else {
-                        sessionRequests[sessionKey] = requestKey
-                    }
-                }
-            }
-        }
-
-        func resolvedKey(_ row: ClaudeUsageRow) -> ClaudeRowKey? {
-            guard let key = Self.claudeCanonicalRowKey(row) else { return nil }
-            return row.requestId == nil ? sessionRequests[key] ?? key : key
-        }
-
-        // Sorted file numbers preserve the original path tie-break without storing paths in the index.
+        // Sorted file numbers preserve the original path tie-break.
         let files = cache.files.keys.sorted().compactMap { cache.files[$0]?.claudeRows }
-        var winners: [Int: ClaudeRowLocation] = [:]
-        var collisions: [ClaudeRowKey: ClaudeRowLocation] = [:]
+        let aliases = Self.claudeRequestAliases(files: files)
+
+        func textKey(_ row: ClaudeUsageRow) -> ClaudeRowKey? {
+            guard let key = Self.claudeCanonicalRowKey(row) else { return nil }
+            return row.requestId == nil ? aliases[key]?.key ?? key : key
+        }
+
+        func digestKey(rows: ClaudeStoredRows, index: Int) -> ClaudeDigestKey? {
+            guard let message = rows.messageDigest(at: index) else { return nil }
+            if let request = rows.requestDigest(at: index) { return .request(message: message, request: request) }
+            guard let session = rows.sessionID(at: index) else { return nil }
+            if !aliases.isEmpty, let key = Self.claudeCanonicalRowKey(rows[index]), let alias = aliases[key] {
+                return alias.digestKey
+            }
+            return .session(session: session, message: message)
+        }
 
         func cachedRow(_ location: ClaudeRowLocation) -> ClaudeUsageRow {
             files[Int(location.file)][Int(location.row)]
         }
 
+        var winners: [Int: ClaudeRowLocation] = [:]
+        var collisions: [ClaudeRowKey: ClaudeRowLocation] = [:]
+
         for (file, rows) in files.enumerated() {
-            for (index, row) in rows.enumerated() {
-                guard let key = resolvedKey(row) else {
-                    visit(row)
+            for index in rows.indices {
+                guard let key = digestKey(rows: rows, index: index) else {
+                    visit(rows.row(at: index, includeIdentifiers: includeIdentifiers))
                     continue
                 }
                 let hash = hashRowKey(key)
@@ -577,30 +573,75 @@ extension CostUsageScanner {
                     winners[hash] = candidate
                     continue
                 }
+                // A matching hash only finds a candidate. Confirm the original IDs, including
+                // when the full 128-bit digests coincide.
+                let row = rows[index]
+                guard let exact = textKey(row) else { continue }
                 let existingRow = cachedRow(existing)
-                if resolvedKey(existingRow) == key {
+                if textKey(existingRow) == exact {
                     if Self.claudeRowWins(lhs: (candidate.file, row), rhs: (existing.file, existingRow)) {
                         winners[hash] = candidate
                     }
-                } else if let other = collisions[key] {
+                } else if let other = collisions[exact] {
                     if Self.claudeRowWins(lhs: (candidate.file, row), rhs: (other.file, cachedRow(other))) {
-                        collisions[key] = candidate
+                        collisions[exact] = candidate
                     }
                 } else {
-                    collisions[key] = candidate
+                    collisions[exact] = candidate
                 }
             }
         }
 
         for (file, rows) in files.enumerated() {
-            for (index, row) in rows.enumerated() {
-                guard let key = resolvedKey(row) else { continue }
+            for index in rows.indices {
+                guard let key = digestKey(rows: rows, index: index) else { continue }
                 let candidate = ClaudeRowLocation(file: UInt32(file), row: UInt32(index))
-                if winners[hashRowKey(key)] == candidate || collisions[key] == candidate {
-                    visit(row)
+                if winners[hashRowKey(key)] == candidate
+                    || (!collisions.isEmpty && textKey(rows[index]).flatMap { collisions[$0] } == candidate)
+                {
+                    visit(rows.row(at: index, includeIdentifiers: includeIdentifiers))
                 }
             }
         }
+    }
+
+    private static func claudeRequestAliases(files: [ClaudeStoredRows]) -> [ClaudeRowKey: ClaudeRequestAlias] {
+        var unresolved: Set<ClaudeRowKey> = []
+        var candidateDigests: Set<ClaudeDigestKey> = []
+        for rows in files {
+            for index in rows.indices where rows.requestDigest(at: index) == nil {
+                guard let message = rows.messageDigest(at: index), let session = rows.sessionID(at: index),
+                      let key = Self.claudeCanonicalRowKey(rows[index])
+                else { continue }
+                unresolved.insert(key)
+                candidateDigests.insert(.session(session: session, message: message))
+            }
+        }
+        guard !unresolved.isEmpty else { return [:] }
+
+        var aliases: [ClaudeRowKey: ClaudeRequestAlias] = [:]
+        for rows in files {
+            for index in rows.indices {
+                guard let request = rows.requestDigest(at: index), let message = rows.messageDigest(at: index),
+                      let session = rows.sessionID(at: index),
+                      candidateDigests.contains(.session(session: session, message: message))
+                else { continue }
+                let row = rows[index]
+                guard let messageID = row.messageId, let requestID = row.requestId else { continue }
+                let sessionKey = ClaudeRowKey.session(session: session, message: messageID)
+                guard unresolved.contains(sessionKey) else { continue }
+                let requestKey = ClaudeRowKey.request(message: messageID, request: requestID)
+                if let oldRequest = aliases[sessionKey], oldRequest.key != requestKey {
+                    // Ambiguous mappings keep the request-less row separate.
+                    aliases.removeValue(forKey: sessionKey)
+                    unresolved.remove(sessionKey)
+                } else {
+                    aliases[sessionKey] = ClaudeRequestAlias(
+                        key: requestKey, digestKey: .request(message: message, request: request))
+                }
+            }
+        }
+        return aliases
     }
 
     private static func makeClaudeFileUsage(
@@ -1004,7 +1045,7 @@ extension CostUsageScanner {
         let timeline = timeline ?? Self.claudeSwapTimeline()
 
         var days: [String: [String: [Int]]] = [:]
-        Self.forEachReconciledClaudeRow(cache: cache) { row in
+        Self.forEachReconciledClaudeRow(cache: cache, includeIdentifiers: false) { row in
             var dayModels = days[row.dayKey] ?? [:]
             var packed = dayModels[row.model] ?? [0, 0, 0, 0, 0, 0, 0, 0]
             packed[0] = (packed[safe: 0] ?? 0) + row.input

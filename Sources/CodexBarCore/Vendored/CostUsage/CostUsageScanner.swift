@@ -386,7 +386,7 @@ enum CostUsageScanner {
         case subagent
     }
 
-    struct ClaudeUsageRow: Codable {
+    struct ClaudeUsageRow: Codable, Equatable {
         let dayKey: String
         var model: String
         var sessionId: String?

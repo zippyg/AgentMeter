@@ -15,8 +15,8 @@ struct CostUsageCacheTests {
         let vertexURL = CostUsageCacheIO.cacheFileURL(provider: .vertexai, cacheRoot: root)
 
         #expect(codexURL.lastPathComponent == "codex-v12.json")
-        #expect(claudeURL.lastPathComponent == "claude-v8.json.lzfse")
-        #expect(vertexURL.lastPathComponent == "vertexai-v8.json.lzfse")
+        #expect(claudeURL.lastPathComponent == "claude-v9.json.lzfse")
+        #expect(vertexURL.lastPathComponent == "vertexai-v9.json.lzfse")
     }
 
     @Test
@@ -184,7 +184,7 @@ struct CostUsageCacheTests {
         try FileManager.default.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
         let original = try JSONEncoder().encode(cache)
         try original.write(to: legacy)
-        let rollbackCache = legacy.deletingPathExtension().appendingPathExtension("json.lzfse")
+        let rollbackCache = legacy.deletingLastPathComponent().appendingPathComponent("claude-v8.json.lzfse")
         let rollbackBytes = Data("previous build's cache".utf8)
         try rollbackBytes.write(to: rollbackCache)
         let options = CostUsageScanner.Options(claudeProjectsRoots: [], cacheRoot: root)
@@ -195,6 +195,19 @@ struct CostUsageCacheTests {
         #expect(try Data(contentsOf: rollbackCache) == rollbackBytes)
         let compact = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
         #expect(FileManager.default.fileExists(atPath: compact.path))
+    }
+
+    @Test
+    func claudeCacheRejectsTruncatedIdentifierArena() throws {
+        let root = try self.makeTemporaryCacheRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var bytes = withUnsafeBytes(of: UInt64(128).littleEndian) { Data($0) }
+        bytes.append(contentsOf: [65, 66, 67])
+        try bytes.write(to: url)
+        #expect(throws: (any Error).self) { try CostUsageCacheIO.read(at: url) }
+        #expect(CostUsageCacheIO.load(provider: .claude, cacheRoot: root).files.isEmpty)
     }
 
     @Test
@@ -363,6 +376,55 @@ struct CostUsageCacheMemoryTests {
             + "\(start.duration(to: clock.now)), CPU \(cpuSeconds) seconds, "
             + "peak \(memory.ledger_phys_footprint_peak) bytes, settled RSS \(memory.resident_size) bytes, "
             + "footprint \(memory.phys_footprint) bytes")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTMETER_PROFILE_PACKED_CACHE"] != nil))
+    func measurePackedCacheStages() throws {
+        let path = try #require(ProcessInfo.processInfo.environment["AGENTMETER_PROFILE_PACKED_CACHE"])
+        let before = try Self.vmInfo()
+        let now = Date()
+        let since = try #require(Calendar.current.date(byAdding: .day, value: -29, to: now))
+        let range = CostUsageScanner.CostUsageDayRange(since: since, until: now)
+        let cache = try CostUsageCacheIO.read(at: URL(fileURLWithPath: path))
+        let loaded = try Self.vmInfo()
+        let count = cache.files.values.reduce(0) { $0 + ($1.claudeRows?.count ?? 0) }
+        let daily = CostUsageScanner.buildClaudeReportFromCache(cache: cache, range: range)
+        let reported = try Self.vmInfo()
+        #expect(!daily.data.isEmpty)
+        print("Claude packed cache stages (bytes, footprint/peak), \(count) rows: "
+            + "before \(before.phys_footprint)/\(before.ledger_phys_footprint_peak), "
+            + "loaded \(loaded.phys_footprint)/\(loaded.ledger_phys_footprint_peak), "
+            + "reported \(reported.phys_footprint)/\(reported.ledger_phys_footprint_peak)")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTMETER_COMPARE_CLAUDE_CACHE"] != nil))
+    func compareOldAndNewReconciliationOnLocalCorpus() throws {
+        let path = try #require(ProcessInfo.processInfo.environment["AGENTMETER_COMPARE_CLAUDE_CACHE"])
+        let cache = try CostUsageCacheIO.read(at: URL(fileURLWithPath: path))
+        let now = Date()
+        let since = try #require(Calendar.current.date(byAdding: .day, value: -29, to: now))
+        let range = CostUsageScanner.CostUsageDayRange(since: since, until: now)
+        let original = CostUsageScannerClaudeRegressionTests.legacyClaudeReport(cache: cache, range: range)
+        let current = CostUsageScanner.buildClaudeReportFromCache(cache: cache, range: range)
+        let sameSummary = original.summary == current.summary
+        #expect(!original.data.isEmpty)
+        #expect(sameSummary)
+
+        // Check each selected row and traversal order exactly. The final account display sums
+        // model costs in dictionary order, which can vary by a last floating-point bit.
+        var expected: [CostUsageScanner.ClaudeUsageRow] = []
+        CostUsageScannerClaudeRegressionTests.forEachLegacyReconciledClaudeRow(cache: cache) {
+            expected.append($0)
+        }
+        var next = 0
+        var sameRows = true
+        CostUsageScanner.forEachReconciledClaudeRow(cache: cache) { row in
+            sameRows = sameRows && next < expected.count && row == expected[next]
+            next += 1
+        }
+        #expect(sameRows)
+        #expect(next == expected.count)
+        print("Claude corpus comparison: \(next) reconciled rows across \(current.data.count) days")
     }
 
     private static func peakFootprint() throws -> Int {

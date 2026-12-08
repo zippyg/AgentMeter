@@ -239,6 +239,7 @@ struct CostUsageScannerClaudeRegressionTests {
             row("resumed", 60, date: day) + row("new", 70, model: "claude-opus-4-5", date: nextDay)).utf8))
         try append.close()
         compare()
+        compare()
     }
 
     static func legacyClaudeReport(
@@ -279,8 +280,11 @@ struct CostUsageScannerClaudeRegressionTests {
             let rows = CostUsageScanner.parseClaudeFile(fileURL: file, range: range, providerFilter: .all).rows
             cache.files[file.path] = .init(mtimeUnixMs: 0, size: 0, days: [:], claudeRows: .init(rows))
         }
+        CostUsageCacheIO.save(provider: .claude, cache: cache, cacheRoot: env.cacheRoot)
+        cache = try CostUsageCacheIO.read(at: CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: env.cacheRoot))
+        #expect(cache.files.count == 3)
         var selected: [String] = []
-        var hashed: Set<CostUsageScanner.ClaudeRowKey> = []
+        var hashed: Set<CostUsageScanner.ClaudeDigestKey> = []
         CostUsageScanner.forEachReconciledClaudeRow(cache: cache, hashRowKey: { key in
             hashed.insert(key)
             return 0
@@ -298,6 +302,7 @@ struct CostUsageScannerClaudeRegressionTests {
             #"{"type":"progress","data":{"message":{"type":"assistant","usage":{}}}}"#,
             #"{"type":"user","timestamp":0,"message":{"usage":"ignored"},"toolUseResult":{"usage":{}}}"#,
             #"{"type":"assistant","message":{"usage":null}}"#,
+            #"{"data":{"type":"assistant","usage":{}}}"#,
         ] {
             let line = try decoder.decode(CostUsageScanner.ClaudeTranscriptLine.self, from: Data(json.utf8))
             #expect(line.timestamp == nil)
