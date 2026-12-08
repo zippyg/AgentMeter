@@ -209,17 +209,7 @@ extension CostUsageScanner {
             days[dayKey] = dayModels
         }
 
-        func toInt(_ v: Any?) -> Int {
-            if let n = v as? NSNumber { return n.intValue }
-            return 0
-        }
-
-        func toBool(_ value: Any?) -> Bool {
-            if let bool = value as? Bool { return bool }
-            if let number = value as? NSNumber { return number.boolValue }
-            return false
-        }
-
+        let decoder = JSONDecoder()
         let pricing = pricingResolver ?? .init(catalog: modelsDevCatalog, cacheRoot: modelsDevCacheRoot)
         let pathRole = Self.claudePathRole(fileURL: fileURL)
         // The account a row ran under: the latest account marker seen in this file, else the
@@ -254,29 +244,18 @@ extension CostUsageScanner {
                     guard line.bytes.containsAscii(#""usage""#) else { return }
 
                     autoreleasepool {
-                        guard
-                            let obj = (try? JSONSerialization.jsonObject(with: line.bytes)) as? [String: Any],
-                            let type = obj["type"] as? String,
-                            type == "assistant"
+                        guard let line = Self.decodeClaudeTranscriptLine(
+                            line.bytes, decoder: decoder, filter: providerFilter),
+                            let timestamp = Self.dateFromTimestamp(line.timestamp),
+                            let dayKey = Self.dayKeyFromTimestamp(line.timestamp) ?? Self.dayKeyFromParsedISO(line.timestamp)
                         else { return }
-                        guard Self.matchesClaudeProviderFilter(obj: obj, filter: providerFilter) else { return }
-
-                        guard let tsText = obj["timestamp"] as? String, let timestamp = Self.dateFromTimestamp(tsText)
-                        else { return }
-                        guard let dayKey = Self.dayKeyFromTimestamp(tsText) ?? Self.dayKeyFromParsedISO(tsText)
-                        else { return }
-
-                        guard let message = obj["message"] as? [String: Any] else { return }
-                        guard let model = message["model"] as? String else { return }
-                        guard let usage = message["usage"] as? [String: Any] else { return }
-
-                        let input = max(0, toInt(usage["input_tokens"]))
-                        let cacheCreate = max(0, toInt(usage["cache_creation_input_tokens"]))
-                        let cacheCreate1h = Self.claudeOneHourCacheCreationTokens(
-                            usage: usage,
-                            total: cacheCreate)
-                        let cacheRead = max(0, toInt(usage["cache_read_input_tokens"]))
-                        let output = max(0, toInt(usage["output_tokens"]))
+                        let model = line.message.model
+                        let usage = line.message.usage
+                        let input = max(0, usage.input_tokens ?? 0)
+                        let cacheCreate = max(0, usage.cache_creation_input_tokens ?? 0)
+                        let cacheCreate1h = min(cacheCreate, max(0, usage.cache_creation?.ephemeral_1h_input_tokens ?? 0))
+                        let cacheRead = max(0, usage.cache_read_input_tokens ?? 0)
+                        let output = max(0, usage.output_tokens ?? 0)
                         if input == 0, cacheCreate == 0, cacheRead == 0, output == 0 { return }
 
                         guard CostUsageDayRange.isInRange(
@@ -298,21 +277,15 @@ extension CostUsageScanner {
                             costNanos: costNanos,
                             costPriced: cost != nil)
 
-                        let messageId = message["id"] as? String
-                        let requestId = obj["requestId"] as? String ?? obj["request_id"] as? String
-                        let sessionId = obj["sessionId"] as? String
-                            ?? obj["session_id"] as? String
-                            ?? (obj["metadata"] as? [String: Any])?["sessionId"] as? String
-                            ?? (message["metadata"] as? [String: Any])?["sessionId"] as? String
                         let normalizedModel = CostUsagePricing.normalizeClaudeModel(model)
                         let row = ClaudeUsageRow(
                             dayKey: dayKey,
                             model: normalizedModel,
-                            sessionId: sessionId,
-                            messageId: messageId,
-                            requestId: requestId,
+                            sessionId: line.session,
+                            messageId: line.message.id,
+                            requestId: line.request,
                             timestampUnixMs: Int64((timestamp.timeIntervalSince1970 * 1000).rounded()),
-                            isSidechain: toBool(obj["isSidechain"]),
+                            isSidechain: line.isSidechain ?? false,
                             pathRole: pathRole,
                             input: tokens.input,
                             cacheRead: tokens.cacheRead,
@@ -355,10 +328,107 @@ extension CostUsageScanner {
         return ClaudeParseResult(days: days, rows: rows, parsedBytes: parsedBytes, finalAccount: currentAccount)
     }
 
-    private static func claudeOneHourCacheCreationTokens(usage: [String: Any], total: Int) -> Int {
-        guard let cacheCreation = usage["cache_creation"] as? [String: Any] else { return 0 }
-        let tokens = (cacheCreation["ephemeral_1h_input_tokens"] as? NSNumber)?.intValue ?? 0
-        return min(total, max(0, tokens))
+    // The fallback remains the reference for older numeric shapes and arbitrary Vertex metadata.
+    @TaskLocal static var useLegacyClaudeLineDecoder = false
+
+    private struct ClaudeTranscriptLine: Decodable {
+        struct Metadata: Decodable {
+            let sessionId: String?
+        }
+
+        struct Message: Decodable {
+            struct Usage: Decodable {
+                struct CacheCreation: Decodable {
+                    let ephemeral_1h_input_tokens: Int?
+                }
+
+                let input_tokens: Int?
+                let cache_read_input_tokens: Int?
+                let cache_creation_input_tokens: Int?
+                let output_tokens: Int?
+                let cache_creation: CacheCreation?
+            }
+
+            let id: String?
+            let model: String
+            let usage: Usage
+            let metadata: Metadata?
+        }
+
+        let type: String
+        let timestamp: String
+        let isSidechain: Bool?
+        let requestId: String?
+        let request_id: String?
+        let sessionId: String?
+        let session_id: String?
+        let metadata: Metadata?
+        let message: Message
+
+        var request: String? { self.requestId ?? self.request_id }
+        var session: String? {
+            self.sessionId ?? self.session_id ?? self.metadata?.sessionId ?? self.message.metadata?.sessionId
+        }
+    }
+
+    private static func decodeClaudeTranscriptLine(
+        _ bytes: Data, decoder: JSONDecoder, filter: ClaudeLogProviderFilter) -> ClaudeTranscriptLine?
+    {
+        if !self.useLegacyClaudeLineDecoder,
+           filter == .all || !Self.mayContainClaudeVertexMetadata(bytes),
+           let line = try? decoder.decode(ClaudeTranscriptLine.self, from: bytes)
+        {
+            guard line.type == "assistant" else { return nil }
+            let isVertex = Self.hasClaudeVertexIdentifiers(
+                messageID: line.message.id, requestID: line.request, model: line.message.model)
+            switch filter {
+            case .all: return line
+            case .vertexAIOnly: return isVertex ? line : nil
+            case .excludeVertexAI: return isVertex ? nil : line
+            }
+        }
+
+        guard let object = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
+              object["type"] as? String == "assistant",
+              Self.matchesClaudeProviderFilter(obj: object, filter: filter),
+              let timestamp = object["timestamp"] as? String,
+              let message = object["message"] as? [String: Any],
+              let model = message["model"] as? String,
+              let usage = message["usage"] as? [String: Any]
+        else { return nil }
+
+        func metadata(_ value: Any?) -> ClaudeTranscriptLine.Metadata? {
+            guard let session = (value as? [String: Any])?["sessionId"] as? String else { return nil }
+            return .init(sessionId: session)
+        }
+
+        let cacheCreation = (usage["cache_creation"] as? [String: Any])?["ephemeral_1h_input_tokens"] as? NSNumber
+        return ClaudeTranscriptLine(
+            type: "assistant",
+            timestamp: timestamp,
+            isSidechain: (object["isSidechain"] as? NSNumber)?.boolValue,
+            requestId: object["requestId"] as? String,
+            request_id: object["request_id"] as? String,
+            sessionId: object["sessionId"] as? String,
+            session_id: object["session_id"] as? String,
+            metadata: metadata(object["metadata"]),
+            message: .init(
+                id: message["id"] as? String,
+                model: model,
+                usage: .init(
+                    input_tokens: (usage["input_tokens"] as? NSNumber)?.intValue,
+                    cache_read_input_tokens: (usage["cache_read_input_tokens"] as? NSNumber)?.intValue,
+                    cache_creation_input_tokens: (usage["cache_creation_input_tokens"] as? NSNumber)?.intValue,
+                    output_tokens: (usage["output_tokens"] as? NSNumber)?.intValue,
+                    cache_creation: cacheCreation.map { .init(ephemeral_1h_input_tokens: $0.intValue) }),
+                metadata: metadata(message["metadata"])))
+    }
+
+    private static func mayContainClaudeVertexMetadata(_ bytes: Data) -> Bool {
+        // The old classifier allows arbitrary nested keys. A Unicode escape could spell one
+        // of these strings, so send escaped records through that classifier as well.
+        let text = String(decoding: bytes, as: UTF8.self).lowercased()
+        return text.contains("vertex") || text.contains("gcp") || text.contains(#"\u"#)
     }
 
     private static func claudePathRole(fileURL: URL) -> ClaudePathRole {
@@ -560,25 +630,11 @@ extension CostUsageScanner {
     }
 
     private static func isVertexAIUsageEntry(obj: [String: Any]) -> Bool {
-        // Primary detection: Vertex AI message IDs and request IDs have "vrtx" prefix
-        // e.g., "msg_vrtx_0154LUXjFVzQGUca3yK2RUeo", "req_vrtx_011CWjK86SWeFuXqZKUtgB1H"
-        if let message = obj["message"] as? [String: Any],
-           let messageId = message["id"] as? String,
-           messageId.contains("_vrtx_")
-        {
-            return true
-        }
-        if let requestId = obj["requestId"] as? String ?? obj["request_id"] as? String,
-           requestId.contains("_vrtx_")
-        {
-            return true
-        }
-
-        // Secondary detection: model name with @ version separator (Vertex AI format)
-        // e.g., "claude-opus-4-5@20251101" vs "claude-opus-4-5-20251101"
-        if let message = obj["message"] as? [String: Any],
-           let model = message["model"] as? String,
-           Self.modelNameLooksVertex(model)
+        let message = obj["message"] as? [String: Any]
+        if Self.hasClaudeVertexIdentifiers(
+            messageID: message?["id"] as? String,
+            requestID: obj["requestId"] as? String ?? obj["request_id"] as? String,
+            model: message?["model"] as? String)
         {
             return true
         }
@@ -597,14 +653,11 @@ extension CostUsageScanner {
         return candidates.contains { Self.containsVertexAIMetadata(in: $0) }
     }
 
-    /// Detects Vertex AI model names by format.
-    /// Vertex AI uses @ for version separator: claude-opus-4-5@20251101
-    /// Anthropic API uses -: claude-opus-4-5-20251101
-    private static func modelNameLooksVertex(_ model: String) -> Bool {
-        // Vertex AI model format: claude-{variant}@{version}
-        // Examples: claude-opus-4-5@20251101, claude-sonnet-4-5@20250514
-        guard model.hasPrefix("claude-") else { return false }
-        return model.contains("@")
+    private static func hasClaudeVertexIdentifiers(
+        messageID: String?, requestID: String?, model: String?) -> Bool
+    {
+        messageID?.contains("_vrtx_") == true || requestID?.contains("_vrtx_") == true
+            || (model?.hasPrefix("claude-") == true && model?.contains("@") == true)
     }
 
     private static func containsVertexAIMetadata(in dict: [String: Any]) -> Bool {

@@ -75,7 +75,9 @@ struct CostUsageScannerClaudeRegressionTests {
             contents: shared + row("removed", 20, model: "claude-opus-4-5", date: nextDay))
         let b = try env.writeClaudeProjectFile(
             relativePath: "project/b.jsonl",
-            contents: row("shared", 99, date: day) + row("resumed", 30, date: day))
+            contents: row("shared", 99, date: day) + row("resumed", 30, date: day)
+                + row("vertex", 999, date: day).replacingOccurrences(
+                    of: #""sessionId":"original""#, with: #""sessionId":"original","g\u0063p":true"#))
         let sub = try env.writeClaudeProjectFile(
             relativePath: "project/thread/subagents/c.jsonl",
             contents: row("shared", 199, date: day, session: "fork", sidechain: true)
@@ -84,10 +86,12 @@ struct CostUsageScannerClaudeRegressionTests {
         func compare(_ winners: [(URL, Set<String>)]) {
             // Full parsing and explicit winners reproduce the original row path for this corpus.
             // Flatten in the original file and row order so Double sums are compared exactly.
-            let originalRows = winners.flatMap { file, ids in
-                CostUsageScanner.parseClaudeFile(
-                    fileURL: file, range: range, providerFilter: .excludeVertexAI).rows.filter {
-                    $0.messageId.map(ids.contains) == true
+            let originalRows = CostUsageScanner.$useLegacyClaudeLineDecoder.withValue(true) {
+                winners.flatMap { file, ids in
+                    CostUsageScanner.parseClaudeFile(
+                        fileURL: file, range: range, providerFilter: .excludeVertexAI).rows.filter {
+                        $0.messageId.map(ids.contains) == true
+                    }
                 }
             }
             var reference = CostUsageCache()
@@ -116,6 +120,34 @@ struct CostUsageScannerClaudeRegressionTests {
             row("resumed", 60, date: day) + row("new", 70, model: "claude-opus-4-5", date: nextDay)).utf8))
         try append.close()
         compare([(a, ["shared"]), (b, ["new", "resumed"]), (sub, ["sub"])])
+    }
+
+    @Test
+    func narrowClaudeDecoderMatchesLegacyFieldCoercion() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
+        let range = CostUsageScanner.CostUsageDayRange(since: day, until: day)
+        let base = Self.usageLine(id: "a", tokens: 10, timestamp: env.isoString(for: day))
+        let rawUsage = #""input_tokens":10"#
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        for usage in [
+            rawUsage,
+            #""input_tokens":12.9,"output_tokens":true"#,
+            #""input_tokens":10,"input_tokens":30"#,
+            #""input_tokens":10,"input_\u0074okens":30"#,
+        ] {
+            let file = try env.writeClaudeProjectFile(
+                relativePath: "p/numeric.jsonl", contents: base.replacingOccurrences(of: rawUsage, with: usage))
+            for filter in [CostUsageScanner.ClaudeLogProviderFilter.all, .excludeVertexAI] {
+                let old = CostUsageScanner.$useLegacyClaudeLineDecoder.withValue(true) {
+                    CostUsageScanner.parseClaudeFile(fileURL: file, range: range, providerFilter: filter)
+                }
+                let current = CostUsageScanner.parseClaudeFile(fileURL: file, range: range, providerFilter: filter)
+                #expect(try encoder.encode(current.rows) == encoder.encode(old.rows), Comment(rawValue: usage))
+            }
+        }
     }
 
     @Test
