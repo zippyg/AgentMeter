@@ -328,6 +328,41 @@ struct CostUsageScannerClaudeRegressionTests {
     }
 
     @Test
+    func claudeScanRecordsTheEndItReadWhenAWriteFollowsStat() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
+        let range = CostUsageScanner.CostUsageDayRange(since: day, until: day)
+        let timestamp = env.isoString(for: day)
+        let first = Self.usageLine(id: "a", tokens: 10, timestamp: timestamp)
+        let appended = Self.usageLine(id: "b", tokens: 20, timestamp: timestamp).dropLast()
+            .replacingOccurrences(of: #""id":"b","#, with: "")
+        let file = try env.writeClaudeProjectFile(relativePath: "p/racing.jsonl", contents: first)
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+
+        var options = CostUsageScanner.Options(claudeProjectsRoots: [env.claudeProjectsRoot], cacheRoot: env.cacheRoot)
+        options.refreshMinIntervalSeconds = 0
+        var checks = 0
+        let initial = try CostUsageScanner.loadClaudeDaily(
+            provider: .claude, range: range, now: day, options: options, checkCancellation: {
+                checks += 1
+                // Refresh, root, file enumeration, per-file processing, then the two chunk checks.
+                if checks == 6 { try handle.write(contentsOf: Data(appended.utf8)) }
+            })
+        #expect(initial.summary?.totalInputTokens == 30)
+        let cached = try #require(CostUsageCacheIO.load(provider: .claude, cacheRoot: env.cacheRoot).files.values.first)
+        #expect(cached.size == Int64(first.utf8.count + appended.utf8.count))
+        #expect(cached.parsedBytes == Int64(first.utf8.count))
+
+        let next = "\n" + Self.usageLine(id: "c", tokens: 40, timestamp: timestamp)
+        try handle.write(contentsOf: Data(next.utf8))
+        let grown = CostUsageScanner.loadDailyReport(provider: .claude, since: day, until: day, options: options)
+        #expect(grown.summary?.totalInputTokens == 70)
+    }
+
+    @Test
     func unterminatedClaudeRecordsAreRetriedAndCountedOnce() throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }

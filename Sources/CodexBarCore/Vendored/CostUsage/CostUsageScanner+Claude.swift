@@ -176,7 +176,8 @@ extension CostUsageScanner {
                 modelsDevCatalog: modelsDevCatalog,
                 modelsDevCacheRoot: modelsDevCacheRoot,
                 checkCancellation: nil))
-            ?? ClaudeParseResult(days: [:], rows: [], parsedBytes: startOffset, finalAccount: nil)
+            ?? ClaudeParseResult(
+                days: [:], rows: [], parsedBytes: startOffset, endOffset: startOffset, finalAccount: nil)
     }
 
     static func parseClaudeFileCancellable(
@@ -223,9 +224,9 @@ extension CostUsageScanner {
         let prefixBytes = maxLineBytes
         let costScale = 1_000_000_000.0
 
-        let parsedBytes: Int64
+        let position: CostUsageJsonl.ScanPosition
         do {
-            parsedBytes = try CostUsageJsonl.scan(
+            position = try CostUsageJsonl.scanToEnd(
                 fileURL: fileURL,
                 offset: startOffset,
                 maxLineBytes: maxLineBytes,
@@ -308,7 +309,7 @@ extension CostUsageScanner {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            parsedBytes = startOffset
+            position = .init(checkpoint: startOffset, endOffset: startOffset)
         }
 
         let rows = keyedRows.keys.sorted().compactMap { keyedRows[$0] } + unkeyedRows
@@ -325,7 +326,9 @@ extension CostUsageScanner {
             add(dayKey: row.dayKey, model: row.model, tokens: tokens, days: &days)
         }
 
-        return ClaudeParseResult(days: days, rows: rows, parsedBytes: parsedBytes, finalAccount: currentAccount)
+        return ClaudeParseResult(
+            days: days, rows: rows, parsedBytes: position.checkpoint, endOffset: position.endOffset,
+            finalAccount: currentAccount)
     }
 
     // The fallback remains the reference for older numeric shapes and arbitrary Vertex metadata.
@@ -803,7 +806,7 @@ extension CostUsageScanner {
                 let mergedRows = Self.mergeClaudeRows(existing: rows, delta: delta.rows)
                 state.cache.files[path] = Self.makeClaudeFileUsage(
                     mtimeMs: mtimeMs,
-                    size: size,
+                    size: delta.endOffset,
                     rows: mergedRows,
                     parsedBytes: delta.parsedBytes,
                     checkpointFingerprint: CostUsageJsonl.checkpointFingerprint(fileURL: url, offset: delta.parsedBytes),
@@ -822,7 +825,7 @@ extension CostUsageScanner {
             checkCancellation: state.checkCancellation)
         let usage = Self.makeClaudeFileUsage(
             mtimeMs: mtimeMs,
-            size: size,
+            size: parsed.endOffset,
             rows: parsed.rows,
             parsedBytes: parsed.parsedBytes,
             checkpointFingerprint: CostUsageJsonl.checkpointFingerprint(fileURL: url, offset: parsed.parsedBytes),

@@ -377,6 +377,7 @@ enum CostUsageScanner {
         let days: [String: [String: [Int]]]
         let rows: [ClaudeUsageRow]
         let parsedBytes: Int64
+        let endOffset: Int64
         let finalAccount: String?
     }
 

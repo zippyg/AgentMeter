@@ -61,6 +61,24 @@ package enum CostUsageJsonl {
         onLine: (Line) -> Void) throws
         -> Int64
     {
+        try self.scanToEnd(
+            fileURL: fileURL, offset: offset, maxLineBytes: maxLineBytes, prefixBytes: prefixBytes,
+            checkCancellation: checkCancellation, onLine: onLine).checkpoint
+    }
+
+    struct ScanPosition {
+        let checkpoint: Int64
+        let endOffset: Int64
+    }
+
+    static func scanToEnd(
+        fileURL: URL,
+        offset: Int64,
+        maxLineBytes: Int,
+        prefixBytes: Int,
+        checkCancellation: (() throws -> Void)?,
+        onLine: (Line) -> Void) throws -> ScanPosition
+    {
         let handle = try CostUsageLogFile.Reader(url: fileURL)
         defer { handle.close() }
 
@@ -135,6 +153,6 @@ package enum CostUsageJsonl {
             try checkCancellation?()
         }
 
-        return checkpoint
+        return ScanPosition(checkpoint: checkpoint, endOffset: startOffset + bytesRead)
     }
 }
