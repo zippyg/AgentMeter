@@ -13,6 +13,26 @@ package enum CostUsageJsonl {
         }
     }
 
+    /// Sample the beginning and the 256 bytes before a saved newline. This catches ordinary
+    /// truncate-and-regrow rewrites without reading the prefix on every append.
+    static func checkpointFingerprint(fileURL: URL, offset: Int64) -> UInt64? {
+        guard offset > 0, !CostUsageLogFile.isCompressed(fileURL),
+              let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+        defer { try? handle.close() }
+        do {
+            let tailSize = Int(min(256, offset))
+            let headSize = Int(min(64, offset - Int64(tailSize)))
+            let head = try handle.read(upToCount: headSize) ?? Data()
+            try handle.seek(toOffset: UInt64(offset) - UInt64(tailSize))
+            guard head.count == headSize,
+                  let tail = try handle.read(upToCount: tailSize), tail.count == tailSize, tail.last == 0x0A
+            else { return nil }
+            return (head + tail).reduce(0xcbf29ce484222325) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
+        } catch {
+            return nil
+        }
+    }
+
     @discardableResult
     package static func scan(
         fileURL: URL,

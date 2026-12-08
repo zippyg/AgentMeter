@@ -31,7 +31,8 @@ struct CostUsageScannerClaudeRegressionTests {
         #expect(inputTokens() == 10)
         try handle.seekToEnd()
         try handle.write(contentsOf: row("b", 20))
-        #expect(inputTokens() == 30)
+        // Growth on the same inode must see the rewritten 99-token row as well as the new 20-token row.
+        #expect(inputTokens() == 119)
         try handle.truncate(atOffset: 0)
         try handle.seek(toOffset: 0)
         try handle.write(contentsOf: row("c", 40))

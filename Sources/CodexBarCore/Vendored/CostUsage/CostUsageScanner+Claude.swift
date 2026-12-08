@@ -492,6 +492,7 @@ extension CostUsageScanner {
         size: Int64,
         rows: [ClaudeUsageRow],
         parsedBytes: Int64?,
+        checkpointFingerprint: UInt64?,
         finalAccount: String?,
         fileIdentity: String?) -> CostUsageFileUsage
     {
@@ -502,6 +503,7 @@ extension CostUsageScanner {
             parsedBytes: parsedBytes,
             claudeRows: rows)
         usage.finalClaudeAccount = finalAccount
+        usage.checkpointFingerprint = checkpointFingerprint
         usage.fileIdentity = fileIdentity
         return usage
     }
@@ -690,6 +692,9 @@ extension CostUsageScanner {
                 // on growth so even records without message IDs cannot be counted twice.
                 && size > cached.size && startOffset > 0 && startOffset == cached.size
                 && cached.claudeRows != nil
+                && cached.checkpointFingerprint.map {
+                    $0 == CostUsageJsonl.checkpointFingerprint(fileURL: url, offset: startOffset)
+                } == true
             if canIncremental {
                 let delta = try Self.parseClaudeFileCancellable(
                     fileURL: url,
@@ -706,6 +711,7 @@ extension CostUsageScanner {
                     size: size,
                     rows: mergedRows,
                     parsedBytes: delta.parsedBytes,
+                    checkpointFingerprint: CostUsageJsonl.checkpointFingerprint(fileURL: url, offset: delta.parsedBytes),
                     finalAccount: delta.finalAccount,
                     fileIdentity: identity)
                 return
@@ -724,6 +730,7 @@ extension CostUsageScanner {
             size: size,
             rows: parsed.rows,
             parsedBytes: parsed.parsedBytes,
+            checkpointFingerprint: CostUsageJsonl.checkpointFingerprint(fileURL: url, offset: parsed.parsedBytes),
             finalAccount: parsed.finalAccount,
             fileIdentity: identity)
         state.cache.files[path] = usage

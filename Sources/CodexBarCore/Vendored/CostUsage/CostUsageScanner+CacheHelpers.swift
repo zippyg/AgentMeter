@@ -734,7 +734,9 @@ extension CostUsageScanner {
             && cached.forkedFromId == nil
             // Offsets count decompressed bytes, so a changed compressed log is read again in full.
             && !CostUsageLogFile.isCompressed(input.fileURL)
-        guard canIncremental else { return false }
+        guard canIncremental, let fingerprint = cached.checkpointFingerprint,
+              fingerprint == CostUsageJsonl.checkpointFingerprint(fileURL: input.fileURL, offset: startOffset)
+        else { return false }
 
         let delta = try Self.parseCodexFileCancellable(
             fileURL: input.fileURL,
@@ -806,6 +808,8 @@ extension CostUsageScanner {
             codexTurnIDs: Self.mergeCodexTurnIDs(migratedCached.codexTurnIDs, rows: delta.rows),
             codexRows: migratedCached.codexRows)
         cache.files[input.metadata.path]?.fileIdentity = input.metadata.fileId
+        cache.files[input.metadata.path]?.checkpointFingerprint = CostUsageJsonl.checkpointFingerprint(
+            fileURL: input.fileURL, offset: delta.parsedBytes)
         Self.rememberScannedCodexFile(
             fileURL: input.fileURL,
             metadata: input.metadata,
@@ -830,7 +834,22 @@ extension CostUsageScanner {
             guard input.metadata.size >= cached.size,
                   cached.fileIdentity == nil || cached.fileIdentity == input.metadata.fileId
             else { return nil }
+            if !context.dropDeferredCodexRows, let fingerprint = cached.checkpointFingerprint,
+               fingerprint != CostUsageJsonl.checkpointFingerprint(
+                   fileURL: input.fileURL, offset: cached.parsedBytes ?? cached.size)
+            {
+                return nil
+            }
             return cached
+        }
+        if prior == nil, !context.dropDeferredCodexRows,
+           input.cached?.days.keys.contains(where: {
+               $0 < context.range.scanSinceKey || $0 > context.range.scanUntilKey
+           }) == true
+        {
+            // A narrow reparse cannot recover the replaced file's older rows or their priority
+            // pricing. Request them again the next time a wider report is needed.
+            state.lostDaysOutsideScanWindow = true
         }
         let migratedCached = prior.map { Self.codexFileUsageWithCostCache($0, context: context) }
         var usageDays = context.dropDeferredCodexRows
@@ -914,6 +933,8 @@ extension CostUsageScanner {
                 : Self.mergeCodexTurnIDs(migratedCached?.codexTurnIDs, rows: parsed.rows),
             codexRows: context.dropDeferredCodexRows ? nil : migratedCached?.codexRows)
         cache.files[input.metadata.path]?.fileIdentity = input.metadata.fileId
+        cache.files[input.metadata.path]?.checkpointFingerprint = CostUsageJsonl.checkpointFingerprint(
+            fileURL: input.fileURL, offset: parsed.parsedBytes)
         Self.applyFileDays(cache: &cache, fileDays: cache.files[input.metadata.path]?.days ?? [:], sign: 1)
         Self.rememberScannedCodexFile(
             fileURL: input.fileURL,

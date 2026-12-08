@@ -80,6 +80,7 @@ enum CostUsageScanner {
     struct CodexScanState {
         var seenSessionIds: Set<CodexRolloutIdentity> = []
         var seenFileIds: Set<String> = []
+        var lostDaysOutsideScanWindow = false
     }
 
     private struct CodexTimestampedTotals {
@@ -2553,7 +2554,7 @@ enum CostUsageScanner {
             }
 
             let shouldRetainWiderWindow = !options.forceRescan && !plan.pricingChanged && !plan
-                .priorityMetadataChanged && !plan.needsTurnIDCacheMigration
+                .priorityMetadataChanged && !plan.needsTurnIDCacheMigration && !scanState.lostDaysOutsideScanWindow
             let retainedSinceKey = shouldRetainWiderWindow
                 ? [cachedSinceKey, range.scanSinceKey].compactMap(\.self).min() ?? range.scanSinceKey
                 : range.scanSinceKey

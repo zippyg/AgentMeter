@@ -405,6 +405,7 @@ struct CostUsageFileUsage: Codable {
     var size: Int64
     var days: [String: [String: [Int]]]
     var parsedBytes: Int64?
+    var checkpointFingerprint: UInt64?
     var fileIdentity: String?
     var finalClaudeAccount: String?
     var lastModel: String?
