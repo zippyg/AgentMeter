@@ -49,6 +49,76 @@ struct CostUsageScannerClaudeRegressionTests {
     }
 
     @Test
+    func claudeCachedTotalsMatchTheOriginalRowPathThroughTranscriptChanges() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
+        let nextDay = day.addingTimeInterval(86_400)
+        let range = CostUsageScanner.CostUsageDayRange(since: day, until: nextDay)
+        var options = CostUsageScanner.Options(
+            claudeProjectsRoots: [env.claudeProjectsRoot], cacheRoot: env.cacheRoot,
+            claudeLogProviderFilter: .excludeVertexAI)
+        options.refreshMinIntervalSeconds = 0
+
+        func row(
+            _ id: String, _ tokens: Int, model: String = "claude-sonnet-4-5",
+            date: Date, request: Bool = true, session: String = "original", sidechain: Bool = false)
+            -> String
+        {
+            let requestField = request ? #""request_id":"req_\#(id)","# : ""
+            return #"{"type":"assistant","timestamp":"\#(env.isoString(for: date))",\#(requestField)"isSidechain":\#(sidechain),"metadata":{"sessionId":"\#(session)"},"message":{"id":"\#(id)","model":"\#(model)","usage":{"input_tokens":\#(tokens),"output_tokens":7,"cache_read_input_tokens":11,"cache_creation_input_tokens":13,"cache_creation":{"ephemeral_1h_input_tokens":5}}}}"# + "\n"
+        }
+
+        let shared = row("shared", 10, date: day, request: false)
+        let a = try env.writeClaudeProjectFile(
+            relativePath: "project/a.jsonl",
+            contents: shared + row("removed", 20, model: "claude-opus-4-5", date: nextDay))
+        let b = try env.writeClaudeProjectFile(
+            relativePath: "project/b.jsonl",
+            contents: row("shared", 99, date: day) + row("resumed", 30, date: day))
+        let sub = try env.writeClaudeProjectFile(
+            relativePath: "project/thread/subagents/c.jsonl",
+            contents: row("shared", 199, date: day, session: "fork", sidechain: true)
+                + row("sub", 40, model: "claude-opus-4-5", date: nextDay, sidechain: true))
+
+        func compare(_ winners: [(URL, Set<String>)]) {
+            // Full parsing and explicit winners reproduce the original row path for this corpus.
+            // Flatten in the original file and row order so Double sums are compared exactly.
+            let originalRows = winners.flatMap { file, ids in
+                CostUsageScanner.parseClaudeFile(
+                    fileURL: file, range: range, providerFilter: .excludeVertexAI).rows.filter {
+                    $0.messageId.map(ids.contains) == true
+                }
+            }
+            var reference = CostUsageCache()
+            reference.files["already-reconciled.jsonl"] = .init(
+                mtimeUnixMs: 0, size: 0, days: [:], claudeRows: .init(originalRows))
+            let expected = CostUsageScanner.buildClaudeReportFromCache(cache: reference, range: range)
+            let actual = CostUsageScanner.loadDailyReport(
+                provider: .claude, since: day, until: nextDay, now: nextDay, options: options)
+            #expect(!expected.data.isEmpty)
+            #expect(actual.data == expected.data)
+            #expect(actual.summary == expected.summary)
+        }
+
+        // The parent wins even though its request ID is present only in the copy.
+        compare([(a, ["removed", "shared"]), (b, ["resumed"]), (sub, ["sub"])])
+
+        let compact = try FileHandle(forWritingTo: a)
+        try compact.truncate(atOffset: 0)
+        try compact.write(contentsOf: Data(shared.utf8))
+        try compact.close()
+        compare([(a, ["shared"]), (b, ["resumed"]), (sub, ["sub"])])
+
+        let append = try FileHandle(forWritingTo: b)
+        try append.seekToEnd()
+        try append.write(contentsOf: Data((
+            row("resumed", 60, date: day) + row("new", 70, model: "claude-opus-4-5", date: nextDay)).utf8))
+        try append.close()
+        compare([(a, ["shared"]), (b, ["new", "resumed"]), (sub, ["sub"])])
+    }
+
+    @Test
     func unterminatedClaudeRecordsAreRetriedAndCountedOnce() throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }

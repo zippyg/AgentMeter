@@ -412,8 +412,8 @@ extension CostUsageScanner {
     }
 
     private static func claudeRowWins(
-        lhs: (path: String, row: ClaudeUsageRow),
-        rhs: (path: String, row: ClaudeUsageRow)) -> Bool
+        lhs: (file: UInt32, row: ClaudeUsageRow),
+        rhs: (file: UInt32, row: ClaudeUsageRow)) -> Bool
     {
         if lhs.row.isSidechain != rhs.row.isSidechain {
             return rhs.row.isSidechain
@@ -421,11 +421,15 @@ extension CostUsageScanner {
         if lhs.row.pathRole != rhs.row.pathRole {
             return rhs.row.pathRole == .subagent
         }
-        return lhs.path < rhs.path
+        return lhs.file < rhs.file
+    }
+
+    private struct ClaudeRowLocation: Equatable {
+        let file: UInt32
+        let row: UInt32
     }
 
     private static func forEachReconciledClaudeRow(cache: CostUsageCache, visit: (ClaudeUsageRow) -> Void) {
-        var winners: [ClaudeRowKey: (path: String, index: Int)] = [:]
         // Only request-less rows need aliases. Most current logs always include request IDs.
         var unresolved: Set<ClaudeRowKey> = []
         for file in cache.files.values {
@@ -460,31 +464,49 @@ extension CostUsageScanner {
             return row.requestId == nil ? sessionRequests[key] ?? key : key
         }
 
-        let paths = cache.files.keys.sorted()
-        for path in paths {
-            guard let fileRows = cache.files[path]?.claudeRows else { continue }
-            for (index, row) in fileRows.enumerated() {
-                guard let canonicalKey = resolvedKey(row) else {
+        // Sorted file numbers preserve the original path tie-break without storing paths in the index.
+        let files = cache.files.keys.sorted().compactMap { cache.files[$0]?.claudeRows }
+        var winners: [Int: ClaudeRowLocation] = [:]
+        var collisions: [ClaudeRowKey: ClaudeRowLocation] = [:]
+
+        func cachedRow(_ location: ClaudeRowLocation) -> ClaudeUsageRow {
+            files[Int(location.file)][Int(location.row)]
+        }
+
+        for (file, rows) in files.enumerated() {
+            for (index, row) in rows.enumerated() {
+                guard let key = resolvedKey(row) else {
                     visit(row)
                     continue
                 }
-                if let existing = winners[canonicalKey],
-                   let existingRow = cache.files[existing.path]?.claudeRows?[existing.index],
-                   !Self.claudeRowWins(lhs: (path, row), rhs: (existing.path, existingRow))
-                {
+                let hash = key.hashValue
+                let candidate = ClaudeRowLocation(file: UInt32(file), row: UInt32(index))
+                guard let existing = winners[hash] else {
+                    winners[hash] = candidate
                     continue
                 }
-                winners[canonicalKey] = (path, index)
+                let existingRow = cachedRow(existing)
+                if resolvedKey(existingRow) == key {
+                    if Self.claudeRowWins(lhs: (candidate.file, row), rhs: (existing.file, existingRow)) {
+                        winners[hash] = candidate
+                    }
+                } else if let other = collisions[key] {
+                    if Self.claudeRowWins(lhs: (candidate.file, row), rhs: (other.file, cachedRow(other))) {
+                        collisions[key] = candidate
+                    }
+                } else {
+                    collisions[key] = candidate
+                }
             }
         }
 
-        // Keep traversal deterministic without sorting a second copy of every message key.
-        for path in paths {
-            guard let fileRows = cache.files[path]?.claudeRows else { continue }
-            for (index, row) in fileRows.enumerated() {
-                guard let key = resolvedKey(row), let winner = winners[key],
-                      winner.path == path, winner.index == index else { continue }
-                visit(row)
+        for (file, rows) in files.enumerated() {
+            for (index, row) in rows.enumerated() {
+                guard let key = resolvedKey(row) else { continue }
+                let candidate = ClaudeRowLocation(file: UInt32(file), row: UInt32(index))
+                if winners[key.hashValue] == candidate || collisions[key] == candidate {
+                    visit(row)
+                }
             }
         }
     }
