@@ -45,6 +45,48 @@ extension CostUsageScanner {
                 self.isSidechain = row.isSidechain
                 self.pathRole = row.pathRole
             }
+
+            // The cache only needs the values. An unkeyed row keeps its JSON parse table
+            // small even for long transcripts with tens of thousands of messages.
+            init(from decoder: Decoder) throws {
+                var fields = try decoder.unkeyedContainer()
+                self.day = try fields.decode(Int32.self)
+                self.model = try fields.decode(Int32.self)
+                self.session = try fields.decode(Int32.self)
+                self.message = try fields.decode(Int32.self)
+                self.request = try fields.decode(Int32.self)
+                self.account = try fields.decode(Int32.self)
+                self.timestamp = try fields.decode(Int64?.self)
+                self.input = try fields.decode(Int.self)
+                self.cacheRead = try fields.decode(Int.self)
+                self.cacheCreate = try fields.decode(Int.self)
+                self.cacheCreate1h = try fields.decode(Int?.self)
+                self.output = try fields.decode(Int.self)
+                self.costNanos = try fields.decode(Int.self)
+                self.costPriced = try fields.decode(Bool?.self)
+                self.isSidechain = try fields.decode(Bool.self)
+                self.pathRole = try fields.decode(ClaudePathRole.self)
+            }
+
+            func encode(to encoder: Encoder) throws {
+                var fields = encoder.unkeyedContainer()
+                try fields.encode(self.day)
+                try fields.encode(self.model)
+                try fields.encode(self.session)
+                try fields.encode(self.message)
+                try fields.encode(self.request)
+                try fields.encode(self.account)
+                try fields.encode(self.timestamp)
+                try fields.encode(self.input)
+                try fields.encode(self.cacheRead)
+                try fields.encode(self.cacheCreate)
+                try fields.encode(self.cacheCreate1h)
+                try fields.encode(self.output)
+                try fields.encode(self.costNanos)
+                try fields.encode(self.costPriced)
+                try fields.encode(self.isSidechain)
+                try fields.encode(self.pathRole)
+            }
         }
 
         struct IdentifierDigest: Hashable {
@@ -131,6 +173,16 @@ extension CostUsageScanner {
             var builder = Builder()
             builder.rows.reserveCapacity(rows.count)
             for row in rows { builder.append(row) }
+            self.init(builder)
+        }
+
+        init<S: Sequence>(keyedRows: S, unkeyedRows: [ClaudeUsageRow], count: Int)
+            where S.Element == ClaudeUsageRow
+        {
+            var builder = Builder()
+            builder.rows.reserveCapacity(count)
+            for row in keyedRows { builder.append(row) }
+            for row in unkeyedRows { builder.append(row) }
             self.init(builder)
         }
 

@@ -21,8 +21,8 @@ enum CostUsageCacheIO {
             // 12: resumed rollouts share a session ID but have distinct metadata timestamps.
             12
         case .claude, .vertexai:
-            // 9: packed Claude rows refer to an uncompressed, memory-mapped identifier table.
-            9
+            // 10: packed Claude rows use unkeyed records and memory-mapped identifiers.
+            10
         default:
             1
         }

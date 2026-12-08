@@ -15,8 +15,8 @@ struct CostUsageCacheTests {
         let vertexURL = CostUsageCacheIO.cacheFileURL(provider: .vertexai, cacheRoot: root)
 
         #expect(codexURL.lastPathComponent == "codex-v12.json")
-        #expect(claudeURL.lastPathComponent == "claude-v9.json.lzfse")
-        #expect(vertexURL.lastPathComponent == "vertexai-v9.json.lzfse")
+        #expect(claudeURL.lastPathComponent == "claude-v10.json.lzfse")
+        #expect(vertexURL.lastPathComponent == "vertexai-v10.json.lzfse")
     }
 
     @Test

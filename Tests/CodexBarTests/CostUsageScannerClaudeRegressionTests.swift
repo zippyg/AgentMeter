@@ -213,7 +213,7 @@ struct CostUsageScannerClaudeRegressionTests {
                     let rows = CostUsageScanner.parseClaudeFile(
                         fileURL: file, range: range, providerFilter: .excludeVertexAI).rows
                     reference.files[file.path] = .init(
-                        mtimeUnixMs: 0, size: 0, days: [:], claudeRows: .init(rows))
+                        mtimeUnixMs: 0, size: 0, days: [:], claudeRows: rows)
                 }
                 return reference
             }
@@ -278,7 +278,7 @@ struct CostUsageScannerClaudeRegressionTests {
         ] {
             let file = try env.writeClaudeProjectFile(relativePath: "p/\(path).jsonl", contents: lines)
             let rows = CostUsageScanner.parseClaudeFile(fileURL: file, range: range, providerFilter: .all).rows
-            cache.files[file.path] = .init(mtimeUnixMs: 0, size: 0, days: [:], claudeRows: .init(rows))
+            cache.files[file.path] = .init(mtimeUnixMs: 0, size: 0, days: [:], claudeRows: rows)
         }
         CostUsageCacheIO.save(provider: .claude, cache: cache, cacheRoot: env.cacheRoot)
         cache = try CostUsageCacheIO.read(at: CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: env.cacheRoot))
@@ -371,7 +371,7 @@ struct CostUsageScannerClaudeRegressionTests {
         let first = Self.usageLine(id: "a", tokens: 10, timestamp: timestamp)
         let appended = Self.usageLine(id: "b", tokens: 20, timestamp: timestamp).dropLast()
             .replacingOccurrences(of: #""id":"b","#, with: "")
-        let file = try env.writeClaudeProjectFile(relativePath: "p/racing.jsonl", contents: first)
+        let file = try env.writeClaudeProjectFile(relativePath: "racing.jsonl", contents: first)
         let handle = try FileHandle(forWritingTo: file)
         defer { try? handle.close() }
         try handle.seekToEnd()
@@ -394,6 +394,42 @@ struct CostUsageScannerClaudeRegressionTests {
         try handle.write(contentsOf: Data(next.utf8))
         let grown = CostUsageScanner.loadDailyReport(provider: .claude, since: day, until: day, options: options)
         #expect(grown.summary?.totalInputTokens == 70)
+    }
+
+    @Test
+    func claudeRetriesAnIncompleteReadWithoutReplayingKeylessRows() throws {
+        struct ReadError: Error {}
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
+        let range = CostUsageScanner.CostUsageDayRange(since: day, until: day)
+        let timestamp = env.isoString(for: day)
+        let first = Self.usageLine(id: "a", tokens: 10, timestamp: timestamp)
+        let file = try env.writeClaudeProjectFile(relativePath: "read-error.jsonl", contents: first)
+        var options = CostUsageScanner.Options(claudeProjectsRoots: [env.claudeProjectsRoot], cacheRoot: env.cacheRoot)
+        options.refreshMinIntervalSeconds = 0
+        func total() -> Int? {
+            CostUsageScanner.loadDailyReport(
+                provider: .claude, since: day, until: day, now: day, options: options).summary?.totalInputTokens
+        }
+        #expect(total() == 10)
+        let appended = Self.usageLine(id: "b", tokens: 20, timestamp: timestamp)
+            .replacingOccurrences(of: #""id":"b","#, with: "")
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        let padding = String(repeating: " ", count: 256 * 1024) + "\n"
+        try handle.write(contentsOf: Data((
+            appended + padding + Self.usageLine(id: "c", tokens: 40, timestamp: timestamp)).utf8))
+        try handle.close()
+
+        var checks = 0
+        let interrupted = try CostUsageScanner.loadClaudeDaily(
+            provider: .claude, range: range, now: day, options: options, checkCancellation: {
+                checks += 1
+                if checks == 7 { throw ReadError() }
+            })
+        #expect(interrupted.summary?.totalInputTokens == 30)
+        #expect(total() == 70)
     }
 
     @Test

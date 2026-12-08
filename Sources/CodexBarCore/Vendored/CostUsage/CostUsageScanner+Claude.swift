@@ -177,7 +177,7 @@ extension CostUsageScanner {
                 modelsDevCacheRoot: modelsDevCacheRoot,
                 checkCancellation: nil))
             ?? ClaudeParseResult(
-                days: [:], rows: [], parsedBytes: startOffset, endOffset: startOffset, finalAccount: nil)
+                days: [:], rows: .init([]), parsedBytes: startOffset, endOffset: nil, finalAccount: nil)
     }
 
     static func parseClaudeFileCancellable(
@@ -224,7 +224,7 @@ extension CostUsageScanner {
         let prefixBytes = maxLineBytes
         let costScale = 1_000_000_000.0
 
-        let position: CostUsageJsonl.ScanPosition
+        let position: CostUsageJsonl.ScanPosition?
         do {
             position = try CostUsageJsonl.scanToEnd(
                 fileURL: fileURL,
@@ -309,25 +309,28 @@ extension CostUsageScanner {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            position = .init(checkpoint: startOffset, endOffset: startOffset)
+            position = nil
         }
 
-        let rows = keyedRows.keys.sorted().compactMap { keyedRows[$0] } + unkeyedRows
+        let rows = Self.packClaudeRows(keyedRows: keyedRows, unkeyedRows: unkeyedRows)
         var days: [String: [String: [Int]]] = [:]
-        for row in includeDayTotals ? rows : [] {
-            let tokens = ClaudeTokens(
-                input: row.input,
-                cacheRead: row.cacheRead,
-                cacheCreate: row.cacheCreate,
-                cacheCreate1h: row.cacheCreate1h ?? 0,
-                output: row.output,
-                costNanos: row.costNanos,
-                costPriced: row.costPriced ?? (row.costNanos > 0))
-            add(dayKey: row.dayKey, model: row.model, tokens: tokens, days: &days)
+        if includeDayTotals {
+            for index in rows.indices {
+                let row = rows.row(at: index, includeIdentifiers: false)
+                let tokens = ClaudeTokens(
+                    input: row.input,
+                    cacheRead: row.cacheRead,
+                    cacheCreate: row.cacheCreate,
+                    cacheCreate1h: row.cacheCreate1h ?? 0,
+                    output: row.output,
+                    costNanos: row.costNanos,
+                    costPriced: row.costPriced ?? (row.costNanos > 0))
+                add(dayKey: row.dayKey, model: row.model, tokens: tokens, days: &days)
+            }
         }
 
         return ClaudeParseResult(
-            days: days, rows: rows, parsedBytes: position.checkpoint, endOffset: position.endOffset,
+            days: days, rows: rows, parsedBytes: position?.checkpoint ?? startOffset, endOffset: position?.endOffset,
             finalAccount: currentAccount)
     }
 
@@ -478,7 +481,7 @@ extension CostUsageScanner {
         return nil
     }
 
-    private static func mergeClaudeRows(existing: ClaudeStoredRows, delta: [ClaudeUsageRow]) -> [ClaudeUsageRow] {
+    private static func mergeClaudeRows(existing: ClaudeStoredRows, delta: ClaudeStoredRows) -> ClaudeStoredRows {
         var keyedRows: [ClaudeRowKey: ClaudeUsageRow] = [:]
         var unkeyedRows: [ClaudeUsageRow] = []
 
@@ -497,7 +500,16 @@ extension CostUsageScanner {
             }
         }
 
-        return keyedRows.keys.sorted().compactMap { keyedRows[$0] } + unkeyedRows
+        return Self.packClaudeRows(keyedRows: keyedRows, unkeyedRows: unkeyedRows)
+    }
+
+    private static func packClaudeRows(
+        keyedRows: [ClaudeRowKey: ClaudeUsageRow], unkeyedRows: [ClaudeUsageRow]) -> ClaudeStoredRows
+    {
+        ClaudeStoredRows(
+            keyedRows: keyedRows.keys.sorted().lazy.compactMap { keyedRows[$0] },
+            unkeyedRows: unkeyedRows,
+            count: keyedRows.count + unkeyedRows.count)
     }
 
     private static func claudeRowWins(
@@ -647,7 +659,7 @@ extension CostUsageScanner {
     private static func makeClaudeFileUsage(
         mtimeMs: Int64,
         size: Int64,
-        rows: [ClaudeUsageRow],
+        rows: ClaudeStoredRows,
         parsedBytes: Int64?,
         checkpointFingerprint: UInt64?,
         finalAccount: String?,
@@ -658,7 +670,7 @@ extension CostUsageScanner {
             size: size,
             days: [:],
             parsedBytes: parsedBytes,
-            claudeRows: ClaudeStoredRows(rows))
+            claudeRows: rows)
         usage.finalClaudeAccount = finalAccount
         usage.checkpointFingerprint = checkpointFingerprint
         usage.fileIdentity = fileIdentity
@@ -845,9 +857,11 @@ extension CostUsageScanner {
                     includeDayTotals: false,
                     checkCancellation: state.checkCancellation)
                 let mergedRows = Self.mergeClaudeRows(existing: rows, delta: delta.rows)
+                // A failed read can have emitted keyless rows. Mark its size unknown so
+                // the next scan replaces the whole file instead of replaying the same rows.
                 state.cache.files[path] = Self.makeClaudeFileUsage(
                     mtimeMs: mtimeMs,
-                    size: delta.endOffset,
+                    size: delta.endOffset ?? 0,
                     rows: mergedRows,
                     parsedBytes: delta.parsedBytes,
                     checkpointFingerprint: CostUsageJsonl.checkpointFingerprint(fileURL: url, offset: delta.parsedBytes),
@@ -866,7 +880,7 @@ extension CostUsageScanner {
             checkCancellation: state.checkCancellation)
         let usage = Self.makeClaudeFileUsage(
             mtimeMs: mtimeMs,
-            size: parsed.endOffset,
+            size: parsed.endOffset ?? 0,
             rows: parsed.rows,
             parsedBytes: parsed.parsedBytes,
             checkpointFingerprint: CostUsageJsonl.checkpointFingerprint(fileURL: url, offset: parsed.parsedBytes),
@@ -917,20 +931,22 @@ extension CostUsageScanner {
         else { return }
 
         for case let url as URL in enumerator {
-            try state.checkCancellation?()
-            guard url.pathExtension.lowercased() == "jsonl" else { continue }
-            guard let values = try? url.resourceValues(forKeys: Set(keys)) else { continue }
-            guard values.isRegularFile == true else { continue }
-            let size = Int64(values.fileSize ?? 0)
-            if size <= 0 { continue }
+            try autoreleasepool {
+                try state.checkCancellation?()
+                guard url.pathExtension.lowercased() == "jsonl" else { return }
+                guard let values = try? url.resourceValues(forKeys: Set(keys)) else { return }
+                guard values.isRegularFile == true else { return }
+                let size = Int64(values.fileSize ?? 0)
+                guard size > 0 else { return }
 
-            let mtime = values.contentModificationDate?.timeIntervalSince1970 ?? 0
-            let mtimeMs = Int64(mtime * 1000)
-            try Self.processClaudeFile(
-                url: url,
-                size: size,
-                mtimeMs: mtimeMs,
-                state: state)
+                let mtime = values.contentModificationDate?.timeIntervalSince1970 ?? 0
+                let mtimeMs = Int64(mtime * 1000)
+                try Self.processClaudeFile(
+                    url: url,
+                    size: size,
+                    mtimeMs: mtimeMs,
+                    state: state)
+            }
         }
 
         // Root mtime caching removed — see comment above.
@@ -998,12 +1014,16 @@ extension CostUsageScanner {
                 .claude, roots: roots, files: cache.files,
                 at: Date(timeIntervalSince1970: Double(cache.lastScanUnixMs) / 1000))
         }
-        let report = Self.buildClaudeReport(cache: &cache, range: range, pricing: pricing)
+        let report = autoreleasepool {
+            Self.buildClaudeReport(cache: &cache, range: range, pricing: pricing)
+        }
         if shouldRefresh {
             Self.pruneDays(cache: &cache, sinceKey: range.scanSinceKey, untilKey: range.scanUntilKey)
         }
         if shouldRefresh || needsMigration {
             try checkCancellation?()
+            // Release scratch pages from decoding and reconciliation before compressing the file.
+            CostUsageScanExecutor.releaseFreeMallocPages()
             CostUsageCacheIO.save(provider: provider, cache: cache, cacheRoot: options.cacheRoot)
         }
         return report
