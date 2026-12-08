@@ -44,6 +44,35 @@ struct CostUsageScannerClaudeRegressionTests {
         #expect(inputTokens() == 110)
     }
 
+    @Test
+    func claudeIncrementalScanDetectsARewriteInTheMiddle() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
+        let timestamp = env.isoString(for: day)
+        let row = Self.usageLine(id: "middle", tokens: 10, timestamp: timestamp)
+        let token = try #require(row.range(of: "10}}"))
+        let head = String(repeating: " ", count: 600) + "\n"
+        let tokenOffset = head.utf8.count + row[..<token.lowerBound].utf8.count
+        let tail = String(repeating: " ", count: 2 * tokenOffset - head.utf8.count - row.utf8.count - 1)
+        let file = try env.writeClaudeProjectFile(relativePath: "p/rewrite.jsonl", contents: head + row + tail + "\n")
+        var options = CostUsageScanner.Options(claudeProjectsRoots: [env.claudeProjectsRoot], cacheRoot: env.cacheRoot)
+        options.refreshMinIntervalSeconds = 0
+        func total() -> Int? {
+            CostUsageScanner.loadDailyReport(
+                provider: .claude, since: day, until: day, now: day, options: options).summary?.totalInputTokens
+        }
+        #expect(total() == 10)
+
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(tokenOffset))
+        try handle.write(contentsOf: Data("90".utf8))
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(Self.usageLine(id: "new", tokens: 20, timestamp: timestamp).utf8))
+        #expect(total() == 110)
+    }
+
     private static func usageLine(id: String, tokens: Int, timestamp: String) -> String {
         #"{"type":"assistant","timestamp":"\#(timestamp)","message":{"id":"\#(id)","model":"claude-sonnet-4-5","usage":{"input_tokens":\#(tokens)}},"sessionId":"synthetic"}"# + "\n"
     }
