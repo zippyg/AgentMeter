@@ -351,6 +351,7 @@ extension StatusItemController {
     func startMenuBarVisibilityWatchdog() {
         guard !SettingsStore.isRunningTests else { return }
         self.menuBarVisibilityWatchdogTask?.cancel()
+        // The system may hide or detach an item without delivering a display-change notification.
         self.menuBarVisibilityWatchdogTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 do {

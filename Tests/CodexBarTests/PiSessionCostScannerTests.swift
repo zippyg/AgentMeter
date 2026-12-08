@@ -658,8 +658,8 @@ struct PiSessionCostScannerTests {
         #expect(FileManager.default.fileExists(atPath: newCacheURL.path))
         let newCache = PiSessionCostCacheIO.load(cacheRoot: env.cacheRoot)
         let rebuilt = newCache.daysByProvider[UsageProvider.claude.rawValue]?[dayKey]?[model]
-        #expect(newCacheURL.lastPathComponent == "pi-sessions-v3.json")
-        #expect(newCache.version == 3)
+        #expect(newCacheURL.lastPathComponent == "pi-sessions-v4.json")
+        #expect(newCache.version == 4)
         #expect(rebuilt?.usageSampleCount == 2)
         #expect(rebuilt?.costSampleCount == 2)
     }

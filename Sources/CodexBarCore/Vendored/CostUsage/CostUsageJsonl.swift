@@ -4,6 +4,33 @@ package enum CostUsageJsonl {
     package struct Line {
         package let bytes: Data
         package let wasTruncated: Bool
+        let isUnterminated: Bool
+
+        init(bytes: Data, wasTruncated: Bool, isUnterminated: Bool = false) {
+            self.bytes = bytes
+            self.wasTruncated = wasTruncated
+            self.isUnterminated = isUnterminated
+        }
+    }
+
+    /// Sample the beginning and the 256 bytes before a saved newline. This catches ordinary
+    /// truncate-and-regrow rewrites without reading the prefix on every append.
+    static func checkpointFingerprint(fileURL: URL, offset: Int64) -> UInt64? {
+        guard offset > 0, !CostUsageLogFile.isCompressed(fileURL),
+              let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+        defer { try? handle.close() }
+        do {
+            let tailSize = Int(min(256, offset))
+            let headSize = Int(min(64, offset - Int64(tailSize)))
+            let head = try handle.read(upToCount: headSize) ?? Data()
+            try handle.seek(toOffset: UInt64(offset) - UInt64(tailSize))
+            guard head.count == headSize,
+                  let tail = try handle.read(upToCount: tailSize), tail.count == tailSize, tail.last == 0x0A
+            else { return nil }
+            return (head + tail).reduce(0xcbf29ce484222325) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
+        } catch {
+            return nil
+        }
     }
 
     @discardableResult
@@ -47,6 +74,7 @@ package enum CostUsageJsonl {
         var lineBytes = 0
         var truncated = false
         var bytesRead: Int64 = 0
+        var checkpoint = startOffset
 
         func appendSegment(_ bytes: UnsafePointer<UInt8>, count: Int) {
             guard count > 0 else { return }
@@ -62,10 +90,9 @@ package enum CostUsageJsonl {
             }
         }
 
-        func flushLine() {
+        func flushLine(isUnterminated: Bool = false) {
             guard lineBytes > 0 else { return }
-            let line = Line(bytes: current, wasTruncated: truncated)
-            onLine(line)
+            onLine(Line(bytes: current, wasTruncated: truncated, isUnterminated: isUnterminated))
             current.removeAll(keepingCapacity: true)
             lineBytes = 0
             truncated = false
@@ -76,34 +103,38 @@ package enum CostUsageJsonl {
             let reachedEOF = try autoreleasepool {
                 let chunk = try handle.read(upToCount: 256 * 1024) ?? Data()
                 if chunk.isEmpty {
-                    flushLine()
+                    // Readers can still use a complete final record with no newline. Keep the
+                    // incremental checkpoint before it so a write in progress is never lost.
+                    flushLine(isUnterminated: true)
                     return true
                 }
 
                 try checkCancellation?()
-                bytesRead += Int64(chunk.count)
                 chunk.withUnsafeBytes { rawBuffer in
                     guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
                     var segmentStart = 0
-                    var index = 0
-                    while index < rawBuffer.count {
-                        if base[index] == 0x0A {
-                            appendSegment(base.advanced(by: segmentStart), count: index - segmentStart)
-                            flushLine()
-                            segmentStart = index + 1
-                        }
-                        index += 1
+                    while segmentStart < rawBuffer.count,
+                          let newline = memchr(base.advanced(by: segmentStart), 0x0A, rawBuffer.count - segmentStart)
+                    {
+                        let index = base.distance(to: newline.assumingMemoryBound(to: UInt8.self))
+                        appendSegment(base.advanced(by: segmentStart), count: index - segmentStart)
+                        flushLine()
+                        segmentStart = index + 1
+                    }
+                    if segmentStart > 0 {
+                        checkpoint = startOffset + bytesRead + Int64(segmentStart)
                     }
                     if segmentStart < rawBuffer.count {
                         appendSegment(base.advanced(by: segmentStart), count: rawBuffer.count - segmentStart)
                     }
                 }
+                bytesRead += Int64(chunk.count)
                 return false
             }
             if reachedEOF { break }
             try checkCancellation?()
         }
 
-        return startOffset + bytesRead
+        return checkpoint
     }
 }

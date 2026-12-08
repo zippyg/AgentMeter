@@ -80,6 +80,7 @@ enum CostUsageScanner {
     struct CodexScanState {
         var seenSessionIds: Set<CodexRolloutIdentity> = []
         var seenFileIds: Set<String> = []
+        var lostDaysOutsideScanWindow = false
     }
 
     private struct CodexTimestampedTotals {
@@ -386,8 +387,8 @@ enum CostUsageScanner {
 
     struct ClaudeUsageRow: Codable {
         let dayKey: String
-        let model: String
-        let sessionId: String?
+        var model: String
+        var sessionId: String?
         let messageId: String?
         let requestId: String?
         let timestampUnixMs: Int64?
@@ -1350,9 +1351,9 @@ enum CostUsageScanner {
         let newline = Data([0x0A])
         let maxMetadataLineBytes = 512 * 1024
 
-        func parseSessionMetadata(from lineData: Data) -> CodexSessionMetadata? {
+        func parseSessionMetadata(from lineData: Data, isUnterminated: Bool = false) -> CodexSessionMetadata? {
             guard !lineData.isEmpty else { return nil }
-            if case let .sessionMeta(metadata) = Self.parseCodexFastLine(lineData) {
+            if !isUnterminated, case let .sessionMeta(metadata) = Self.parseCodexFastLine(lineData) {
                 return metadata
             }
             return autoreleasepool {
@@ -1396,10 +1397,7 @@ enum CostUsageScanner {
             return nil
         }
 
-        if let metadata = parseSessionMetadata(from: buffer) {
-            return metadata
-        }
-        return nil
+        return parseSessionMetadata(from: buffer, isUnterminated: true)
     }
 
     private static func parseCodexTokenSnapshots(
@@ -1491,7 +1489,7 @@ enum CostUsageScanner {
                 checkCancellation: checkCancellation,
                 onLine: { line in
                     guard !line.bytes.isEmpty, !line.wasTruncated else { return }
-                    if let fastLine = Self.parseCodexFastLine(line.bytes) {
+                    if !line.isUnterminated, let fastLine = Self.parseCodexFastLine(line.bytes) {
                         switch fastLine {
                         case let .sessionMeta(metadata):
                             if sessionId == nil {
@@ -1955,7 +1953,9 @@ enum CostUsageScanner {
                         return
                     }
 
-                    if let fastLine = Self.parseCodexFastLine(line.bytes) {
+                    // At EOF a record may still be in flight. The fast parser can extract fields
+                    // from a prefix, so require the whole JSON object for an unterminated line.
+                    if !line.isUnterminated, let fastLine = Self.parseCodexFastLine(line.bytes) {
                         do {
                             try handleFastLine(fastLine)
                         } catch {
@@ -2292,8 +2292,9 @@ enum CostUsageScanner {
         }
 
         let cached = cache.files[metadata.path]
-        if let cachedSessionId = cached?.sessionId,
-           state.seenSessionIds.contains(.init(sessionId: cachedSessionId, timestamp: cached?.codexRolloutTimestamp))
+        if let cached, let cachedSessionId = cached.sessionId,
+           cached.fileIdentity == nil || cached.fileIdentity == metadata.fileId,
+           state.seenSessionIds.contains(.init(sessionId: cachedSessionId, timestamp: cached.codexRolloutTimestamp))
         {
             Self.dropCachedCodexFile(path: metadata.path, cached: cached, cache: &cache)
             return
@@ -2553,7 +2554,7 @@ enum CostUsageScanner {
             }
 
             let shouldRetainWiderWindow = !options.forceRescan && !plan.pricingChanged && !plan
-                .priorityMetadataChanged && !plan.needsTurnIDCacheMigration
+                .priorityMetadataChanged && !plan.needsTurnIDCacheMigration && !scanState.lostDaysOutsideScanWindow
             let retainedSinceKey = shouldRetainWiderWindow
                 ? [cachedSinceKey, range.scanSinceKey].compactMap(\.self).min() ?? range.scanSinceKey
                 : range.scanSinceKey

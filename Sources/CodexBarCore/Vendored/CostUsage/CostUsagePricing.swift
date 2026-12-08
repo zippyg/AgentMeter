@@ -562,22 +562,69 @@ enum CostUsagePricing {
         modelsDevCatalog: ModelsDevCatalog? = nil,
         modelsDevCacheRoot: URL? = nil) -> Double?
     {
-        let tokens = ClaudeCostTokens(
-            input: inputTokens,
-            cacheRead: cacheReadInputTokens,
-            cacheCreation: cacheCreationInputTokens,
-            cacheCreation1h: cacheCreationInputTokens1h,
-            output: outputTokens)
+        guard let pricing = Self.resolveClaudePricing(
+            model: model, pricingDate: pricingDate,
+            modelsDevCatalog: modelsDevCatalog, modelsDevCacheRoot: modelsDevCacheRoot)
+        else { return nil }
+        return Self.claudeCostUSD(pricing: pricing, tokens: .init(
+            input: inputTokens, cacheRead: cacheReadInputTokens, cacheCreation: cacheCreationInputTokens,
+            cacheCreation1h: cacheCreationInputTokens1h, output: outputTokens))
+    }
+
+    // A report can contain hundreds of thousands of rows but only a handful of model/rate pairs.
+    // Resolve aliases and the catalog once per model and pricing period, including missing rates.
+    final class ClaudePricingResolver {
+        private enum Period: Hashable { case undated, historical, current }
+
+        private struct Key: Hashable {
+            let model: String
+            let period: Period
+        }
+
+        private let catalog: ModelsDevCatalog?
+        private let cacheRoot: URL?
+        private var rates: [Key: ClaudePricing?] = [:]
+
+        init(catalog: ModelsDevCatalog?, cacheRoot: URL?) {
+            self.catalog = catalog
+            self.cacheRoot = cacheRoot
+        }
+
+        func costUSD(
+            model: String, input: Int, cacheRead: Int, cacheCreation: Int, cacheCreation1h: Int,
+            output: Int, date: Date?) -> Double?
+        {
+            let period: Period
+            if let date {
+                period = date < CostUsagePricing.claudeFullContextStandardPricingCutoff ? .historical : .current
+            } else {
+                period = .undated
+            }
+            let key = Key(model: model, period: period)
+            let rate: ClaudePricing?
+            if let known = self.rates[key] {
+                rate = known
+            } else {
+                rate = CostUsagePricing.resolveClaudePricing(
+                    model: model, pricingDate: date, modelsDevCatalog: self.catalog, modelsDevCacheRoot: self.cacheRoot)
+                self.rates[key] = .some(rate)
+            }
+            guard let rate else { return nil }
+            return CostUsagePricing.claudeCostUSD(pricing: rate, tokens: .init(
+                input: input, cacheRead: cacheRead, cacheCreation: cacheCreation,
+                cacheCreation1h: cacheCreation1h, output: output))
+        }
+    }
+
+    private static func resolveClaudePricing(
+        model: String, pricingDate: Date?, modelsDevCatalog: ModelsDevCatalog?, modelsDevCacheRoot: URL?) -> ClaudePricing?
+    {
         let key = self.normalizeClaudeModel(model)
         if let pricingDate,
            let historicalPricing = self.claudeHistoricalLongContext[key],
            let currentPricing = self.claude[key]
         {
-            return self.claudeCostUSD(
-                pricing: pricingDate < self.claudeFullContextStandardPricingCutoff
-                    ? historicalPricing
-                    : currentPricing,
-                tokens: tokens)
+            return pricingDate < self.claudeFullContextStandardPricingCutoff ? historicalPricing : currentPricing
         }
         if let lookup = self.modelsDevLookup(
             providerID: self.claudeModelsDevProviderID,
@@ -585,15 +632,9 @@ enum CostUsagePricing {
             catalog: modelsDevCatalog,
             cacheRoot: modelsDevCacheRoot)
         {
-            return self.claudeCostUSD(
-                pricing: lookup.pricing,
-                tokens: tokens)
+            return self.claudePricing(lookup.pricing)
         }
-
-        guard let pricing = self.claude[key] else { return nil }
-        return self.claudeCostUSD(
-            pricing: pricing,
-            tokens: tokens)
+        return self.claude[key]
     }
 
     private static func claudeCostUSD(
@@ -628,12 +669,8 @@ enum CostUsagePricing {
             + Double(max(0, tokens.output)) * outputRate
     }
 
-    private static func claudeCostUSD(
-        pricing: ModelsDevPricingInfo,
-        tokens: ClaudeCostTokens) -> Double
-    {
-        self.claudeCostUSD(
-            pricing: ClaudePricing(
+    private static func claudePricing(_ pricing: ModelsDevPricingInfo) -> ClaudePricing {
+        ClaudePricing(
                 inputCostPerToken: pricing.inputCostPerToken,
                 outputCostPerToken: pricing.outputCostPerToken,
                 cacheCreationInputCostPerToken: pricing.cacheCreationInputCostPerToken ?? pricing.inputCostPerToken,
@@ -642,8 +679,7 @@ enum CostUsagePricing {
                 inputCostPerTokenAboveThreshold: pricing.inputCostPerTokenAboveThreshold,
                 outputCostPerTokenAboveThreshold: pricing.outputCostPerTokenAboveThreshold,
                 cacheCreationInputCostPerTokenAboveThreshold: pricing.cacheCreationInputCostPerTokenAboveThreshold,
-                cacheReadInputCostPerTokenAboveThreshold: pricing.cacheReadInputCostPerTokenAboveThreshold),
-            tokens: tokens)
+                cacheReadInputCostPerTokenAboveThreshold: pricing.cacheReadInputCostPerTokenAboveThreshold)
     }
 
     static func modelsDevCatalog(now: Date = Date(), cacheRoot: URL? = nil) -> ModelsDevCatalog? {

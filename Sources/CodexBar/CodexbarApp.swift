@@ -83,7 +83,8 @@ struct AgentMeterApp: App {
             fetcher: fetcher,
             browserDetection: browserDetection,
             settings: settings,
-            startupBehavior: launchMode.startupBehavior)
+            startupBehavior: launchMode.startupBehavior,
+            deferBackgroundWorkUntilStatusItem: true)
         let codexAccountPromotionCoordinator = CodexAccountPromotionCoordinator(
             settingsStore: settings,
             usageStore: store,
@@ -576,7 +577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         self.statusControllerStartupWorkItem = workItem
-        let delay = self.statusControllerStartupDelayOverride ?? (SettingsStore.isRunningTests ? 0 : 1)
+        let delay = self.statusControllerStartupDelayOverride ?? 0
         if delay <= 0 {
             workItem.perform()
         } else {
@@ -640,6 +641,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 selection,
                 managedCodexAccountCoordinator,
                 codexAccountPromotionCoordinator)
+            // Let AppKit display the status item before starting transcript and provider work.
+            DispatchQueue.main.async { store.startBackgroundWorkAfterStatusItemAppears() }
             return
         }
 
@@ -658,7 +661,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fetcher: fetcher,
             browserDetection: browserDetection,
             settings: fallbackSettings,
-            startupBehavior: fallbackLaunchMode.startupBehavior)
+            startupBehavior: fallbackLaunchMode.startupBehavior,
+            deferBackgroundWorkUntilStatusItem: true)
         let fallbackManagedCodexAccountCoordinator = ManagedCodexAccountCoordinator()
         let fallbackCodexAccountPromotionCoordinator = CodexAccountPromotionCoordinator(
             settingsStore: fallbackSettings,
@@ -672,6 +676,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             PreferencesSelection(),
             fallbackManagedCodexAccountCoordinator,
             fallbackCodexAccountPromotionCoordinator)
+        DispatchQueue.main.async { fallbackStore.startBackgroundWorkAfterStatusItemAppears() }
     }
 
     deinit {

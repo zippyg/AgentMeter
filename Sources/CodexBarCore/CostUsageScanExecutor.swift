@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// Cost-usage scans read and parse the full local session corpus synchronously and can run for
 /// minutes on large archives. Executing that work inline on Swift's cooperative thread pool
@@ -95,6 +98,12 @@ public enum CostUsageScanExecutor {
         }
     }
 
+    static func releaseFreeMallocPages() {
+        #if canImport(Darwin)
+        _ = malloc_zone_pressure_relief(malloc_default_zone(), 0)
+        #endif
+    }
+
     /// Runs `work` on the serial scan queue and bridges Swift task cancellation into the
     /// scanner's cooperative `checkCancellation` callbacks. Work that is still queued when the
     /// awaiting task is cancelled resumes immediately with `CancellationError` instead of
@@ -120,7 +129,9 @@ public enum CostUsageScanExecutor {
                 guard state.install(continuation) else { return }
                 queue.async {
                     guard state.begin() else { return }
-                    state.complete(with: Result { try work(checkCancellation) })
+                    let result = autoreleasepool { Result { try work(checkCancellation) } }
+                    Self.releaseFreeMallocPages()
+                    state.complete(with: result)
                 }
             }
         } onCancel: {

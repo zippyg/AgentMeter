@@ -32,7 +32,7 @@ struct StatusItemControllerShutdownTests {
         let controller = StatusItemController(
             store: store,
             settings: settings,
-            account: fetcher.loadAccountInfo(),
+            account: AccountInfo(email: nil, plan: nil),
             updater: DisabledUpdaterController(),
             preferencesSelection: PreferencesSelection(),
             statusBar: .system)
@@ -81,6 +81,62 @@ struct StatusItemControllerShutdownTests {
         #expect(controller.menuContentVersion == baseline + 1)
         #expect(controller.usagePoolPresentation.model.now == poolTime)
         #expect(controller.usagePoolPresentation.refreshing)
+    }
+
+    @Test
+    func `opening a menu flushes the pending closed menu observation`() async throws {
+        let controller = self.makeController()
+        defer {
+            controller.prepareForAppShutdown()
+            StatusItemController.menuCardRenderingEnabled = !SettingsStore.isRunningTests
+            StatusItemController.resetMenuRefreshEnabledForTesting()
+        }
+        let baseline = controller.menuContentVersion
+        controller.store.isRefreshing = true
+        try await Task.sleep(for: .milliseconds(100))
+        let pending = try #require(controller.storeMenuChangeTask)
+        #expect(controller.menuContentVersion == baseline)
+
+        let menu = controller.makeMenu()
+        controller.menuWillOpen(menu)
+        defer { controller.menuDidClose(menu) }
+        #expect(pending.isCancelled)
+        #expect(controller.storeMenuChangeTask == nil)
+        #expect(controller.menuContentVersion > baseline)
+        #expect(controller.usagePoolPresentation.refreshing)
+    }
+
+    @Test
+    func `pool changes share one refresh within a fixed window`() async throws {
+        let controller = self.makeController()
+        defer {
+            controller.prepareForAppShutdown()
+            StatusItemController.menuCardRenderingEnabled = !SettingsStore.isRunningTests
+            StatusItemController.resetMenuRefreshEnabledForTesting()
+        }
+        let baseline = controller.usagePoolPresentation.model.now
+        let hideNames = controller.usagePoolPresentation.hideNames
+        controller.settings.hidePersonalInfo = !hideNames
+        try await Task.sleep(for: .milliseconds(50))
+        let pending = try #require(controller.usagePoolChangeTask)
+        #expect(controller.usagePoolPresentation.model.now == baseline)
+        controller.store.claudeSwapModeRevision &+= 1
+        #expect(controller.usagePoolPresentation.model.now == baseline)
+
+        await pending.value
+        #expect(controller.usagePoolChangeTask == nil)
+        #expect(controller.usagePoolPresentation.hideNames == !hideNames)
+        let refreshTime = controller.usagePoolPresentation.model.now
+        #expect(refreshTime > baseline)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(controller.usagePoolPresentation.model.now == refreshTime)
+
+        controller.store.claudeSwapModeRevision &+= 1
+        try await Task.sleep(for: .milliseconds(50))
+        let next = try #require(controller.usagePoolChangeTask)
+        controller.refreshUsagePoolPresentation(includePanelDetails: true)
+        #expect(next.isCancelled)
+        #expect(controller.usagePoolChangeTask == nil)
     }
 
     @Test
@@ -135,7 +191,7 @@ struct StatusItemControllerShutdownTests {
         let controller = StatusItemController(
             store: store,
             settings: settings,
-            account: fetcher.loadAccountInfo(),
+            account: AccountInfo(email: nil, plan: nil),
             updater: DisabledUpdaterController(),
             preferencesSelection: PreferencesSelection(),
             statusBar: .system)

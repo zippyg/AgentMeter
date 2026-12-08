@@ -25,6 +25,7 @@ extension StatusItemController {
             accounts: claude + self.usagePoolPresentation.codexAccounts, now: now) : nil
         guard let delay = [legacyDelay, poolDelay].compactMap({ $0 }).min() else { return }
 
+        // Countdown labels and forecast deadlines can change without a new provider sample.
         self.menuBarCountdownRefreshTask = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: .seconds(delay))

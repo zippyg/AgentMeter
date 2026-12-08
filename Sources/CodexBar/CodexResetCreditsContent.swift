@@ -52,6 +52,7 @@ struct CodexResetCreditsContent: View {
     @Environment(\.menuItemHighlighted) private var isHighlighted
 
     var body: some View {
+        // Expiry labels advance while the credits view is visible.
         TimelineView(.periodic(from: .now, by: 60)) { context in
             let presentation = Presentation.make(
                 credits: self.credits,

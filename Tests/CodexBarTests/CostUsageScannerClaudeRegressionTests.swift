@@ -4,6 +4,190 @@ import Testing
 
 struct CostUsageScannerClaudeRegressionTests {
     @Test
+    func incrementalScanSkipsUnchangedPrefixesAndRescansReplacements() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
+        func row(_ id: String, _ tokens: Int) -> Data {
+            Data(Self.usageLine(id: id, tokens: tokens, timestamp: env.isoString(for: day)).utf8)
+        }
+
+        let file = try env.writeClaudeProjectFile(
+            relativePath: "p/live.jsonl", contents: String(decoding: row("a", 10), as: UTF8.self))
+        let stamp = Date(timeIntervalSince1970: 1_780_000_000)
+        try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+        var options = CostUsageScanner.Options(claudeProjectsRoots: [env.claudeProjectsRoot], cacheRoot: env.cacheRoot)
+        options.refreshMinIntervalSeconds = 0
+        func inputTokens() -> Int? {
+            CostUsageScanner.loadDailyReport(
+                provider: .claude, since: day, until: day, now: day, options: options).summary?.totalInputTokens
+        }
+        #expect(inputTokens() == 10)
+
+        // Change the prefix under the same size and mtime. Any unintended prefix read changes the result.
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.write(contentsOf: row("a", 99))
+        try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+        #expect(inputTokens() == 10)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: row("b", 20))
+        // Growth on the same inode must see the rewritten 99-token row as well as the new 20-token row.
+        #expect(inputTokens() == 119)
+        try handle.truncate(atOffset: 0)
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: row("c", 40))
+        try handle.close()
+        #expect(inputTokens() == 40)
+
+        // Atomic replacement gives the path a new inode and a size larger than the previous file.
+        try (row("d", 50) + row("e", 60)).write(to: file, options: .atomic)
+        #expect(inputTokens() == 110)
+    }
+
+    private static func usageLine(id: String, tokens: Int, timestamp: String) -> String {
+        #"{"type":"assistant","timestamp":"\#(timestamp)","message":{"id":"\#(id)","model":"claude-sonnet-4-5","usage":{"input_tokens":\#(tokens)}},"sessionId":"synthetic"}"# + "\n"
+    }
+
+    @Test
+    func claudeCachedTotalsMatchTheOriginalRowPathThroughTranscriptChanges() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
+        let nextDay = day.addingTimeInterval(86_400)
+        let range = CostUsageScanner.CostUsageDayRange(since: day, until: nextDay)
+        var options = CostUsageScanner.Options(
+            claudeProjectsRoots: [env.claudeProjectsRoot], cacheRoot: env.cacheRoot,
+            claudeLogProviderFilter: .excludeVertexAI)
+        options.refreshMinIntervalSeconds = 0
+
+        func row(
+            _ id: String, _ tokens: Int, model: String = "claude-sonnet-4-5",
+            date: Date, request: Bool = true, session: String = "original", sidechain: Bool = false)
+            -> String
+        {
+            let requestField = request ? #""request_id":"req_\#(id)","# : ""
+            return #"{"type":"assistant","timestamp":"\#(env.isoString(for: date))",\#(requestField)"isSidechain":\#(sidechain),"metadata":{"sessionId":"\#(session)"},"message":{"id":"\#(id)","model":"\#(model)","usage":{"input_tokens":\#(tokens),"output_tokens":7,"cache_read_input_tokens":11,"cache_creation_input_tokens":13,"cache_creation":{"ephemeral_1h_input_tokens":5}}}}"# + "\n"
+        }
+
+        let shared = row("shared", 10, date: day, request: false)
+        let a = try env.writeClaudeProjectFile(
+            relativePath: "project/a.jsonl",
+            contents: shared + row("removed", 20, model: "claude-opus-4-5", date: nextDay))
+        let b = try env.writeClaudeProjectFile(
+            relativePath: "project/b.jsonl",
+            contents: row("shared", 99, date: day) + row("resumed", 30, date: day)
+                + row("vertex", 999, date: day).replacingOccurrences(
+                    of: #""sessionId":"original""#, with: #""sessionId":"original","g\u0063p":true"#))
+        let sub = try env.writeClaudeProjectFile(
+            relativePath: "project/thread/subagents/c.jsonl",
+            contents: row("shared", 199, date: day, session: "fork", sidechain: true)
+                + row("sub", 40, model: "claude-opus-4-5", date: nextDay, sidechain: true))
+
+        func compare(_ winners: [(URL, Set<String>)]) {
+            // Full parsing and explicit winners reproduce the original row path for this corpus.
+            // Flatten in the original file and row order so Double sums are compared exactly.
+            let originalRows = CostUsageScanner.$useLegacyClaudeLineDecoder.withValue(true) {
+                winners.flatMap { file, ids in
+                    CostUsageScanner.parseClaudeFile(
+                        fileURL: file, range: range, providerFilter: .excludeVertexAI).rows.filter {
+                        $0.messageId.map(ids.contains) == true
+                    }
+                }
+            }
+            var reference = CostUsageCache()
+            reference.files["already-reconciled.jsonl"] = .init(
+                mtimeUnixMs: 0, size: 0, days: [:], claudeRows: .init(originalRows))
+            let expected = CostUsageScanner.buildClaudeReportFromCache(cache: reference, range: range)
+            let actual = CostUsageScanner.loadDailyReport(
+                provider: .claude, since: day, until: nextDay, now: nextDay, options: options)
+            #expect(!expected.data.isEmpty)
+            #expect(actual.data == expected.data)
+            #expect(actual.summary == expected.summary)
+        }
+
+        // The parent wins even though its request ID is present only in the copy.
+        compare([(a, ["removed", "shared"]), (b, ["resumed"]), (sub, ["sub"])])
+
+        let compact = try FileHandle(forWritingTo: a)
+        try compact.truncate(atOffset: 0)
+        try compact.write(contentsOf: Data(shared.utf8))
+        try compact.close()
+        compare([(a, ["shared"]), (b, ["resumed"]), (sub, ["sub"])])
+
+        let append = try FileHandle(forWritingTo: b)
+        try append.seekToEnd()
+        try append.write(contentsOf: Data((
+            row("resumed", 60, date: day) + row("new", 70, model: "claude-opus-4-5", date: nextDay)).utf8))
+        try append.close()
+        compare([(a, ["shared"]), (b, ["new", "resumed"]), (sub, ["sub"])])
+    }
+
+    @Test
+    func narrowClaudeDecoderMatchesLegacyFieldCoercion() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
+        let range = CostUsageScanner.CostUsageDayRange(since: day, until: day)
+        let base = Self.usageLine(id: "a", tokens: 10, timestamp: env.isoString(for: day))
+        let rawUsage = #""input_tokens":10"#
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        for usage in [
+            rawUsage,
+            #""input_tokens":12.9,"output_tokens":true"#,
+            #""input_tokens":10,"input_tokens":30"#,
+            #""input_tokens":10,"input_\u0074okens":30"#,
+        ] {
+            let file = try env.writeClaudeProjectFile(
+                relativePath: "p/numeric.jsonl", contents: base.replacingOccurrences(of: rawUsage, with: usage))
+            for filter in [CostUsageScanner.ClaudeLogProviderFilter.all, .excludeVertexAI] {
+                let old = CostUsageScanner.$useLegacyClaudeLineDecoder.withValue(true) {
+                    CostUsageScanner.parseClaudeFile(fileURL: file, range: range, providerFilter: filter)
+                }
+                let current = CostUsageScanner.parseClaudeFile(fileURL: file, range: range, providerFilter: filter)
+                #expect(try encoder.encode(current.rows) == encoder.encode(old.rows), Comment(rawValue: usage))
+            }
+        }
+    }
+
+    @Test
+    func unterminatedClaudeRecordsAreRetriedAndCountedOnce() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
+        let timestamp = env.isoString(for: day)
+        let first = Self.usageLine(id: "a", tokens: 10, timestamp: timestamp)
+        // Older records may have no message ID, so reconciliation cannot hide duplicate counts.
+        let last = Self.usageLine(id: "b", tokens: 20, timestamp: timestamp)
+            .replacingOccurrences(of: #""id":"b","#, with: "")
+        let split = last.index(last.endIndex, offsetBy: -5)
+        let file = try env.writeClaudeProjectFile(relativePath: "p/live.jsonl", contents: first + last[..<split])
+        var options = CostUsageScanner.Options(claudeProjectsRoots: [env.claudeProjectsRoot], cacheRoot: env.cacheRoot)
+        options.refreshMinIntervalSeconds = 0
+        func inputTokens() -> Int? {
+            CostUsageScanner.loadDailyReport(
+                provider: .claude, since: day, until: day, now: day, options: options).summary?.totalInputTokens
+        }
+        func checkpoint() -> Int64? {
+            // The temporary directory can be presented as either /var or /private/var.
+            CostUsageCacheIO.load(provider: .claude, cacheRoot: env.cacheRoot).files.values.first?.parsedBytes
+        }
+
+        #expect(inputTokens() == 10)
+        #expect(checkpoint() == Int64(first.utf8.count))
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(last[split...].dropLast().utf8))
+        #expect(inputTokens() == 30)
+        #expect(checkpoint() == Int64(first.utf8.count))
+        #expect(inputTokens() == 30)
+
+        try handle.write(contentsOf: Data(("\n" + Self.usageLine(id: "c", tokens: 40, timestamp: timestamp)).utf8))
+        #expect(inputTokens() == 70)
+    }
+
+    @Test
     func `parseClaudeFile snapshots keep the last streaming chunk`() throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }

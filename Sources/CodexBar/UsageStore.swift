@@ -82,8 +82,10 @@ extension UsageStore {
                 self.observeSettingsChanges()
                 self.invalidateProviderAvailabilityCache()
                 self.probeLogs = [:]
-                guard self.startupBehavior.automaticallyStartsBackgroundWork, self.sessionIsActive else { return }
+                guard self.startupBehavior.automaticallyStartsBackgroundWork, self.sessionIsActive,
+                      self.statusItemReadyForStartupWork else { return }
                 self.startTimer()
+                self.startTokenTimer()
                 self.updateProviderRuntimes()
                 await self.refreshHistoricalDatasetIfNeeded()
                 await self.refreshForSettingsChange()
@@ -167,6 +169,12 @@ final class UsageStore {
     @ObservationIgnored var claudeSwapUsageWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeSwapModeWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeStatusLineWatcher: ClaudeSwapStateWatcher?
+    @ObservationIgnored var claudeSwapWatchRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var claudeSwapWatchNeedsReload = false
+    @ObservationIgnored var claudeSwapWatchNeedsMode = false
+    @ObservationIgnored var claudeSwapWatchCheckGrant = false
+    @ObservationIgnored var claudeSwapWatchLastRefresh: ContinuousClock.Instant?
+    @ObservationIgnored var claudeSwapPopoverVisible = false
     var claudeSwapAccounts: [AgentMeterProviderSnapshot]?
     @ObservationIgnored var _test_claudeSwapFetch: (@Sendable (Bool) async throws -> [AgentMeterProviderSnapshot]?)?
     var accountSnapshots: [UsageProvider: [TokenAccountUsageSnapshot]] = [:]
@@ -284,7 +292,6 @@ final class UsageStore {
     @ObservationIgnored var tokenTimerTask: Task<Void, Never>?
     @ObservationIgnored var tokenRefreshSequenceTask: Task<Void, Never>?
     @ObservationIgnored var versionDetectionTask: Task<Void, Never>?
-    @ObservationIgnored var memoryPressureReliefTask: Task<Void, Never>?
     @ObservationIgnored var startupConnectivityRetryTask: Task<Void, Never>?
     @ObservationIgnored var startupConnectivityRetryNeeded = false
     @ObservationIgnored var startupConnectivityRetryRefreshActive = false
@@ -321,6 +328,7 @@ final class UsageStore {
     @ObservationIgnored var _test_tokenFetchTimeout: TimeInterval?
     @ObservationIgnored private let tokenFetchTimeout: TimeInterval = 10 * 60
     @ObservationIgnored let startupBehavior: StartupBehavior
+    @ObservationIgnored var statusItemReadyForStartupWork: Bool
     @ObservationIgnored let planUtilizationPersistenceCoordinator: PlanUtilizationHistoryPersistenceCoordinator
     @ObservationIgnored let sessionActivityMonitor: SessionActivityMonitor?
     @ObservationIgnored var sessionIsActive: Bool = true
@@ -339,6 +347,7 @@ final class UsageStore {
         codexAccountUsageSnapshotStore: (any CodexAccountUsageSnapshotStoring)? = nil,
         sessionQuotaNotifier: any SessionQuotaNotifying = SessionQuotaNotifier(),
         startupBehavior: StartupBehavior = .automatic,
+        deferBackgroundWorkUntilStatusItem: Bool = false,
         sessionActivityMonitor: SessionActivityMonitor? = nil,
         environmentBase: [String: String] = ProcessInfo.processInfo.environment)
     {
@@ -353,6 +362,7 @@ final class UsageStore {
         self.planUtilizationHistoryStore = planUtilizationHistoryStore
         self.sessionQuotaNotifier = sessionQuotaNotifier
         self.startupBehavior = startupBehavior.resolved(isRunningTests: Self.isRunningTestsProcess())
+        self.statusItemReadyForStartupWork = !deferBackgroundWorkUntilStatusItem
         self.sessionActivityMonitor = self.startupBehavior.automaticallyStartsBackgroundWork
             ? (sessionActivityMonitor ?? SessionActivityMonitor())
             : sessionActivityMonitor
@@ -725,7 +735,6 @@ final class UsageStore {
             self.completeStartupConnectivityRetryPass(currentAttempt: startupConnectivityRetryAttempt ?? 0)
         }
         if refreshPhase == .startup {
-            self.scheduleMemoryPressureRelief()
         }
     }
 
@@ -757,19 +766,24 @@ final class UsageStore {
         // Background poller so the menu stays responsive; canceled when settings change or store deallocates.
         self.timerTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(wait))
+                do { try await Task.sleep(for: .seconds(wait)) } catch { return }
                 await self?.refresh()
             }
         }
     }
 
     func startTokenTimer() {
-        self.tokenTimerTask?.cancel()
-        guard self.sessionIsActive else { return }
+        guard self.sessionIsActive, self.settings.costUsageEnabled else {
+            self.tokenTimerTask?.cancel()
+            self.tokenTimerTask = nil
+            return
+        }
+        guard self.tokenTimerTask == nil else { return }
+        // Local cost counters have their own refresh cadence for the widget, exports, and menu.
         let wait = self.tokenFetchTTL
         self.tokenTimerTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(wait))
+                do { try await Task.sleep(for: .seconds(wait)) } catch { return }
                 await self?.scheduleTokenRefresh(force: false)
             }
         }
@@ -818,17 +832,14 @@ final class UsageStore {
             if !self.sessionIsActive { break }
             await self.refreshTokenUsage(provider, force: force)
         }
-        if self.sessionIsActive {
-            self.scheduleMemoryPressureRelief()
-        }
     }
 
     deinit {
+        self.claudeSwapWatchRefreshTask?.cancel()
         self.timerTask?.cancel()
         self.tokenTimerTask?.cancel()
         self.tokenRefreshSequenceTask?.cancel()
         self.versionDetectionTask?.cancel()
-        self.memoryPressureReliefTask?.cancel()
         self.startupConnectivityRetryTask?.cancel()
         self.storageRefreshTask?.cancel()
         self.codexPlanHistoryBackfillTask?.cancel()

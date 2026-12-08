@@ -3,8 +3,15 @@ import Foundation
 
 @MainActor
 extension UsageStore {
+    func startBackgroundWorkAfterStatusItemAppears() {
+        guard !self.statusItemReadyForStartupWork else { return }
+        self.statusItemReadyForStartupWork = true
+        self.startAutomaticBackgroundWork(reason: "startup")
+    }
+
     func startAutomaticBackgroundWork(reason: String) {
-        guard self.startupBehavior.automaticallyStartsBackgroundWork, self.sessionIsActive else { return }
+        guard self.startupBehavior.automaticallyStartsBackgroundWork, self.sessionIsActive,
+              self.statusItemReadyForStartupWork else { return }
         TTYCommandRunner.resumeActiveProcessesAfterSessionActivation()
         self.hydrateCachedTokenSnapshots()
         self.detectVersions()
@@ -61,6 +68,11 @@ extension UsageStore {
     }
 
     func quiesceInactiveSession(reason: String) {
+        self.claudeSwapWatchRefreshTask?.cancel()
+        self.claudeSwapWatchRefreshTask = nil
+        self.claudeSwapWatchNeedsMode = false
+        self.claudeSwapWatchNeedsReload = false
+        self.claudeSwapWatchCheckGrant = false
         self.timerTask?.cancel()
         self.timerTask = nil
         self.tokenTimerTask?.cancel()
@@ -69,8 +81,6 @@ extension UsageStore {
         self.tokenRefreshSequenceTask = nil
         self.versionDetectionTask?.cancel()
         self.versionDetectionTask = nil
-        self.memoryPressureReliefTask?.cancel()
-        self.memoryPressureReliefTask = nil
         self.startupConnectivityRetryTask?.cancel()
         self.startupConnectivityRetryTask = nil
         self.startupConnectivityRetryNeeded = false

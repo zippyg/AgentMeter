@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import AgentMeter
@@ -241,6 +242,59 @@ struct UsageStoreClaudeSwapTests {
         await background.value
         #expect(store.claudeGrantRefreshTask == nil)
         await store.widgetSnapshotPersistTask?.value
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTMETER_CHURN_TEST"] == "1"))
+    func coalescesSyntheticClaudeWrites() async throws {
+        let store = try self.makeStore()
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let root = home.appendingPathComponent(".claude-swap-backup")
+        for path in [root.appendingPathComponent("cache"), home.appendingPathComponent(".claude/usage-by-account")] {
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        }
+        let mode = root.appendingPathComponent("umbrella-mode.json")
+        try Data("{}".utf8).write(to: mode)
+        store.startClaudeSwapStateWatch(home: home)
+        try await Task.sleep(for: .milliseconds(100))
+
+        func writeFor(seconds: Int) async throws {
+            let writer = Process()
+            writer.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            writer.arguments = ["-c", """
+            import os, sys, time
+            path = sys.argv[1]
+            end = time.monotonic() + int(sys.argv[2])
+            revision = 0
+            while time.monotonic() < end:
+                with open(path + ".pending", "w") as stream:
+                    stream.write(str(revision))
+                os.replace(path + ".pending", path)
+                revision += 1
+                time.sleep(0.01)
+            """, mode.path, String(seconds)]
+            let status = try await withCheckedThrowingContinuation { (result: CheckedContinuation<Int32, Error>) in
+                writer.terminationHandler = { result.resume(returning: $0.terminationStatus) }
+                do { try writer.run() } catch { result.resume(throwing: error) }
+            }
+            try #require(status == 0)
+        }
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        let cpuStart = Darwin.clock()
+        try await writeFor(seconds: 12)
+        let closed = store.claudeSwapModeRevision
+        #expect((1...2).contains(closed))
+        store.setClaudeSwapPopoverVisible(true, home: home)
+        try await writeFor(seconds: 4)
+        let opened = store.claudeSwapModeRevision - closed
+        #expect((3...5).contains(opened))
+        let elapsed = start.duration(to: clock.now)
+        let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        let cpu = Double(Darwin.clock() - cpuStart) / Double(CLOCKS_PER_SEC)
+        print("Claude watch churn: \(closed) closed and \(opened) open updates, "
+            + "\(100 * cpu / seconds)% watcher process CPU (separate writer)")
     }
 
     private func makeStore() throws -> UsageStore {

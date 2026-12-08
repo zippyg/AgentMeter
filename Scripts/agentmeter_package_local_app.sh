@@ -43,7 +43,8 @@ if [[ "${AGENTMETER_SKIP_RELEASE_BUILD:-0}" != "1" ]]; then
     cd "${ROOT_DIR}"
     export AGENTMETER_REAL_SWIFTC="$(xcrun --find swiftc)"
     export SWIFT_EXEC="${ROOT_DIR}/Scripts/agentmeter_resource_swiftc.sh"
-    swift build --build-system native -j 4 -c release --product AgentMeter ${AGENTMETER_SWIFT_BUILD_FLAGS:-}
+    swift build -j 3 --build-system native -c release --product AgentMeter \
+      -Xlinker -dead_strip ${AGENTMETER_SWIFT_BUILD_FLAGS:-}
   ) >&2
 fi
 require_clean_tree
@@ -106,6 +107,9 @@ mkdir -p "${macos}" "${app_resources}" "${frameworks}"
 
 cp "${binary}" "${macos}/AgentMeter"
 chmod +x "${macos}/AgentMeter"
+# Generate symbols while the link map can still locate the Swift objects, before stripping/signing.
+xcrun dsymutil "${binary}" -o "${app%.app}.app.dSYM"
+xcrun strip -x "${macos}/AgentMeter"
 cp -R "${sparkle}" "${frameworks}/Sparkle.framework"
 install_name_tool -add_rpath "@executable_path/../Frameworks" "${macos}/AgentMeter"
 cp -R "${resources}/." "${app_resources}/"

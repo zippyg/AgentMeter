@@ -15,8 +15,8 @@ struct CostUsageCacheTests {
         let vertexURL = CostUsageCacheIO.cacheFileURL(provider: .vertexai, cacheRoot: root)
 
         #expect(codexURL.lastPathComponent == "codex-v12.json")
-        #expect(claudeURL.lastPathComponent == "claude-v7.json")
-        #expect(vertexURL.lastPathComponent == "vertexai-v7.json")
+        #expect(claudeURL.lastPathComponent == "claude-v8.json.lzfse")
+        #expect(vertexURL.lastPathComponent == "vertexai-v8.json.lzfse")
     }
 
     @Test
@@ -108,7 +108,7 @@ struct CostUsageCacheTests {
         let root = try self.makeTemporaryCacheRoot()
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let url = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        let url = CostUsageCacheIO.legacyCacheFileURL(provider: .claude, cacheRoot: root)
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true)
@@ -133,10 +133,10 @@ struct CostUsageCacheTests {
     }
 
     @Test
-    func `streamed cache preserves quoted paths and the existing JSON format`() throws {
+    func `legacy cache migrates quoted paths and stays readable after a save`() throws {
         let root = try self.makeTemporaryCacheRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let url = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        let url = CostUsageCacheIO.legacyCacheFileURL(provider: .claude, cacheRoot: root)
         let path = #"folder/"quoted", {file}\name.jsonl"#
         var cache = CostUsageCache()
         cache.files[path] = .init(mtimeUnixMs: 12, size: 34, days: [:], parsedBytes: 34)
@@ -158,17 +158,50 @@ struct CostUsageCacheTests {
         CostUsageCacheIO.save(provider: .claude, cache: streamed, cacheRoot: root)
         #expect(!FileManager.default.fileExists(atPath: stale.path))
         #expect(FileManager.default.fileExists(atPath: recent.path))
-        let decoded = try JSONDecoder().decode(CostUsageCache.self, from: Data(contentsOf: url))
+        let legacy = try JSONDecoder().decode(CostUsageCache.self, from: Data(contentsOf: url))
+        #expect(legacy.files[path]?.parsedBytes == 34)
+        #expect(legacy.lastScanUnixMs == 0)
+        let decoded = CostUsageCacheIO.load(provider: .claude, cacheRoot: root)
         #expect(decoded.files[path]?.size == 34)
         #expect(decoded.roots == cache.roots)
         #expect(decoded.lastScanUnixMs == 123)
     }
 
     @Test
+    func migratesFreshLegacyCacheWithoutRescanning() throws {
+        let root = try self.makeTemporaryCacheRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(timeIntervalSince1970: 1_796_659_200)
+        let range = CostUsageScanner.CostUsageDayRange(since: now, until: now)
+        var cache = CostUsageCache()
+        cache.scanSinceKey = range.scanSinceKey
+        cache.scanUntilKey = range.scanUntilKey
+        cache.lastScanUnixMs = Int64(now.timeIntervalSince1970 * 1000)
+        cache.days = [range.sinceKey: ["claude-sonnet-4-5": [12, 0, 0, 1]]]
+
+        let legacy = CostUsageCacheIO.legacyCacheFileURL(provider: .claude, cacheRoot: root)
+        #expect(legacy.lastPathComponent == "claude-v7.json")
+        try FileManager.default.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let original = try JSONEncoder().encode(cache)
+        try original.write(to: legacy)
+        let rollbackCache = legacy.deletingPathExtension().appendingPathExtension("json.lzfse")
+        let rollbackBytes = Data("previous build's cache".utf8)
+        try rollbackBytes.write(to: rollbackCache)
+        let options = CostUsageScanner.Options(claudeProjectsRoots: [], cacheRoot: root)
+        let report = CostUsageScanner.loadDailyReport(
+            provider: .claude, since: now, until: now, now: now, options: options)
+        #expect(report.summary?.totalInputTokens == 12)
+        #expect(try Data(contentsOf: legacy) == original)
+        #expect(try Data(contentsOf: rollbackCache) == rollbackBytes)
+        let compact = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        #expect(FileManager.default.fileExists(atPath: compact.path))
+    }
+
+    @Test
     func `streamed cache rejects missing delimiters after the files dictionary`() throws {
         let root = try self.makeTemporaryCacheRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let url = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        let url = CostUsageCacheIO.legacyCacheFileURL(provider: .claude, cacheRoot: root)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(#"{"version":1,"files":{}"lastScanUnixMs":123,"days":{}}"#.utf8).write(to: url)
         #expect(CostUsageCacheIO.load(provider: .claude, cacheRoot: root).lastScanUnixMs == 0)
@@ -209,7 +242,7 @@ struct CostUsageCacheMemoryTests {
     func largeClaudeCachePeakFootprint() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let url = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        let url = CostUsageCacheIO.legacyCacheFileURL(provider: .claude, cacheRoot: root)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let fileCount = 256
         let rowsPerFile = 900
@@ -229,30 +262,115 @@ struct CostUsageCacheMemoryTests {
         try handle.write(contentsOf: Data("}}".utf8))
         try handle.close()
         let bytes = try #require(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        let compact = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
         let before = try Self.peakFootprint()
         let legacy = ProcessInfo.processInfo.environment["AGENTMETER_CACHE_MEMORY_BASELINE"] == "1"
-        let loaded = try autoreleasepool {
-            if legacy {
-                return try JSONDecoder().decode(CostUsageCache.self, from: Data(contentsOf: url))
-            }
-            return CostUsageCacheIO.load(provider: .claude, cacheRoot: root)
+        let clock = ContinuousClock()
+        let start = clock.now
+        let (files, loadedRows) = try autoreleasepool {
+            let loaded = try legacy ? CostUsageCacheIO.read(at: url)
+                : CostUsageCacheIO.load(provider: .claude, cacheRoot: root)
+            return (loaded.files.count, loaded.files["file-255.jsonl"]?.claudeRows?.count)
         }
-        let loadPeak = try Self.peakFootprint()
-        #expect(loaded.files.count == fileCount)
-        #expect(loaded.files["file-255.jsonl"]?.claudeRows?.count == rowsPerFile)
-        if legacy {
-            try autoreleasepool { try JSONEncoder().encode(loaded).write(to: url, options: .atomic) }
-        } else {
-            CostUsageCacheIO.save(provider: .claude, cache: loaded, cacheRoot: root)
-        }
+        let firstLoad = start.duration(to: clock.now)
+        #expect(files == fileCount)
+        #expect(loadedRows == rowsPerFile)
         let peak = try Self.peakFootprint()
         let mib = 1024 * 1024
-        print("Cache fixture (\(legacy ? "legacy" : "streamed")) \(bytes / mib) MiB, "
-            + "load peak +\((loadPeak - before) / mib) MiB, load and save peak +\((peak - before) / mib) MiB")
-        if !legacy { #expect(peak - before < 160 * mib) }
+        if legacy {
+            print("Legacy cache: \(bytes) bytes, streamed load \(firstLoad), peak +\((peak - before) / mib) MiB")
+        } else {
+            let compactSize = try #require(try compact.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+            #expect(compactSize < bytes / 10)
+            let warmStart = clock.now
+            let rowCount = try autoreleasepool {
+                try CostUsageCacheIO.read(at: compact).files["file-255.jsonl"]?.claudeRows?.count
+            }
+            #expect(rowCount == rowsPerFile)
+            print("Compact cache: \(compactSize) bytes, migration \(firstLoad), "
+                + "warm load \(warmStart.duration(to: clock.now)), migration peak +\((peak - before) / mib) MiB")
+            #expect(peak - before < 160 * mib)
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTMETER_CACHE_MEMORY_SOURCE"] != nil))
+    func measureExistingClaudeCache() throws {
+        let source = try #require(ProcessInfo.processInfo.environment["AGENTMETER_CACHE_MEMORY_SOURCE"])
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = CostUsageCacheIO.legacyCacheFileURL(provider: .claude, cacheRoot: root)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: source), to: url)
+        let compact = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        let legacyBytes = try #require(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        let mode = ProcessInfo.processInfo.environment["AGENTMETER_CACHE_MEMORY_BASELINE"] == "1"
+        let target = mode ? url : compact
+        let clock = ContinuousClock()
+        if !mode {
+            let start = clock.now
+            let count = autoreleasepool { CostUsageCacheIO.load(provider: .claude, cacheRoot: root).files.count }
+            #expect(count > 0)
+            print("Existing cache migration: \(start.duration(to: clock.now))")
+        }
+        CostUsageScanExecutor.releaseFreeMallocPages()
+        let bytes = try #require(try target.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        let start = clock.now
+        let cpuStart = Darwin.clock()
+        let files = try autoreleasepool { try CostUsageCacheIO.read(at: target).files.count }
+        let cpuSeconds = Double(Darwin.clock() - cpuStart) / Double(CLOCKS_PER_SEC)
+        let elapsed = start.duration(to: clock.now)
+        CostUsageScanExecutor.releaseFreeMallocPages()
+        let memory = try Self.vmInfo()
+        #expect(files > 0)
+        print("Existing \(mode ? "legacy" : "compact") cache: \(bytes) / \(legacyBytes) bytes, "
+            + "load \(elapsed), CPU \(cpuSeconds) seconds, peak \(memory.ledger_phys_footprint_peak) bytes, "
+            + "settled RSS \(memory.resident_size) bytes, footprint \(memory.phys_footprint) bytes")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTMETER_PROFILE_CLAUDE_SCAN"] != nil))
+    func measureClaudeScanOnLocalCorpus() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let suppliedRoot = environment["AGENTMETER_PROFILE_CACHE_ROOT"].map { URL(fileURLWithPath: $0) }
+        let root = suppliedRoot ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            if suppliedRoot == nil { try? FileManager.default.removeItem(at: root) }
+        }
+        let warm = environment["AGENTMETER_PROFILE_CLAUDE_SCAN"] == "warm"
+        let compact = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
+        let usingCompact = warm && FileManager.default.fileExists(atPath: compact.path)
+        if warm, !usingCompact {
+            let source = try #require(ProcessInfo.processInfo.environment["AGENTMETER_CACHE_MEMORY_SOURCE"])
+            let url = CostUsageCacheIO.legacyCacheFileURL(provider: .claude, cacheRoot: root)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: URL(fileURLWithPath: source), to: url)
+        }
+        let now = Date()
+        let since = try #require(Calendar.current.date(byAdding: .day, value: -29, to: now))
+        let clock = ContinuousClock()
+        let start = clock.now
+        let cpuStart = Darwin.clock()
+        let daily = try await CostUsageScanExecutor.run { check in
+            var options = CostUsageScanner.Options(cacheRoot: root, claudeLogProviderFilter: .excludeVertexAI)
+            options.refreshMinIntervalSeconds = 0
+            return try CostUsageScanner.loadDailyReportCancellable(
+                provider: .claude, since: since, until: now, now: now, options: options, checkCancellation: check)
+        }
+        let memory = try Self.vmInfo()
+        let cpuSeconds = Double(Darwin.clock() - cpuStart) / Double(CLOCKS_PER_SEC)
+        #expect(!daily.data.isEmpty)
+        let mode = usingCompact ? "warm" : warm ? "with installed cache migration" : "cold"
+        print("Claude corpus \(mode): "
+            + "\(start.duration(to: clock.now)), CPU \(cpuSeconds) seconds, "
+            + "peak \(memory.ledger_phys_footprint_peak) bytes, settled RSS \(memory.resident_size) bytes, "
+            + "footprint \(memory.phys_footprint) bytes")
     }
 
     private static func peakFootprint() throws -> Int {
+        let peak = try Self.vmInfo().ledger_phys_footprint_peak
+        return try #require(peak > 0 ? Int(peak) : nil)
+    }
+
+    private static func vmInfo() throws -> task_vm_info_data_t {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &info) {
@@ -261,7 +379,7 @@ struct CostUsageCacheMemoryTests {
             }
         }
         #expect(result == KERN_SUCCESS)
-        return try #require(info.ledger_phys_footprint_peak > 0 ? Int(info.ledger_phys_footprint_peak) : nil)
+        return info
     }
 }
 #endif

@@ -24,7 +24,14 @@ final class UsagePoolPresentation {
         self.creditCapConfiguration = creditCapConfiguration
     }
 
-    var tab: UsagePoolViewModel.Tab = .overview
+    var tab: UsagePoolViewModel.Tab = .overview {
+        didSet {
+            if self.tab == .spend, self.tab != oldValue, self.includesPanelDetails {
+                self.refreshScanStatus(now: self.model.now)
+            }
+        }
+    }
+    private var includesPanelDetails = false
     var tabs: [UsagePoolViewModel.Tab] { UsagePoolViewModel.Tab.visible(geminiEnabled: self.geminiEnabled) }
     var scenarios: [String: UsagePoolForecast.Scenario] = [:]
     var hideNames = false
@@ -34,6 +41,7 @@ final class UsagePoolPresentation {
     }
     private var sources: [SharedCostUsage.Source] = []
     private var accountKeyGroups: [[String]] = []
+    var cachedCostDates: [UsageProvider: Date] = [:]
     private(set) var analytics: AllAccountsDashboardModel?
     private(set) var providerCosts: [UsageProvider: AllAccountsDashboardModel] = [:]
     private(set) var providerPlans: [UsageProvider: String] = [:]
@@ -327,10 +335,12 @@ final class UsagePoolPresentation {
 
     private var fixturePaces: [UsagePoolForecast.Provider: UsagePoolForecast.Pace] = [:]
 
-    func updateGemini(enabled: Bool, budget: ProviderCostSnapshot?, environment: [String: String]) {
+    func updateGemini(
+        enabled: Bool, budget: ProviderCostSnapshot?, environment: [String: String], includeBilling: Bool = true)
+    {
         self.geminiEnabled = enabled
         self.geminiBudget = enabled && GXSpendLedger.isAvailable(environment: environment) ? budget : nil
-        self.geminiBilling = enabled ? GXBilling.load(environment: environment) : nil
+        self.geminiBilling = enabled && includeBilling ? GXBilling.load(environment: environment) : nil
         if !enabled, self.tab == .gemini { self.tab = .overview }
     }
 
@@ -339,8 +349,9 @@ final class UsagePoolPresentation {
         claudeSnapshot: UsageSnapshot? = nil, labels: [String: String] = [:], accountKeyGroups: [[String]] = [], now: Date = Date(),
         paces: [UsagePoolForecast.Provider: UsagePoolForecast.Pace] = [:],
         codexCredits: CreditsSnapshot? = nil, creditsPurchaseURL: String? = nil,
-        codexAccounts: [CodexAccountUsageSnapshot] = [])
+        codexAccounts: [CodexAccountUsageSnapshot] = [], includePanelDetails: Bool = true)
     {
+        self.includesPanelDetails = includePanelDetails
         self.creditCap = self.creditCapConfiguration()
         self.accounts = accounts
         self.currentClaudeMode = self.claudeMode()
@@ -384,8 +395,9 @@ final class UsagePoolPresentation {
             self.claudeCardOrder = self.claudeCardOrder.filter(ordered.contains)
             self.claudeCardOrder += ordered.filter { !self.claudeCardOrder.contains($0) }
         }
+        guard includePanelDetails else { return }
         self.rebuildAnalytics()
-        self.refreshScanStatus(now: now)
+        if self.tab == .spend { self.refreshScanStatus(now: now) }
         self.providerCosts = [:]
         for (provider, scope) in [(UsageProvider.claude, AllAccountsDashboardModel.Scope.claude), (.codex, .codex)] {
             self.providerCosts[provider] = AllAccountsDashboardModel.make(sources: sources, scope: scope, now: now)

@@ -72,6 +72,7 @@ public final class AugmentSessionKeepalive {
             "   - Min refresh interval: \(Int(self.minRefreshInterval))s "
                 + "(\(Self.durationDescription(seconds: self.minRefreshInterval)))")
 
+        // Check during the enabled Augment session so its browser credentials can be renewed in time.
         self.timerTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(self?.checkInterval ?? 300))
