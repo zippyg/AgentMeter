@@ -120,6 +120,7 @@ enum CostUsageScanner {
     struct CodexScanState {
         var seenSessionIds: Set<CodexRolloutIdentity> = []
         var seenFileIds: Set<String> = []
+        var changedPaths: Set<String> = []
         var lostDaysOutsideScanWindow = false
     }
 
@@ -549,14 +550,13 @@ enum CostUsageScanner {
                 provider: provider, range: range, now: now, options: options, checkCancellation: checkCancellation)
         }
 
-        guard !options.forceRescan, options.refreshMinIntervalSeconds > 0 else { return try scan() }
-        let roots = provider == .codex
-            ? self.codexSessionsRoots(options: options) : self.defaultClaudeProjectsRoots(options: options)
-        let supportingFiles = if provider == .codex {
-            self.codexPriorityDatabases(options: options).flatMap { [$0, URL(fileURLWithPath: $0.path + "-wal")] }
-        } else {
-            self.claudeSwapTimelineFiles()
+        // Claude checks its cached file metadata during the scan itself.
+        guard provider == .codex, !options.forceRescan, options.refreshMinIntervalSeconds > 0 else {
+            return try scan()
         }
+        let roots = self.codexSessionsRoots(options: options)
+        let supportingFiles = self.codexPriorityDatabases(options: options)
+            .flatMap { [$0, URL(fileURLWithPath: $0.path + "-wal")] }
         let sideFiles = supportingFiles + [ModelsDevCache.cacheFileURL(cacheRoot: options.cacheRoot)]
         return try self.scanOrReuseReport(provider: provider, inputs: {
             try self.idleScanInputs(
@@ -2413,7 +2413,8 @@ enum CostUsageScanner {
         now: Date,
         nowMs: Int64,
         options: Options,
-        resuming: Bool) -> CodexRefreshPlan
+        resuming: Bool,
+        recoveringOverlay: Bool) -> CodexRefreshPlan
     {
         let refreshMs = Int64(max(0, options.refreshMinIntervalSeconds) * 1000)
         let roots = self.codexSessionsRoots(options: options)
@@ -2440,7 +2441,7 @@ enum CostUsageScanner {
                 sinceKey: range.scanSinceKey,
                 untilKey: range.scanUntilKey)
         }
-        let shouldInspectPriorityTurns = options.forceRescan || resuming
+        let shouldInspectPriorityTurns = options.forceRescan || resuming || recoveringOverlay
             || windowExpanded
             || rootsChanged
             || needsCostCacheMigration
@@ -2474,6 +2475,7 @@ enum CostUsageScanner {
                 range: range)
             : []
         let shouldRefresh = options.forceRescan
+            || recoveringOverlay
             || windowExpanded
             || rootsChanged
             || needsCostCacheMigration
@@ -2513,11 +2515,14 @@ enum CostUsageScanner {
         options: Options,
         checkCancellation: CancellationCheck?) throws -> CostUsageDailyReport
     {
-        var (cache, resuming) = options.forceRescan ? (CostUsageCache(), false) : CostUsageCacheIO.loadForScan(
-            provider: .codex, cacheRoot: options.cacheRoot)
+        var (cache, resuming, revision, overlayState) = CostUsageCacheIO.loadForScan(
+            provider: .codex, cacheRoot: options.cacheRoot, forceRescan: options.forceRescan)
+        let canWriteChanges = !options.forceRescan && !resuming && cache.lastScanUnixMs != 0
+        var changedPaths: Set<String> = []
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         let plan = Self.makeCodexRefreshPlan(
-            cache: cache, range: range, now: now, nowMs: nowMs, options: options, resuming: resuming)
+            cache: cache, range: range, now: now, nowMs: nowMs, options: options, resuming: resuming,
+            recoveringOverlay: overlayState != .available)
 
         if plan.shouldRefresh || resuming {
             try checkCancellation?()
@@ -2534,7 +2539,10 @@ enum CostUsageScanner {
             cache.codexCheckpoint = nil
             if plan.priorityMetadataChanged {
                 for path in cache.files.keys where !checkpoint.visited.contains(path) {
-                    cache.files[path]?.codexScanWindow = nil
+                    if cache.files[path]?.codexScanWindow != nil {
+                        cache.files[path]?.codexScanWindow = nil
+                        changedPaths.insert(path)
+                    }
                 }
             }
             if !plan.changedPriceModels.isEmpty {
@@ -2545,6 +2553,7 @@ enum CostUsageScanner {
                     else { continue }
                     Self.repriceCodexFile(&usage, batches: batches, catalog: plan.modelsDevCatalog)
                     cache.files[path] = usage
+                    changedPaths.insert(path)
                 }
             }
 
@@ -2647,6 +2656,9 @@ enum CostUsageScanner {
                 let readFile = try autoreleasepool {
                     try Self.scanCodexFile(fileURL: fileURL, context: context, cache: &cache, state: &scanState)
                 }
+                if readFile || (cached != nil && cache.files[path] == nil) {
+                    changedPaths.insert(path)
+                }
                 if readFile, plan.priorityMetadataChanged || !plan.changedPriorityTurnIDs.isEmpty
                     || plan.needsTurnIDCacheMigration
                 {
@@ -2663,6 +2675,7 @@ enum CostUsageScanner {
                 }
             }
             try checkCancellation?()
+            changedPaths.formUnion(scanState.changedPaths)
 
             Self.pruneForceRescanFilesOutsideWindow(
                 cache: &cache,
@@ -2677,6 +2690,7 @@ enum CostUsageScanner {
                 guard shouldDrop else { continue }
                 Self.applyFileDays(cache: &cache, fileDays: old.days, sign: -1)
                 cache.files.removeValue(forKey: key)
+                changedPaths.insert(key)
             }
 
             if !shouldDropAllUnscannedFiles {
@@ -2687,6 +2701,7 @@ enum CostUsageScanner {
                     guard FileManager.default.fileExists(atPath: key) else {
                         Self.applyFileDays(cache: &cache, fileDays: old.days, sign: -1)
                         cache.files.removeValue(forKey: key)
+                        changedPaths.insert(key)
                         continue
                     }
                 }
@@ -2732,7 +2747,9 @@ enum CostUsageScanner {
             }
             cache.lastScanUnixMs = nowMs
             try checkCancellation?()
-            CostUsageCacheIO.save(provider: .codex, cache: cache, cacheRoot: options.cacheRoot)
+            CostUsageCacheIO.finishScan(
+                provider: .codex, cache: cache, cacheRoot: options.cacheRoot, changedPaths: changedPaths,
+                previous: canWriteChanges ? revision : nil, overlayState: overlayState)
         }
 
         CostUsageScanStatus.record(

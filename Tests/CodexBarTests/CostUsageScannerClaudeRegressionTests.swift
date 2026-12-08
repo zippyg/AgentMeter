@@ -1,8 +1,39 @@
+import Darwin
 import Foundation
 import Testing
 @testable import CodexBarCore
 
 struct CostUsageScannerClaudeRegressionTests {
+    @Test(.enabled(if: geteuid() != 0))
+    func unreadableClaudeDirectoryPreservesCachedDays() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 12, day: 7)
+        let timestamp = env.isoString(for: day)
+        let transcript = try env.writeClaudeProjectFile(relativePath: "hidden-by-permissions/a.jsonl", contents: """
+            {"type":"assistant","timestamp":"\(timestamp)","sessionId":"perms","message":{"model":"claude-sonnet-4-6","id":"msg-perms","usage":{"input_tokens":10,"output_tokens":2}}}
+
+            """)
+        let directory = transcript.deletingLastPathComponent()
+        let fm = FileManager.default
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        let options = CostUsageScanner.Options(claudeProjectsRoots: [env.claudeProjectsRoot], cacheRoot: env.cacheRoot)
+        func scan(after seconds: TimeInterval) -> CostUsageDailyReport {
+            CostUsageScanner.loadDailyReport(
+                provider: .claude, since: day, until: day, now: day.addingTimeInterval(seconds), options: options)
+        }
+
+        let first = scan(after: 0)
+        try #require(first.summary?.totalTokens == 12)
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: directory.path)
+        let partial = scan(after: 301)
+        #expect(partial.summary == first.summary)
+        #expect(partial.data == first.data)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try fm.removeItem(at: transcript)
+        #expect(scan(after: 602).data.isEmpty)
+    }
+
     @Test
     func incrementalScanSkipsUnchangedPrefixesAndRescansReplacements() throws {
         let env = try CostUsageTestEnvironment()
@@ -178,10 +209,9 @@ struct CostUsageScannerClaudeRegressionTests {
         let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
         let nextDay = day.addingTimeInterval(86_400)
         let range = CostUsageScanner.CostUsageDayRange(since: day, until: nextDay)
-        var options = CostUsageScanner.Options(
+        let options = CostUsageScanner.Options(
             claudeProjectsRoots: [env.claudeProjectsRoot], cacheRoot: env.cacheRoot,
             claudeLogProviderFilter: .excludeVertexAI)
-        options.refreshMinIntervalSeconds = 0
 
         func row(
             _ id: String, _ tokens: Int, model: String = "claude-sonnet-4-5",
@@ -192,7 +222,7 @@ struct CostUsageScannerClaudeRegressionTests {
             return #"{"type":"assistant","timestamp":"\#(env.isoString(for: date))",\#(requestField)"isSidechain":\#(sidechain),"metadata":{"sessionId":"\#(session)"},"message":{"id":"\#(id)","model":"\#(model)","usage":{"input_tokens":\#(tokens),"output_tokens":7,"cache_read_input_tokens":11,"cache_creation_input_tokens":13,"cache_creation":{"ephemeral_1h_input_tokens":5}}}}"# + "\n"
         }
 
-        let shared = row("shared", 10, date: day, request: false)
+        let shared = row("shared", 10, date: nextDay, request: false)
         let a = try env.writeClaudeProjectFile(
             relativePath: "project/a.jsonl",
             contents: shared + row("removed", 20, model: "claude-opus-4-5", date: nextDay))
@@ -206,7 +236,9 @@ struct CostUsageScannerClaudeRegressionTests {
             contents: row("shared", 199, date: day, session: "fork", sidechain: true)
                 + row("sub", 40, model: "claude-opus-4-5", date: nextDay, sidechain: true))
 
+        var now = nextDay
         func compare() {
+            now = now.addingTimeInterval(301)
             let reference = CostUsageScanner.$useLegacyClaudeLineDecoder.withValue(true) {
                 var reference = CostUsageCache()
                 for file in [a, b, sub] {
@@ -219,7 +251,7 @@ struct CostUsageScannerClaudeRegressionTests {
             }
             let expected = Self.legacyClaudeReport(cache: reference, range: range)
             let actual = CostUsageScanner.loadDailyReport(
-                provider: .claude, since: day, until: nextDay, now: nextDay, options: options)
+                provider: .claude, since: day, until: nextDay, now: now, options: options)
             #expect(!expected.data.isEmpty)
             #expect(actual.data == expected.data)
             #expect(actual.summary == expected.summary)
@@ -236,8 +268,12 @@ struct CostUsageScannerClaudeRegressionTests {
         let append = try FileHandle(forWritingTo: b)
         try append.seekToEnd()
         try append.write(contentsOf: Data((
-            row("resumed", 60, date: day) + row("new", 70, model: "claude-opus-4-5", date: nextDay)).utf8))
+            row("resumed", 60, date: nextDay) + row("new", 70, model: "claude-opus-4-5", date: nextDay)).utf8))
         try append.close()
+        compare()
+
+        // Removing the request-bearing copy restores the request-less winner from another day.
+        try FileManager.default.removeItem(at: b)
         compare()
         compare()
     }

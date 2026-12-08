@@ -7,9 +7,8 @@ extension CostUsageScanner {
         let range: CostUsageDayRange
         let roots: [URL]
         let files: [String: CodexFileMetadata]
-        var cache: CodexFileMetadata
+        var cache: CostUsageCacheIO.Revision
         var checkpoint: CodexFileMetadata
-        let claudeFilter: ClaudeLogProviderFilter
         let zstdPath: String?
     }
 
@@ -36,15 +35,17 @@ extension CostUsageScanner {
         }
 
         let report = try scan()
-        guard let after = try inputs() else { return report }
+        let completedURL = URL(fileURLWithPath: before.cache.snapshot.path)
+        var scannedInputs = before
+        scannedInputs.cache = CostUsageCacheIO.revision(for: completedURL)
+        scannedInputs.checkpoint = Self.codexFileMetadata(fileURL: CostUsageCacheIO.checkpointURL(for: completedURL))
+        // Keep the earlier transcript metadata. An append during the scan will differ on the next pass.
+        // A refresh interval can defer changed inputs, so only remember a completed save.
+        let completed = before.cache != scannedInputs.cache && scannedInputs.cache.snapshot.fileId != nil
+            && scannedInputs.checkpoint.fileId == nil
         self.idleScansLock.withLock {
-            var scannedInputs = before
-            scannedInputs.cache = after.cache
-            scannedInputs.checkpoint = after.checkpoint
-            // A refresh interval can defer a changed input. Only remember reports from a completed save.
-            let completed = before.cache != after.cache && after.cache.fileId != nil && after.checkpoint.fileId == nil
-            self.idleScans[provider] = completed && scannedInputs == after
-                ? IdleScan(inputs: after, report: report, confirmedAt: .now) : nil
+            self.idleScans[provider] = completed
+                ? IdleScan(inputs: scannedInputs, report: report, confirmedAt: .now) : nil
         }
         return report
     }
@@ -60,36 +61,13 @@ extension CostUsageScanner {
         var files: [String: CodexFileMetadata] = [:]
         for root in roots {
             try checkCancellation?()
-            var enumerationFailed = false
-            let keys: Set<URLResourceKey> = [.isSymbolicLinkKey]
             let resolved = root.resolvingSymlinksInPath()
-            guard FileManager.default.fileExists(atPath: resolved.path) else { continue }
-            let enumerator = FileManager.default.enumerator(
-                at: resolved, includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles, .skipsPackageDescendants],
-                errorHandler: { _, _ in
-                    enumerationFailed = true
-                    return false
-                })
-            guard let enumerator else { return nil }
-            while let url = enumerator.nextObject() as? URL {
-                try checkCancellation?()
-                if CostUsageScanStatus.readable(provider, name: url.lastPathComponent) {
-                    let metadata = Self.codexFileMetadata(fileURL: url)
-                    files[metadata.path] = metadata
-                    continue
-                }
-                if provider == .codex, (try? url.resourceValues(forKeys: keys))?.isSymbolicLink == true {
-                    var isDirectory: ObjCBool = false
-                    if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
-                       isDirectory.boolValue
-                    {
-                        // A partition lookup can follow a linked directory that enumeration skips.
-                        return nil
-                    }
-                }
+            let complete = try Self.walkTranscriptMetadata(
+                root: resolved, provider: provider, checkCancellation: checkCancellation)
+            { metadata in
+                files[metadata.path] = metadata
             }
-            if enumerationFailed { return nil }
+            if !complete { return nil }
         }
         for url in sideFiles {
             let metadata = Self.codexFileMetadata(fileURL: url)
@@ -98,8 +76,8 @@ extension CostUsageScanner {
         let cacheURL = CostUsageCacheIO.cacheFileURL(provider: provider, cacheRoot: options.cacheRoot)
         let checkpointURL = CostUsageCacheIO.checkpointURL(for: cacheURL)
         return IdleScanInputs(
-            range: range, roots: roots, files: files, cache: Self.codexFileMetadata(fileURL: cacheURL),
-            checkpoint: Self.codexFileMetadata(fileURL: checkpointURL), claudeFilter: options.claudeLogProviderFilter,
+            range: range, roots: roots, files: files, cache: CostUsageCacheIO.revision(for: cacheURL),
+            checkpoint: Self.codexFileMetadata(fileURL: checkpointURL),
             zstdPath: provider == .codex ? CostUsageLogFile.zstdPath : nil)
     }
 }

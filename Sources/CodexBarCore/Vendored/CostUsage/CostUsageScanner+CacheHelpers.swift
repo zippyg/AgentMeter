@@ -614,6 +614,12 @@ extension CostUsageScanner {
         let mtimeUnixMs: Int64
         let size: Int64
         let fileId: String?
+        var mtimeNanoseconds: Int64 = 0
+        var isRegularFile = false
+
+        var snapshotID: String? {
+            self.fileId.map { "\($0):\(self.mtimeUnixMs):\(self.mtimeNanoseconds):\(self.size)" }
+        }
     }
 
     struct CodexFileScanInput {
@@ -623,11 +629,20 @@ extension CostUsageScanner {
     }
 
     static func codexFileMetadata(fileURL: URL) -> CodexFileMetadata {
+        Self.fileMetadata(fileURL: fileURL, followSymlinks: true)
+    }
+
+    static func fileMetadata(fileURL: URL, followSymlinks: Bool) -> CodexFileMetadata {
         let path = fileURL.path
         var info = stat()
-        guard path.withCString({ fstatat(AT_FDCWD, $0, &info, 0) }) == 0 else {
+        let flags = followSymlinks ? 0 : AT_SYMLINK_NOFOLLOW
+        guard path.withCString({ fstatat(AT_FDCWD, $0, &info, flags) }) == 0 else {
             return CodexFileMetadata(path: path, mtimeUnixMs: 0, size: 0, fileId: nil)
         }
+        return Self.fileMetadata(path: path, info: info)
+    }
+
+    static func fileMetadata(path: String, info: stat) -> CodexFileMetadata {
         #if os(Linux)
         let modifiedSeconds = Int64(info.st_mtim.tv_sec)
         let modifiedNanoseconds = Int64(info.st_mtim.tv_nsec)
@@ -639,7 +654,9 @@ extension CostUsageScanner {
             path: path,
             mtimeUnixMs: modifiedSeconds * 1000 + modifiedNanoseconds / 1_000_000,
             size: Int64(info.st_size),
-            fileId: "\(info.st_dev):\(info.st_ino)")
+            fileId: "\(info.st_dev):\(info.st_ino)",
+            mtimeNanoseconds: modifiedNanoseconds,
+            isRegularFile: (UInt32(info.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG))
     }
 
     static func dropCachedCodexFile(
@@ -694,6 +711,7 @@ extension CostUsageScanner {
             var usage = needsCostCache ? Self.codexFileUsageWithCostCache(cached, context: context) : cached
             usage.fileIdentity = input.metadata.fileId
             cache.files[input.metadata.path] = usage
+            state.changedPaths.insert(input.metadata.path)
         }
         Self.rememberScannedCodexFile(
             fileURL: input.fileURL,
@@ -740,7 +758,7 @@ extension CostUsageScanner {
               fingerprint == CostUsageJsonl.checkpointFingerprint(fileURL: input.fileURL, offset: startOffset)
         else { return false }
 
-        let delta = try Self.parseCodexFileCancellable(
+        let delta = try try Self.parseCodexFileCancellable(
             fileURL: input.fileURL,
             range: context.range,
             startOffset: startOffset,
@@ -869,7 +887,7 @@ extension CostUsageScanner {
             ? [:]
             : Self.fileDaysOutsideScanWindow(migratedCached?.days ?? [:], range: context.range)
 
-        let parsed = try Self.parseCodexFileCancellable(
+        let parsed = try try Self.parseCodexFileCancellable(
             fileURL: input.fileURL,
             range: context.range,
             inheritedTotalsResolver: context.resources.inheritedResolver.inheritedTotals(for:atOrBefore:),

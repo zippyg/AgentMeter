@@ -267,6 +267,10 @@ extension CostUsageScanner {
                 account: self.text(row.account))
         }
 
+        func dayKey(at index: Int) -> String {
+            self.strings[Int(self.rows[index].day)]
+        }
+
         func sessionID(at index: Int) -> String? {
             self.text(self.rows[index].session)
         }
