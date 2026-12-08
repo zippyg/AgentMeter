@@ -48,6 +48,100 @@ struct CostUsageScannerClaudeRegressionTests {
         #"{"type":"assistant","timestamp":"\#(timestamp)","message":{"id":"\#(id)","model":"claude-sonnet-4-5","usage":{"input_tokens":\#(tokens)}},"sessionId":"synthetic"}"# + "\n"
     }
 
+    typealias ClaudeUsageRow = CostUsageScanner.ClaudeUsageRow
+
+    // Reference from the scanner before eb329d1 introduced the hash index.
+    private enum ClaudeRowKey: Hashable {
+        case request(message: String, request: String)
+        case session(session: String, message: String)
+    }
+
+    private static func claudeCanonicalRowKey(_ row: ClaudeUsageRow) -> ClaudeRowKey? {
+        guard let messageID = row.messageId else { return nil }
+        // Copied fork history keeps request IDs even when the session ID changes.
+        if let requestID = row.requestId { return .request(message: messageID, request: requestID) }
+        if let sessionID = row.sessionId { return .session(session: sessionID, message: messageID) }
+        return nil
+    }
+
+    private static func claudeRowWins(
+        lhs: (path: String, row: ClaudeUsageRow),
+        rhs: (path: String, row: ClaudeUsageRow)) -> Bool
+    {
+        if lhs.row.isSidechain != rhs.row.isSidechain {
+            return rhs.row.isSidechain
+        }
+        if lhs.row.pathRole != rhs.row.pathRole {
+            return rhs.row.pathRole == .subagent
+        }
+        return lhs.path < rhs.path
+    }
+
+    static func forEachLegacyReconciledClaudeRow(cache: CostUsageCache, visit: (ClaudeUsageRow) -> Void) {
+        var winners: [ClaudeRowKey: (path: String, index: Int)] = [:]
+        // Only request-less rows need aliases. Most current logs always include request IDs.
+        var unresolved: Set<ClaudeRowKey> = []
+        for file in cache.files.values {
+            guard let rows = file.claudeRows else { continue }
+            for row in rows where row.requestId == nil {
+                if let key = Self.claudeCanonicalRowKey(row) { unresolved.insert(key) }
+            }
+        }
+        var sessionRequests: [ClaudeRowKey: ClaudeRowKey] = [:]
+        if !unresolved.isEmpty {
+            for file in cache.files.values {
+                guard let rows = file.claudeRows else { continue }
+                for row in rows {
+                    guard row.requestId != nil, let sessionID = row.sessionId, let messageID = row.messageId
+                    else { continue }
+                    let sessionKey = ClaudeRowKey.session(session: sessionID, message: messageID)
+                    guard unresolved.contains(sessionKey), let requestKey = Self.claudeCanonicalRowKey(row)
+                    else { continue }
+                    if let oldRequest = sessionRequests[sessionKey], oldRequest != requestKey {
+                        // Ambiguous mappings keep the request-less row separate.
+                        sessionRequests.removeValue(forKey: sessionKey)
+                        unresolved.remove(sessionKey)
+                    } else {
+                        sessionRequests[sessionKey] = requestKey
+                    }
+                }
+            }
+        }
+
+        func resolvedKey(_ row: ClaudeUsageRow) -> ClaudeRowKey? {
+            guard let key = Self.claudeCanonicalRowKey(row) else { return nil }
+            return row.requestId == nil ? sessionRequests[key] ?? key : key
+        }
+
+        let paths = cache.files.keys.sorted()
+        for path in paths {
+            guard let fileRows = cache.files[path]?.claudeRows else { continue }
+            for (index, row) in fileRows.enumerated() {
+                guard let canonicalKey = resolvedKey(row) else {
+                    visit(row)
+                    continue
+                }
+                if let existing = winners[canonicalKey],
+                   let existingRow = cache.files[existing.path]?.claudeRows?[existing.index],
+                   !Self.claudeRowWins(lhs: (path, row), rhs: (existing.path, existingRow))
+                {
+                    continue
+                }
+                winners[canonicalKey] = (path, index)
+            }
+        }
+
+        // Keep traversal deterministic without sorting a second copy of every message key.
+        for path in paths {
+            guard let fileRows = cache.files[path]?.claudeRows else { continue }
+            for (index, row) in fileRows.enumerated() {
+                guard let key = resolvedKey(row), let winner = winners[key],
+                      winner.path == path, winner.index == index else { continue }
+                visit(row)
+            }
+        }
+    }
+
     @Test
     func claudeCachedTotalsMatchTheOriginalRowPathThroughTranscriptChanges() throws {
         let env = try CostUsageTestEnvironment()
@@ -83,21 +177,18 @@ struct CostUsageScannerClaudeRegressionTests {
             contents: row("shared", 199, date: day, session: "fork", sidechain: true)
                 + row("sub", 40, model: "claude-opus-4-5", date: nextDay, sidechain: true))
 
-        func compare(_ winners: [(URL, Set<String>)]) {
-            // Full parsing and explicit winners reproduce the original row path for this corpus.
-            // Flatten in the original file and row order so Double sums are compared exactly.
-            let originalRows = CostUsageScanner.$useLegacyClaudeLineDecoder.withValue(true) {
-                winners.flatMap { file, ids in
-                    CostUsageScanner.parseClaudeFile(
-                        fileURL: file, range: range, providerFilter: .excludeVertexAI).rows.filter {
-                        $0.messageId.map(ids.contains) == true
-                    }
+        func compare() {
+            let reference = CostUsageScanner.$useLegacyClaudeLineDecoder.withValue(true) {
+                var reference = CostUsageCache()
+                for file in [a, b, sub] {
+                    let rows = CostUsageScanner.parseClaudeFile(
+                        fileURL: file, range: range, providerFilter: .excludeVertexAI).rows
+                    reference.files[file.path] = .init(
+                        mtimeUnixMs: 0, size: 0, days: [:], claudeRows: .init(rows))
                 }
+                return reference
             }
-            var reference = CostUsageCache()
-            reference.files["already-reconciled.jsonl"] = .init(
-                mtimeUnixMs: 0, size: 0, days: [:], claudeRows: .init(originalRows))
-            let expected = CostUsageScanner.buildClaudeReportFromCache(cache: reference, range: range)
+            let expected = Self.legacyClaudeReport(cache: reference, range: range)
             let actual = CostUsageScanner.loadDailyReport(
                 provider: .claude, since: day, until: nextDay, now: nextDay, options: options)
             #expect(!expected.data.isEmpty)
@@ -105,21 +196,70 @@ struct CostUsageScannerClaudeRegressionTests {
             #expect(actual.summary == expected.summary)
         }
 
-        // The parent wins even though its request ID is present only in the copy.
-        compare([(a, ["removed", "shared"]), (b, ["resumed"]), (sub, ["sub"])])
+        compare()
 
         let compact = try FileHandle(forWritingTo: a)
         try compact.truncate(atOffset: 0)
         try compact.write(contentsOf: Data(shared.utf8))
         try compact.close()
-        compare([(a, ["shared"]), (b, ["resumed"]), (sub, ["sub"])])
+        compare()
 
         let append = try FileHandle(forWritingTo: b)
         try append.seekToEnd()
         try append.write(contentsOf: Data((
             row("resumed", 60, date: day) + row("new", 70, model: "claude-opus-4-5", date: nextDay)).utf8))
         try append.close()
-        compare([(a, ["shared"]), (b, ["new", "resumed"]), (sub, ["sub"])])
+        compare()
+    }
+
+    static func legacyClaudeReport(
+        cache: CostUsageCache, range: CostUsageScanner.CostUsageDayRange, cacheRoot: URL? = nil)
+        -> CostUsageDailyReport
+    {
+        var rows: [ClaudeUsageRow] = []
+        Self.forEachLegacyReconciledClaudeRow(cache: cache) { row in
+            // The old reconciliation has already selected the rows. Erase the keys so the
+            // shared report code consumes them once in the original traversal order.
+            rows.append(.init(
+                dayKey: row.dayKey, model: row.model, sessionId: row.sessionId, messageId: nil,
+                requestId: nil, timestampUnixMs: row.timestampUnixMs, isSidechain: row.isSidechain,
+                pathRole: row.pathRole, input: row.input, cacheRead: row.cacheRead, cacheCreate: row.cacheCreate,
+                cacheCreate1h: row.cacheCreate1h, output: row.output, costNanos: row.costNanos,
+                costPriced: row.costPriced, account: row.account))
+        }
+        var reference = cache
+        reference.files = ["selected": .init(mtimeUnixMs: 0, size: 0, days: [:], claudeRows: .init(rows))]
+        return CostUsageScanner.buildClaudeReportFromCache(
+            cache: reference, range: range, modelsDevCacheRoot: cacheRoot)
+    }
+
+    @Test
+    func claudeReconciliationKeepsDifferentIDsWithTheSameHash() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
+        let range = CostUsageScanner.CostUsageDayRange(since: day, until: day)
+        let timestamp = env.isoString(for: day)
+        var cache = CostUsageCache()
+        for (path, lines) in [
+            ("a", Self.usageLine(id: "a", tokens: 10, timestamp: timestamp)),
+            ("b", Self.usageLine(id: "b", tokens: 20, timestamp: timestamp)),
+            ("c", Self.usageLine(id: "b", tokens: 99, timestamp: timestamp)),
+        ] {
+            let file = try env.writeClaudeProjectFile(relativePath: "p/\(path).jsonl", contents: lines)
+            let rows = CostUsageScanner.parseClaudeFile(fileURL: file, range: range, providerFilter: .all).rows
+            cache.files[file.path] = .init(mtimeUnixMs: 0, size: 0, days: [:], claudeRows: .init(rows))
+        }
+        var selected: [String] = []
+        var hashed: Set<CostUsageScanner.ClaudeRowKey> = []
+        CostUsageScanner.forEachReconciledClaudeRow(cache: cache, hashRowKey: { key in
+            hashed.insert(key)
+            return 0
+        }) { row in
+            selected.append("\(row.messageId ?? ""):\(row.input)")
+        }
+        #expect(hashed.count == 2)
+        #expect(selected == ["a:10", "b:20"])
     }
 
     @Test
@@ -156,20 +296,33 @@ struct CostUsageScannerClaudeRegressionTests {
         let rawUsage = #""input_tokens":10"#
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        for usage in [
+        let usageShapes = [
             rawUsage,
             #""input_tokens":12.9,"output_tokens":true"#,
             #""input_tokens":10,"input_tokens":30"#,
             #""input_tokens":10,"input_\u0074okens":30"#,
-        ] {
-            let file = try env.writeClaudeProjectFile(
-                relativePath: "p/numeric.jsonl", contents: base.replacingOccurrences(of: rawUsage, with: usage))
+            #""input_tokens":"500","output_tokens":7"#,
+            #""input_tokens":null,"cache_read_input_tokens":null,"output_tokens":7"#,
+            #""input_tokens":10,"cache_creation_input_tokens":15,"cache_creation":null"#,
+            #""input_tokens":10,"cache_creation_input_tokens":15,"cache_creation":{"ephemeral_1h_input_tokens":22}"#,
+        ]
+        let lines = usageShapes.map { base.replacingOccurrences(of: rawUsage, with: $0) } + [
+            base.replacingOccurrences(of: #""sessionId":"synthetic""#, with: #""isSidechain":2"#),
+            base.replacingOccurrences(of: #""sessionId":"synthetic""#, with: #""metadata":false"#),
+            base.replacingOccurrences(of: #""id":"a","#, with: ""),
+            base.replacingOccurrences(
+                of: #""id":"a","#, with: #""id":"a\u0062","#)
+                .replacingOccurrences(of: #""sessionId":"synthetic""#,
+                                      with: #""sessionId":"s\u0079nthetic","requestId":"req_\u0063""#),
+        ]
+        for line in lines {
+            let file = try env.writeClaudeProjectFile(relativePath: "p/numeric.jsonl", contents: line)
             for filter in [CostUsageScanner.ClaudeLogProviderFilter.all, .excludeVertexAI] {
                 let old = CostUsageScanner.$useLegacyClaudeLineDecoder.withValue(true) {
                     CostUsageScanner.parseClaudeFile(fileURL: file, range: range, providerFilter: filter)
                 }
                 let current = CostUsageScanner.parseClaudeFile(fileURL: file, range: range, providerFilter: filter)
-                #expect(try encoder.encode(current.rows) == encoder.encode(old.rows), Comment(rawValue: usage))
+                #expect(try encoder.encode(current.rows) == encoder.encode(old.rows), Comment(rawValue: line))
             }
         }
     }

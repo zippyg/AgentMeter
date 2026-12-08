@@ -451,7 +451,7 @@ extension CostUsageScanner {
         fileURL.path.contains("/subagents/") ? .subagent : .parent
     }
 
-    private enum ClaudeRowKey: Hashable, Comparable {
+    enum ClaudeRowKey: Hashable, Comparable {
         case request(message: String, request: String)
         case session(session: String, message: String)
 
@@ -515,7 +515,10 @@ extension CostUsageScanner {
         let row: UInt32
     }
 
-    private static func forEachReconciledClaudeRow(cache: CostUsageCache, visit: (ClaudeUsageRow) -> Void) {
+    static func forEachReconciledClaudeRow(
+        cache: CostUsageCache, hashRowKey: (ClaudeRowKey) -> Int = { $0.hashValue },
+        visit: (ClaudeUsageRow) -> Void)
+    {
         // Only request-less rows need aliases. Most current logs always include request IDs.
         var unresolved: Set<ClaudeRowKey> = []
         for file in cache.files.values {
@@ -565,7 +568,7 @@ extension CostUsageScanner {
                     visit(row)
                     continue
                 }
-                let hash = key.hashValue
+                let hash = hashRowKey(key)
                 let candidate = ClaudeRowLocation(file: UInt32(file), row: UInt32(index))
                 guard let existing = winners[hash] else {
                     winners[hash] = candidate
@@ -590,7 +593,7 @@ extension CostUsageScanner {
             for (index, row) in rows.enumerated() {
                 guard let key = resolvedKey(row) else { continue }
                 let candidate = ClaudeRowLocation(file: UInt32(file), row: UInt32(index))
-                if winners[key.hashValue] == candidate || collisions[key] == candidate {
+                if winners[hashRowKey(key)] == candidate || collisions[key] == candidate {
                     visit(row)
                 }
             }
