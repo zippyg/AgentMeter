@@ -176,7 +176,8 @@ extension CostUsageScanner {
                 modelsDevCatalog: modelsDevCatalog,
                 modelsDevCacheRoot: modelsDevCacheRoot,
                 checkCancellation: nil))
-            ?? ClaudeParseResult(days: [:], rows: [], parsedBytes: startOffset, finalAccount: nil)
+            ?? ClaudeParseResult(
+                days: [:], rows: .init([]), parsedBytes: startOffset, endOffset: nil, finalAccount: nil)
     }
 
     static func parseClaudeFileCancellable(
@@ -223,9 +224,9 @@ extension CostUsageScanner {
         let prefixBytes = maxLineBytes
         let costScale = 1_000_000_000.0
 
-        let parsedBytes: Int64
+        let position: CostUsageJsonl.ScanPosition?
         do {
-            parsedBytes = try CostUsageJsonl.scan(
+            position = try CostUsageJsonl.scanToEnd(
                 fileURL: fileURL,
                 offset: startOffset,
                 maxLineBytes: maxLineBytes,
@@ -234,23 +235,23 @@ extension CostUsageScanner {
                 onLine: { line in
                     guard !line.bytes.isEmpty else { return }
                     guard !line.wasTruncated else { return }
-                    if line.bytes.containsAscii(#"ccountUuid""#),
-                       !line.bytes.containsAscii(#""type":"assistant""#)
-                    {
-                        if let account = Self.claudeAccountMarker(line.bytes) { currentAccount = account }
+                    guard line.bytes.containsAscii(#""type":"assistant""#) else {
+                        if line.bytes.containsAscii(#"ccountUuid""#),
+                           let account = Self.claudeAccountMarker(line.bytes)
+                        {
+                            currentAccount = account
+                        }
                         return
                     }
-                    guard line.bytes.containsAscii(#""type":"assistant""#) else { return }
                     guard line.bytes.containsAscii(#""usage""#) else { return }
 
                     autoreleasepool {
                         guard let line = Self.decodeClaudeTranscriptLine(
                             line.bytes, decoder: decoder, filter: providerFilter),
-                            let timestamp = Self.dateFromTimestamp(line.timestamp),
-                            let dayKey = Self.dayKeyFromTimestamp(line.timestamp) ?? Self.dayKeyFromParsedISO(line.timestamp)
+                            let message = line.message, let model = message.model, let usage = message.usage,
+                            let rawTimestamp = line.timestamp, let timestamp = Self.dateFromTimestamp(rawTimestamp),
+                            let dayKey = Self.dayKeyFromTimestamp(rawTimestamp) ?? Self.dayKeyFromParsedISO(rawTimestamp)
                         else { return }
-                        let model = line.message.model
-                        let usage = line.message.usage
                         let input = max(0, usage.input_tokens ?? 0)
                         let cacheCreate = max(0, usage.cache_creation_input_tokens ?? 0)
                         let cacheCreate1h = min(cacheCreate, max(0, usage.cache_creation?.ephemeral_1h_input_tokens ?? 0))
@@ -282,7 +283,7 @@ extension CostUsageScanner {
                             dayKey: dayKey,
                             model: normalizedModel,
                             sessionId: line.session,
-                            messageId: line.message.id,
+                            messageId: message.id,
                             requestId: line.request,
                             timestampUnixMs: Int64((timestamp.timeIntervalSince1970 * 1000).rounded()),
                             isSidechain: line.isSidechain ?? false,
@@ -308,30 +309,35 @@ extension CostUsageScanner {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            parsedBytes = startOffset
+            position = nil
         }
 
-        let rows = keyedRows.keys.sorted().compactMap { keyedRows[$0] } + unkeyedRows
+        let rows = Self.packClaudeRows(keyedRows: keyedRows, unkeyedRows: unkeyedRows)
         var days: [String: [String: [Int]]] = [:]
-        for row in includeDayTotals ? rows : [] {
-            let tokens = ClaudeTokens(
-                input: row.input,
-                cacheRead: row.cacheRead,
-                cacheCreate: row.cacheCreate,
-                cacheCreate1h: row.cacheCreate1h ?? 0,
-                output: row.output,
-                costNanos: row.costNanos,
-                costPriced: row.costPriced ?? (row.costNanos > 0))
-            add(dayKey: row.dayKey, model: row.model, tokens: tokens, days: &days)
+        if includeDayTotals {
+            for index in rows.indices {
+                let row = rows.row(at: index, includeIdentifiers: false)
+                let tokens = ClaudeTokens(
+                    input: row.input,
+                    cacheRead: row.cacheRead,
+                    cacheCreate: row.cacheCreate,
+                    cacheCreate1h: row.cacheCreate1h ?? 0,
+                    output: row.output,
+                    costNanos: row.costNanos,
+                    costPriced: row.costPriced ?? (row.costNanos > 0))
+                add(dayKey: row.dayKey, model: row.model, tokens: tokens, days: &days)
+            }
         }
 
-        return ClaudeParseResult(days: days, rows: rows, parsedBytes: parsedBytes, finalAccount: currentAccount)
+        return ClaudeParseResult(
+            days: days, rows: rows, parsedBytes: position?.checkpoint ?? startOffset, endOffset: position?.endOffset,
+            finalAccount: currentAccount)
     }
 
     // The fallback remains the reference for older numeric shapes and arbitrary Vertex metadata.
     @TaskLocal static var useLegacyClaudeLineDecoder = false
 
-    private struct ClaudeTranscriptLine: Decodable {
+    struct ClaudeTranscriptLine: Decodable {
         struct Metadata: Decodable {
             let sessionId: String?
         }
@@ -350,24 +356,24 @@ extension CostUsageScanner {
             }
 
             let id: String?
-            let model: String
-            let usage: Usage
+            let model: String?
+            let usage: Usage?
             let metadata: Metadata?
         }
 
-        let type: String
-        let timestamp: String
+        let type: String?
+        let timestamp: String?
         let isSidechain: Bool?
         let requestId: String?
         let request_id: String?
         let sessionId: String?
         let session_id: String?
         let metadata: Metadata?
-        let message: Message
+        let message: Message?
 
         var request: String? { self.requestId ?? self.request_id }
         var session: String? {
-            self.sessionId ?? self.session_id ?? self.metadata?.sessionId ?? self.message.metadata?.sessionId
+            self.sessionId ?? self.session_id ?? self.metadata?.sessionId ?? self.message?.metadata?.sessionId
         }
     }
 
@@ -375,16 +381,15 @@ extension CostUsageScanner {
         _ bytes: Data, decoder: JSONDecoder, filter: ClaudeLogProviderFilter) -> ClaudeTranscriptLine?
     {
         if !self.useLegacyClaudeLineDecoder,
-           filter == .all || !Self.mayContainClaudeVertexMetadata(bytes),
            let line = try? decoder.decode(ClaudeTranscriptLine.self, from: bytes)
         {
             guard line.type == "assistant" else { return nil }
-            let isVertex = Self.hasClaudeVertexIdentifiers(
-                messageID: line.message.id, requestID: line.request, model: line.message.model)
-            switch filter {
-            case .all: return line
-            case .vertexAIOnly: return isVertex ? line : nil
-            case .excludeVertexAI: return isVertex ? nil : line
+            guard filter != .all else { return line }
+            if !Self.mayContainClaudeVertexMetadata(bytes) {
+                guard let model = line.message?.model else { return nil }
+                let isVertex = Self.hasClaudeVertexIdentifiers(
+                    messageID: line.message?.id, requestID: line.request, model: model)
+                return (filter == .vertexAIOnly) == isVertex ? line : nil
             }
         }
 
@@ -424,11 +429,28 @@ extension CostUsageScanner {
                 metadata: metadata(message["metadata"])))
     }
 
-    private static func mayContainClaudeVertexMetadata(_ bytes: Data) -> Bool {
-        // The old classifier allows arbitrary nested keys. A Unicode escape could spell one
-        // of these strings, so send escaped records through that classifier as well.
-        let text = String(decoding: bytes, as: UTF8.self).lowercased()
-        return text.contains("vertex") || text.contains("gcp") || text.contains(#"\u"#)
+    static func mayContainClaudeVertexMetadata(_ bytes: Data) -> Bool {
+        bytes.withUnsafeBytes { Self.mayContainClaudeVertexMetadata($0.bindMemory(to: UInt8.self)) }
+    }
+
+    // The byte loop also runs in debug builds when scanning the full local corpus.
+    @_optimize(speed)
+    private static func mayContainClaudeVertexMetadata(_ buffer: UnsafeBufferPointer<UInt8>) -> Bool {
+        // Unknown nested metadata can use either case or spell a marker with a Unicode escape.
+        guard let bytes = buffer.baseAddress else { return false }
+        for index in 0..<max(0, buffer.count - 1) {
+            switch bytes[index] | 0x20 {
+            case 0x7C where bytes[index] == 0x5C && bytes[index + 1] | 0x20 == 0x75: return true // \u
+            case 0x67 where index + 2 < buffer.count: // gcp
+                if bytes[index + 1] | 0x20 == 0x63, bytes[index + 2] | 0x20 == 0x70 { return true }
+            case 0x76 where index + 5 < buffer.count: // vertex
+                if bytes[index + 1] | 0x20 == 0x65, bytes[index + 2] | 0x20 == 0x72,
+                   bytes[index + 3] | 0x20 == 0x74, bytes[index + 4] | 0x20 == 0x65,
+                   bytes[index + 5] | 0x20 == 0x78 { return true }
+            default: continue
+            }
+        }
+        return false
     }
 
     private static func claudePathRole(fileURL: URL) -> ClaudePathRole {
@@ -459,7 +481,7 @@ extension CostUsageScanner {
         return nil
     }
 
-    private static func mergeClaudeRows(existing: ClaudeStoredRows, delta: [ClaudeUsageRow]) -> [ClaudeUsageRow] {
+    private static func mergeClaudeRows(existing: ClaudeStoredRows, delta: ClaudeStoredRows) -> ClaudeStoredRows {
         var keyedRows: [ClaudeRowKey: ClaudeUsageRow] = [:]
         var unkeyedRows: [ClaudeUsageRow] = []
 
@@ -478,7 +500,16 @@ extension CostUsageScanner {
             }
         }
 
-        return keyedRows.keys.sorted().compactMap { keyedRows[$0] } + unkeyedRows
+        return Self.packClaudeRows(keyedRows: keyedRows, unkeyedRows: unkeyedRows)
+    }
+
+    private static func packClaudeRows(
+        keyedRows: [ClaudeRowKey: ClaudeUsageRow], unkeyedRows: [ClaudeUsageRow]) -> ClaudeStoredRows
+    {
+        ClaudeStoredRows(
+            keyedRows: keyedRows.keys.sorted().lazy.compactMap { keyedRows[$0] },
+            unkeyedRows: unkeyedRows,
+            count: keyedRows.count + unkeyedRows.count)
     }
 
     private static func claudeRowWins(
@@ -499,92 +530,136 @@ extension CostUsageScanner {
         let row: UInt32
     }
 
-    private static func forEachReconciledClaudeRow(cache: CostUsageCache, visit: (ClaudeUsageRow) -> Void) {
-        // Only request-less rows need aliases. Most current logs always include request IDs.
-        var unresolved: Set<ClaudeRowKey> = []
-        for file in cache.files.values {
-            guard let rows = file.claudeRows else { continue }
-            for row in rows where row.requestId == nil {
-                if let key = Self.claudeCanonicalRowKey(row) { unresolved.insert(key) }
-            }
-        }
-        var sessionRequests: [ClaudeRowKey: ClaudeRowKey] = [:]
-        if !unresolved.isEmpty {
-            for file in cache.files.values {
-                guard let rows = file.claudeRows else { continue }
-                for row in rows {
-                    guard row.requestId != nil, let sessionID = row.sessionId, let messageID = row.messageId
-                    else { continue }
-                    let sessionKey = ClaudeRowKey.session(session: sessionID, message: messageID)
-                    guard unresolved.contains(sessionKey), let requestKey = Self.claudeCanonicalRowKey(row)
-                    else { continue }
-                    if let oldRequest = sessionRequests[sessionKey], oldRequest != requestKey {
-                        // Ambiguous mappings keep the request-less row separate.
-                        sessionRequests.removeValue(forKey: sessionKey)
-                        unresolved.remove(sessionKey)
-                    } else {
-                        sessionRequests[sessionKey] = requestKey
-                    }
-                }
-            }
-        }
+    enum ClaudeDigestKey: Hashable {
+        typealias Digest = ClaudeStoredRows.IdentifierDigest
+        case request(message: Digest, request: Digest)
+        case session(session: String, message: Digest)
+    }
 
-        func resolvedKey(_ row: ClaudeUsageRow) -> ClaudeRowKey? {
-            guard let key = Self.claudeCanonicalRowKey(row) else { return nil }
-            return row.requestId == nil ? sessionRequests[key] ?? key : key
-        }
+    private struct ClaudeRequestAlias {
+        let key: ClaudeRowKey
+        let digestKey: ClaudeDigestKey
+    }
 
-        // Sorted file numbers preserve the original path tie-break without storing paths in the index.
+    static func forEachReconciledClaudeRow(
+        cache: CostUsageCache,
+        includeIdentifiers: Bool = true,
+        hashRowKey: (ClaudeDigestKey) -> Int = { $0.hashValue },
+        visit: (ClaudeUsageRow) -> Void)
+    {
+        // Sorted file numbers preserve the original path tie-break.
         let files = cache.files.keys.sorted().compactMap { cache.files[$0]?.claudeRows }
-        var winners: [Int: ClaudeRowLocation] = [:]
-        var collisions: [ClaudeRowKey: ClaudeRowLocation] = [:]
+        let aliases = Self.claudeRequestAliases(files: files)
+
+        func textKey(_ row: ClaudeUsageRow) -> ClaudeRowKey? {
+            guard let key = Self.claudeCanonicalRowKey(row) else { return nil }
+            return row.requestId == nil ? aliases[key]?.key ?? key : key
+        }
+
+        func digestKey(rows: ClaudeStoredRows, index: Int) -> ClaudeDigestKey? {
+            guard let message = rows.messageDigest(at: index) else { return nil }
+            if let request = rows.requestDigest(at: index) { return .request(message: message, request: request) }
+            guard let session = rows.sessionID(at: index) else { return nil }
+            if !aliases.isEmpty, let key = Self.claudeCanonicalRowKey(rows[index]), let alias = aliases[key] {
+                return alias.digestKey
+            }
+            return .session(session: session, message: message)
+        }
 
         func cachedRow(_ location: ClaudeRowLocation) -> ClaudeUsageRow {
             files[Int(location.file)][Int(location.row)]
         }
 
+        var winners: [Int: ClaudeRowLocation] = [:]
+        var collisions: [ClaudeRowKey: ClaudeRowLocation] = [:]
+
         for (file, rows) in files.enumerated() {
-            for (index, row) in rows.enumerated() {
-                guard let key = resolvedKey(row) else {
-                    visit(row)
+            for index in rows.indices {
+                guard let key = digestKey(rows: rows, index: index) else {
+                    visit(rows.row(at: index, includeIdentifiers: includeIdentifiers))
                     continue
                 }
-                let hash = key.hashValue
+                let hash = hashRowKey(key)
                 let candidate = ClaudeRowLocation(file: UInt32(file), row: UInt32(index))
                 guard let existing = winners[hash] else {
                     winners[hash] = candidate
                     continue
                 }
+                // A matching hash only finds a candidate. Confirm the original IDs, including
+                // when the full 128-bit digests coincide.
+                let row = rows[index]
+                guard let exact = textKey(row) else { continue }
                 let existingRow = cachedRow(existing)
-                if resolvedKey(existingRow) == key {
+                if textKey(existingRow) == exact {
                     if Self.claudeRowWins(lhs: (candidate.file, row), rhs: (existing.file, existingRow)) {
                         winners[hash] = candidate
                     }
-                } else if let other = collisions[key] {
+                } else if let other = collisions[exact] {
                     if Self.claudeRowWins(lhs: (candidate.file, row), rhs: (other.file, cachedRow(other))) {
-                        collisions[key] = candidate
+                        collisions[exact] = candidate
                     }
                 } else {
-                    collisions[key] = candidate
+                    collisions[exact] = candidate
                 }
             }
         }
 
         for (file, rows) in files.enumerated() {
-            for (index, row) in rows.enumerated() {
-                guard let key = resolvedKey(row) else { continue }
+            for index in rows.indices {
+                guard let key = digestKey(rows: rows, index: index) else { continue }
                 let candidate = ClaudeRowLocation(file: UInt32(file), row: UInt32(index))
-                if winners[key.hashValue] == candidate || collisions[key] == candidate {
-                    visit(row)
+                if winners[hashRowKey(key)] == candidate
+                    || (!collisions.isEmpty && textKey(rows[index]).flatMap { collisions[$0] } == candidate)
+                {
+                    visit(rows.row(at: index, includeIdentifiers: includeIdentifiers))
                 }
             }
         }
     }
 
+    private static func claudeRequestAliases(files: [ClaudeStoredRows]) -> [ClaudeRowKey: ClaudeRequestAlias] {
+        var unresolved: Set<ClaudeRowKey> = []
+        var candidateDigests: Set<ClaudeDigestKey> = []
+        for rows in files {
+            for index in rows.indices where rows.requestDigest(at: index) == nil {
+                guard let message = rows.messageDigest(at: index), let session = rows.sessionID(at: index),
+                      let key = Self.claudeCanonicalRowKey(rows[index])
+                else { continue }
+                unresolved.insert(key)
+                candidateDigests.insert(.session(session: session, message: message))
+            }
+        }
+        guard !unresolved.isEmpty else { return [:] }
+
+        var aliases: [ClaudeRowKey: ClaudeRequestAlias] = [:]
+        for rows in files {
+            for index in rows.indices {
+                guard let request = rows.requestDigest(at: index), let message = rows.messageDigest(at: index),
+                      let session = rows.sessionID(at: index),
+                      candidateDigests.contains(.session(session: session, message: message))
+                else { continue }
+                let row = rows[index]
+                guard let messageID = row.messageId, let requestID = row.requestId else { continue }
+                let sessionKey = ClaudeRowKey.session(session: session, message: messageID)
+                guard unresolved.contains(sessionKey) else { continue }
+                let requestKey = ClaudeRowKey.request(message: messageID, request: requestID)
+                if let oldRequest = aliases[sessionKey], oldRequest.key != requestKey {
+                    // Ambiguous mappings keep the request-less row separate.
+                    aliases.removeValue(forKey: sessionKey)
+                    unresolved.remove(sessionKey)
+                } else {
+                    aliases[sessionKey] = ClaudeRequestAlias(
+                        key: requestKey, digestKey: .request(message: message, request: request))
+                }
+            }
+        }
+        return aliases
+    }
+
     private static func makeClaudeFileUsage(
         mtimeMs: Int64,
         size: Int64,
-        rows: [ClaudeUsageRow],
+        rows: ClaudeStoredRows,
         parsedBytes: Int64?,
         checkpointFingerprint: UInt64?,
         finalAccount: String?,
@@ -595,7 +670,7 @@ extension CostUsageScanner {
             size: size,
             days: [:],
             parsedBytes: parsedBytes,
-            claudeRows: ClaudeStoredRows(rows))
+            claudeRows: rows)
         usage.finalClaudeAccount = finalAccount
         usage.checkpointFingerprint = checkpointFingerprint
         usage.fileIdentity = fileIdentity
@@ -782,9 +857,11 @@ extension CostUsageScanner {
                     includeDayTotals: false,
                     checkCancellation: state.checkCancellation)
                 let mergedRows = Self.mergeClaudeRows(existing: rows, delta: delta.rows)
+                // A failed read can have emitted keyless rows. Mark its size unknown so
+                // the next scan replaces the whole file instead of replaying the same rows.
                 state.cache.files[path] = Self.makeClaudeFileUsage(
                     mtimeMs: mtimeMs,
-                    size: size,
+                    size: delta.endOffset ?? 0,
                     rows: mergedRows,
                     parsedBytes: delta.parsedBytes,
                     checkpointFingerprint: CostUsageJsonl.checkpointFingerprint(fileURL: url, offset: delta.parsedBytes),
@@ -803,7 +880,7 @@ extension CostUsageScanner {
             checkCancellation: state.checkCancellation)
         let usage = Self.makeClaudeFileUsage(
             mtimeMs: mtimeMs,
-            size: size,
+            size: parsed.endOffset ?? 0,
             rows: parsed.rows,
             parsedBytes: parsed.parsedBytes,
             checkpointFingerprint: CostUsageJsonl.checkpointFingerprint(fileURL: url, offset: parsed.parsedBytes),
@@ -854,20 +931,22 @@ extension CostUsageScanner {
         else { return }
 
         for case let url as URL in enumerator {
-            try state.checkCancellation?()
-            guard url.pathExtension.lowercased() == "jsonl" else { continue }
-            guard let values = try? url.resourceValues(forKeys: Set(keys)) else { continue }
-            guard values.isRegularFile == true else { continue }
-            let size = Int64(values.fileSize ?? 0)
-            if size <= 0 { continue }
+            try autoreleasepool {
+                try state.checkCancellation?()
+                guard url.pathExtension.lowercased() == "jsonl" else { return }
+                guard let values = try? url.resourceValues(forKeys: Set(keys)) else { return }
+                guard values.isRegularFile == true else { return }
+                let size = Int64(values.fileSize ?? 0)
+                guard size > 0 else { return }
 
-            let mtime = values.contentModificationDate?.timeIntervalSince1970 ?? 0
-            let mtimeMs = Int64(mtime * 1000)
-            try Self.processClaudeFile(
-                url: url,
-                size: size,
-                mtimeMs: mtimeMs,
-                state: state)
+                let mtime = values.contentModificationDate?.timeIntervalSince1970 ?? 0
+                let mtimeMs = Int64(mtime * 1000)
+                try Self.processClaudeFile(
+                    url: url,
+                    size: size,
+                    mtimeMs: mtimeMs,
+                    state: state)
+            }
         }
 
         // Root mtime caching removed — see comment above.
@@ -935,12 +1014,16 @@ extension CostUsageScanner {
                 .claude, roots: roots, files: cache.files,
                 at: Date(timeIntervalSince1970: Double(cache.lastScanUnixMs) / 1000))
         }
-        let report = Self.buildClaudeReport(cache: &cache, range: range, pricing: pricing)
+        let report = autoreleasepool {
+            Self.buildClaudeReport(cache: &cache, range: range, pricing: pricing)
+        }
         if shouldRefresh {
             Self.pruneDays(cache: &cache, sinceKey: range.scanSinceKey, untilKey: range.scanUntilKey)
         }
         if shouldRefresh || needsMigration {
             try checkCancellation?()
+            // Release scratch pages from decoding and reconciliation before compressing the file.
+            CostUsageScanExecutor.releaseFreeMallocPages()
             CostUsageCacheIO.save(provider: provider, cache: cache, cacheRoot: options.cacheRoot)
         }
         return report
@@ -982,7 +1065,7 @@ extension CostUsageScanner {
         let timeline = timeline ?? Self.claudeSwapTimeline()
 
         var days: [String: [String: [Int]]] = [:]
-        Self.forEachReconciledClaudeRow(cache: cache) { row in
+        Self.forEachReconciledClaudeRow(cache: cache, includeIdentifiers: false) { row in
             var dayModels = days[row.dayKey] ?? [:]
             var packed = dayModels[row.model] ?? [0, 0, 0, 0, 0, 0, 0, 0]
             packed[0] = (packed[safe: 0] ?? 0) + row.input
@@ -1130,5 +1213,31 @@ extension CostUsageScanner {
                 totalCostUSD: costSeen ? totalCost : nil)
 
         return CostUsageDailyReport(data: entries, summary: summary)
+    }
+}
+
+extension CostUsageScanner.ClaudeTranscriptLine {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try fields.decodeIfPresent(String.self, forKey: .type)
+        guard type == "assistant" else {
+            self.init(type: type, timestamp: nil, isSidechain: nil, requestId: nil, request_id: nil,
+                      sessionId: nil, session_id: nil, metadata: nil, message: nil)
+            return
+        }
+        try self.init(
+            type: type,
+            timestamp: fields.decodeIfPresent(String.self, forKey: .timestamp),
+            isSidechain: fields.decodeIfPresent(Bool.self, forKey: .isSidechain),
+            requestId: fields.decodeIfPresent(String.self, forKey: .requestId),
+            request_id: fields.decodeIfPresent(String.self, forKey: .request_id),
+            sessionId: fields.decodeIfPresent(String.self, forKey: .sessionId),
+            session_id: fields.decodeIfPresent(String.self, forKey: .session_id),
+            metadata: fields.decodeIfPresent(Metadata.self, forKey: .metadata),
+            message: fields.decodeIfPresent(Message.self, forKey: .message))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, timestamp, isSidechain, requestId, request_id, sessionId, session_id, metadata, message
     }
 }

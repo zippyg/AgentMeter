@@ -1,6 +1,7 @@
 import Foundation
 #if canImport(Compression)
 import Compression
+import Darwin
 #endif
 
 enum CostUsageCacheIO {
@@ -8,6 +9,7 @@ enum CostUsageCacheIO {
         "codex:cu:p0a7e78daaba2c895",
         "codex:cu:p3c27f997569eb3c5",
         "codex:cu:p729401cc9d1a6c56",
+        "codex:cu:p234e51301e09ffc7",
     ]
 
     private static func artifactVersion(for provider: UsageProvider) -> Int {
@@ -19,8 +21,8 @@ enum CostUsageCacheIO {
             // 12: resumed rollouts share a session ID but have distinct metadata timestamps.
             12
         case .claude, .vertexai:
-            // 8: the checkpoint can precede a final record that already contributes to totals.
-            8
+            // 10: packed Claude rows use unkeyed records and memory-mapped identifiers.
+            10
         default:
             1
         }
@@ -152,8 +154,9 @@ enum CostUsageCacheIO {
         let chunkSize = 64 * 1024
         #if canImport(Compression)
         if url.pathExtension == "lzfse" {
+            let arena = try self.readIdentifierArena(from: handle)
             let stream = try InputFilter<Data>(.decompress, using: .lzfse) { try handle.read(upToCount: $0) }
-            return try self.decodeRecords { try stream.readData(ofLength: $0) }
+            return try self.decodeRecords(arena: arena) { try stream.readData(ofLength: $0) }
         }
         #endif
         return try self.decode { try handle.read(upToCount: chunkSize) }
@@ -266,9 +269,27 @@ enum CostUsageCacheIO {
         return cache
     }
 
+    #if canImport(Compression)
+    // Map the same open inode used for the compressed records. A concurrent cache replacement
+    // can then only affect the next reader, and the OS can reclaim the clean identifier pages.
+    private static func readIdentifierArena(from handle: FileHandle) throws -> Data {
+        let prefixSize = MemoryLayout<UInt64>.size
+        guard let prefix = try handle.read(upToCount: prefixSize), prefix.count == prefixSize,
+              let length = Int(exactly: prefix.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian }),
+              let count = Int(exactly: try handle.seekToEnd()), length < count - prefixSize
+        else { throw CacheError.invalidRecord }
+        let end = prefixSize + length
+        try handle.seek(toOffset: UInt64(end))
+        guard length > 0 else { return Data() }
+        let pointer = mmap(nil, end, PROT_READ, MAP_PRIVATE, handle.fileDescriptor, 0)
+        guard let pointer, pointer != MAP_FAILED else { throw CacheError.invalidRecord }
+        return Data(bytesNoCopy: pointer, count: end, deallocator: .unmap)[prefixSize..<end]
+    }
+    #endif
+
     // A length prefix lets the new reader hand each file straight to Foundation without
     // traversing all its JSON bytes to find the end of the record.
-    private static func decodeRecords(read: (Int) throws -> Data?) throws -> CostUsageCache {
+    private static func decodeRecords(arena: Data, read: (Int) throws -> Data?) throws -> CostUsageCache {
         func record() throws -> Data? {
             guard let prefix = try read(4), !prefix.isEmpty else { return nil }
             guard prefix.count == 4 else { throw CacheError.invalidRecord }
@@ -279,6 +300,7 @@ enum CostUsageCacheIO {
         }
 
         let decoder = JSONDecoder()
+        decoder.userInfo[.claudeIdentifierArena] = arena
         guard let header = try record() else { throw CacheError.invalidRecord }
         var cache = try decoder.decode(CostUsageCache.self, from: header)
         while try autoreleasepool(invoking: {
@@ -297,7 +319,9 @@ enum CostUsageCacheIO {
         return (path, usage)
     }
 
-    private static func encodeRecords(_ cache: CostUsageCache, write: (Data) throws -> Void) throws {
+    private static func encodeRecords(
+        _ cache: CostUsageCache, paths: [String], write: (Data) throws -> Void) throws
+    {
         func record(_ data: Data) throws {
             guard (1...Self.maxRecordSize).contains(data.count) else { throw CacheError.invalidRecord }
             let length = UInt32(data.count).littleEndian
@@ -309,8 +333,12 @@ enum CostUsageCacheIO {
         var header = cache
         header.files = [:]
         try record(encoder.encode(header))
-        for (path, usage) in cache.files {
+        var offset = 0
+        for path in paths {
+            guard let usage = cache.files[path] else { continue }
+            encoder.userInfo[.claudeIdentifierOffset] = offset
             try autoreleasepool { try record(encoder.encode([path: usage])) }
+            offset += usage.claudeRows?.identifierBytes.count ?? 0
         }
     }
 
@@ -324,10 +352,18 @@ enum CostUsageCacheIO {
         defer { try? handle.close() }
         #if canImport(Compression)
         if compressed {
+            let length = cache.files.values.reduce(0) { $0 + ($1.claudeRows?.identifierBytes.count ?? 0) }
+            try handle.write(contentsOf: withUnsafeBytes(of: UInt64(length).littleEndian) { Data($0) })
+            let paths = cache.files.keys.sorted()
+            for path in paths {
+                if let bytes = cache.files[path]?.claudeRows?.identifierBytes, !bytes.isEmpty {
+                    try handle.write(contentsOf: bytes)
+                }
+            }
             let stream = try OutputFilter(.compress, using: .lzfse) { data in
                 if let data { try handle.write(contentsOf: data) }
             }
-            try self.encodeRecords(cache) { try stream.write($0) }
+            try self.encodeRecords(cache, paths: paths) { try stream.write($0) }
             try stream.finalize()
             try handle.synchronize()
             try handle.close()

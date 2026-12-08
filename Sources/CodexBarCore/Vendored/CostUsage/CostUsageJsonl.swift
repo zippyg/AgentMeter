@@ -13,7 +13,7 @@ package enum CostUsageJsonl {
         }
     }
 
-    /// Sample the beginning and the 256 bytes before a saved newline. This catches ordinary
+    /// Sample the beginning, middle and 256 bytes before a saved newline. This catches ordinary
     /// truncate-and-regrow rewrites without reading the prefix on every append.
     static func checkpointFingerprint(fileURL: URL, offset: Int64) -> UInt64? {
         guard offset > 0, !CostUsageLogFile.isCompressed(fileURL),
@@ -23,11 +23,21 @@ package enum CostUsageJsonl {
             let tailSize = Int(min(256, offset))
             let headSize = Int(min(64, offset - Int64(tailSize)))
             let head = try handle.read(upToCount: headSize) ?? Data()
-            try handle.seek(toOffset: UInt64(offset) - UInt64(tailSize))
-            guard head.count == headSize,
+            let tailStart = offset - Int64(tailSize)
+            let middleStart = max(Int64(headSize), min(offset / 2, tailStart - 64))
+            let middleSize = Int(min(64, tailStart - middleStart))
+            var middle = Data()
+            if middleSize > 0 {
+                try handle.seek(toOffset: UInt64(middleStart))
+                middle = try handle.read(upToCount: middleSize) ?? Data()
+            }
+            try handle.seek(toOffset: UInt64(tailStart))
+            guard head.count == headSize, middle.count == middleSize,
                   let tail = try handle.read(upToCount: tailSize), tail.count == tailSize, tail.last == 0x0A
             else { return nil }
-            return (head + tail).reduce(0xcbf29ce484222325) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
+            return [head, middle, tail].reduce(0xcbf29ce484222325) { hash, sample in
+                sample.reduce(hash) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
+            }
         } catch {
             return nil
         }
@@ -60,6 +70,24 @@ package enum CostUsageJsonl {
         checkCancellation: (() throws -> Void)? = nil,
         onLine: (Line) -> Void) throws
         -> Int64
+    {
+        try self.scanToEnd(
+            fileURL: fileURL, offset: offset, maxLineBytes: maxLineBytes, prefixBytes: prefixBytes,
+            checkCancellation: checkCancellation, onLine: onLine).checkpoint
+    }
+
+    struct ScanPosition {
+        let checkpoint: Int64
+        let endOffset: Int64
+    }
+
+    static func scanToEnd(
+        fileURL: URL,
+        offset: Int64,
+        maxLineBytes: Int,
+        prefixBytes: Int,
+        checkCancellation: (() throws -> Void)?,
+        onLine: (Line) -> Void) throws -> ScanPosition
     {
         let handle = try CostUsageLogFile.Reader(url: fileURL)
         defer { handle.close() }
@@ -135,6 +163,6 @@ package enum CostUsageJsonl {
             try checkCancellation?()
         }
 
-        return checkpoint
+        return ScanPosition(checkpoint: checkpoint, endOffset: startOffset + bytesRead)
     }
 }

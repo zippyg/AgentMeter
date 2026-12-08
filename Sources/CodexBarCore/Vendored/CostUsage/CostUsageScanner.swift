@@ -375,8 +375,9 @@ enum CostUsageScanner {
 
     struct ClaudeParseResult {
         let days: [String: [String: [Int]]]
-        let rows: [ClaudeUsageRow]
+        let rows: ClaudeStoredRows
         let parsedBytes: Int64
+        let endOffset: Int64?
         let finalAccount: String?
     }
 
@@ -385,7 +386,7 @@ enum CostUsageScanner {
         case subagent
     }
 
-    struct ClaudeUsageRow: Codable {
+    struct ClaudeUsageRow: Codable, Equatable {
         let dayKey: String
         var model: String
         var sessionId: String?

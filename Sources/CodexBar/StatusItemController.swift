@@ -206,6 +206,8 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
 
     var openMenuInvalidationRetryTask: Task<Void, Never>?
     #if DEBUG
+    var onStoreMenuChangeScheduledForTesting: (() -> Void)?
+    var onUsagePoolChangeScheduledForTesting: (() -> Void)?
     var onDelayedMenuRefreshAttemptForTesting: (() -> Void)?
     var onDeferredMenuInteractionRefreshForTesting: (() -> Void)?
     var onOpenMenuInvalidationRetryForTesting: (() -> Void)?
@@ -573,6 +575,9 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
                     guard let self, !Task.isCancelled else { return }
                     self.flushPendingStoreMenuChange()
                 }
+                #if DEBUG
+                self.onStoreMenuChangeScheduledForTesting?()
+                #endif
             }
         }
     }
@@ -598,16 +603,20 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
                     // Use a fixed window so continuing writes cannot postpone alerts or seat updates.
                     try? await Task.sleep(for: .milliseconds(250), tolerance: .zero)
                     guard let self, !Task.isCancelled else { return }
+                    self.consumePendingUsagePoolChange(cancel: false)
                     self.refreshUsagePoolPresentation()
                     self.scheduleMenuBarCountdownRefreshIfNeeded()
                 }
+                #if DEBUG
+                self.onUsagePoolChangeScheduledForTesting?()
+                #endif
             }
         }
     }
 
-    func consumePendingUsagePoolChange() {
+    func consumePendingUsagePoolChange(cancel: Bool = true) {
         guard let pending = self.usagePoolChangeTask else { return }
-        pending.cancel()
+        if cancel { pending.cancel() }
         self.usagePoolChangeTask = nil
         self.observeUsagePoolChanges()
     }

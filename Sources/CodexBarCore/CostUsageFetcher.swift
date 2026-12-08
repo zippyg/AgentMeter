@@ -183,6 +183,14 @@ public struct CostUsageFetcher: Sendable {
         // scanner-level checks.
         let scanOptions = options
         let daily = try await CostUsageScanExecutor.run { checkCancellation in
+            let piReport: CostUsageDailyReport? = if provider == .codex || provider == .claude {
+                try PiSessionCostScanner.loadDailyReportCancellable(
+                    provider: provider, since: since, until: until, now: now, options: piOptions,
+                    checkCancellation: checkCancellation)
+            } else {
+                nil
+            }
+            try checkCancellation()
             var daily = try CostUsageScanner.loadDailyReportCancellable(
                 provider: provider,
                 since: since,
@@ -209,15 +217,7 @@ public struct CostUsageFetcher: Sendable {
                 try checkCancellation()
             }
 
-            if provider == .codex || provider == .claude {
-                let piReport = try PiSessionCostScanner.loadDailyReportCancellable(
-                    provider: provider,
-                    since: since,
-                    until: until,
-                    now: now,
-                    options: piOptions,
-                    checkCancellation: checkCancellation)
-                try checkCancellation()
+            if let piReport {
                 daily = CostUsageDailyReport.merged([
                     daily, provider == .codex ? Self.inCodexInputConvention(piReport) : piReport,
                 ])
