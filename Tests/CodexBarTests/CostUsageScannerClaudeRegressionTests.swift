@@ -123,6 +123,30 @@ struct CostUsageScannerClaudeRegressionTests {
     }
 
     @Test
+    func narrowClaudeDecoderSkipsNonAssistantPayloads() throws {
+        let decoder = JSONDecoder()
+        for json in [
+            #"{"type":"progress","data":{"message":{"type":"assistant","usage":{}}}}"#,
+            #"{"type":"user","timestamp":0,"message":{"usage":"ignored"},"toolUseResult":{"usage":{}}}"#,
+            #"{"type":"assistant","message":{"usage":null}}"#,
+        ] {
+            let line = try decoder.decode(CostUsageScanner.ClaudeTranscriptLine.self, from: Data(json.utf8))
+            #expect(line.timestamp == nil)
+            #expect(line.message?.usage == nil)
+        }
+    }
+
+    @Test
+    func claudeVertexByteSearchFindsMixedCaseAndEscapes() {
+        for text in ["VeRtEx", "GCP", #"g\u0063p"#] {
+            #expect(CostUsageScanner.mayContainClaudeVertexMetadata(Data(text.utf8)))
+        }
+        for text in ["", "g", "Gx", "VeRte", "|u", "anthropic"] {
+            #expect(!CostUsageScanner.mayContainClaudeVertexMetadata(Data(text.utf8)))
+        }
+    }
+
+    @Test
     func narrowClaudeDecoderMatchesLegacyFieldCoercion() throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }

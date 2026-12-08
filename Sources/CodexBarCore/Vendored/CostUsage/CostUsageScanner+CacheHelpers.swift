@@ -1230,9 +1230,17 @@ extension CostUsageScanner {
 }
 
 extension Data {
-    func containsAscii(_ needle: String) -> Bool {
-        guard let n = needle.data(using: .utf8) else { return false }
-        return self.range(of: n) != nil
+    func containsAscii(_ needle: StaticString) -> Bool {
+        needle.withUTF8Buffer { pattern in
+            #if canImport(Darwin)
+            self.withUnsafeBytes { bytes in
+                guard let start = bytes.baseAddress, let patternStart = pattern.baseAddress else { return false }
+                return memmem(start, bytes.count, patternStart, pattern.count) != nil
+            }
+            #else
+            self.range(of: Data(pattern)) != nil
+            #endif
+        }
     }
 }
 

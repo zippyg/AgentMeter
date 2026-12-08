@@ -234,23 +234,23 @@ extension CostUsageScanner {
                 onLine: { line in
                     guard !line.bytes.isEmpty else { return }
                     guard !line.wasTruncated else { return }
-                    if line.bytes.containsAscii(#"ccountUuid""#),
-                       !line.bytes.containsAscii(#""type":"assistant""#)
-                    {
-                        if let account = Self.claudeAccountMarker(line.bytes) { currentAccount = account }
+                    guard line.bytes.containsAscii(#""type":"assistant""#) else {
+                        if line.bytes.containsAscii(#"ccountUuid""#),
+                           let account = Self.claudeAccountMarker(line.bytes)
+                        {
+                            currentAccount = account
+                        }
                         return
                     }
-                    guard line.bytes.containsAscii(#""type":"assistant""#) else { return }
                     guard line.bytes.containsAscii(#""usage""#) else { return }
 
                     autoreleasepool {
                         guard let line = Self.decodeClaudeTranscriptLine(
                             line.bytes, decoder: decoder, filter: providerFilter),
-                            let timestamp = Self.dateFromTimestamp(line.timestamp),
-                            let dayKey = Self.dayKeyFromTimestamp(line.timestamp) ?? Self.dayKeyFromParsedISO(line.timestamp)
+                            let message = line.message, let model = message.model, let usage = message.usage,
+                            let rawTimestamp = line.timestamp, let timestamp = Self.dateFromTimestamp(rawTimestamp),
+                            let dayKey = Self.dayKeyFromTimestamp(rawTimestamp) ?? Self.dayKeyFromParsedISO(rawTimestamp)
                         else { return }
-                        let model = line.message.model
-                        let usage = line.message.usage
                         let input = max(0, usage.input_tokens ?? 0)
                         let cacheCreate = max(0, usage.cache_creation_input_tokens ?? 0)
                         let cacheCreate1h = min(cacheCreate, max(0, usage.cache_creation?.ephemeral_1h_input_tokens ?? 0))
@@ -282,7 +282,7 @@ extension CostUsageScanner {
                             dayKey: dayKey,
                             model: normalizedModel,
                             sessionId: line.session,
-                            messageId: line.message.id,
+                            messageId: message.id,
                             requestId: line.request,
                             timestampUnixMs: Int64((timestamp.timeIntervalSince1970 * 1000).rounded()),
                             isSidechain: line.isSidechain ?? false,
@@ -331,7 +331,7 @@ extension CostUsageScanner {
     // The fallback remains the reference for older numeric shapes and arbitrary Vertex metadata.
     @TaskLocal static var useLegacyClaudeLineDecoder = false
 
-    private struct ClaudeTranscriptLine: Decodable {
+    struct ClaudeTranscriptLine: Decodable {
         struct Metadata: Decodable {
             let sessionId: String?
         }
@@ -350,24 +350,24 @@ extension CostUsageScanner {
             }
 
             let id: String?
-            let model: String
-            let usage: Usage
+            let model: String?
+            let usage: Usage?
             let metadata: Metadata?
         }
 
-        let type: String
-        let timestamp: String
+        let type: String?
+        let timestamp: String?
         let isSidechain: Bool?
         let requestId: String?
         let request_id: String?
         let sessionId: String?
         let session_id: String?
         let metadata: Metadata?
-        let message: Message
+        let message: Message?
 
         var request: String? { self.requestId ?? self.request_id }
         var session: String? {
-            self.sessionId ?? self.session_id ?? self.metadata?.sessionId ?? self.message.metadata?.sessionId
+            self.sessionId ?? self.session_id ?? self.metadata?.sessionId ?? self.message?.metadata?.sessionId
         }
     }
 
@@ -375,16 +375,15 @@ extension CostUsageScanner {
         _ bytes: Data, decoder: JSONDecoder, filter: ClaudeLogProviderFilter) -> ClaudeTranscriptLine?
     {
         if !self.useLegacyClaudeLineDecoder,
-           filter == .all || !Self.mayContainClaudeVertexMetadata(bytes),
            let line = try? decoder.decode(ClaudeTranscriptLine.self, from: bytes)
         {
             guard line.type == "assistant" else { return nil }
-            let isVertex = Self.hasClaudeVertexIdentifiers(
-                messageID: line.message.id, requestID: line.request, model: line.message.model)
-            switch filter {
-            case .all: return line
-            case .vertexAIOnly: return isVertex ? line : nil
-            case .excludeVertexAI: return isVertex ? nil : line
+            guard filter != .all else { return line }
+            if !Self.mayContainClaudeVertexMetadata(bytes) {
+                guard let model = line.message?.model else { return nil }
+                let isVertex = Self.hasClaudeVertexIdentifiers(
+                    messageID: line.message?.id, requestID: line.request, model: model)
+                return (filter == .vertexAIOnly) == isVertex ? line : nil
             }
         }
 
@@ -424,11 +423,28 @@ extension CostUsageScanner {
                 metadata: metadata(message["metadata"])))
     }
 
-    private static func mayContainClaudeVertexMetadata(_ bytes: Data) -> Bool {
-        // The old classifier allows arbitrary nested keys. A Unicode escape could spell one
-        // of these strings, so send escaped records through that classifier as well.
-        let text = String(decoding: bytes, as: UTF8.self).lowercased()
-        return text.contains("vertex") || text.contains("gcp") || text.contains(#"\u"#)
+    static func mayContainClaudeVertexMetadata(_ bytes: Data) -> Bool {
+        bytes.withUnsafeBytes { Self.mayContainClaudeVertexMetadata($0.bindMemory(to: UInt8.self)) }
+    }
+
+    // The byte loop also runs in debug builds when scanning the full local corpus.
+    @_optimize(speed)
+    private static func mayContainClaudeVertexMetadata(_ buffer: UnsafeBufferPointer<UInt8>) -> Bool {
+        // Unknown nested metadata can use either case or spell a marker with a Unicode escape.
+        guard let bytes = buffer.baseAddress else { return false }
+        for index in 0..<max(0, buffer.count - 1) {
+            switch bytes[index] | 0x20 {
+            case 0x7C where bytes[index] == 0x5C && bytes[index + 1] | 0x20 == 0x75: return true // \u
+            case 0x67 where index + 2 < buffer.count: // gcp
+                if bytes[index + 1] | 0x20 == 0x63, bytes[index + 2] | 0x20 == 0x70 { return true }
+            case 0x76 where index + 5 < buffer.count: // vertex
+                if bytes[index + 1] | 0x20 == 0x65, bytes[index + 2] | 0x20 == 0x72,
+                   bytes[index + 3] | 0x20 == 0x74, bytes[index + 4] | 0x20 == 0x65,
+                   bytes[index + 5] | 0x20 == 0x78 { return true }
+            default: continue
+            }
+        }
+        return false
     }
 
     private static func claudePathRole(fileURL: URL) -> ClaudePathRole {
@@ -1130,5 +1146,31 @@ extension CostUsageScanner {
                 totalCostUSD: costSeen ? totalCost : nil)
 
         return CostUsageDailyReport(data: entries, summary: summary)
+    }
+}
+
+extension CostUsageScanner.ClaudeTranscriptLine {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try fields.decodeIfPresent(String.self, forKey: .type)
+        guard type == "assistant" else {
+            self.init(type: type, timestamp: nil, isSidechain: nil, requestId: nil, request_id: nil,
+                      sessionId: nil, session_id: nil, metadata: nil, message: nil)
+            return
+        }
+        try self.init(
+            type: type,
+            timestamp: fields.decodeIfPresent(String.self, forKey: .timestamp),
+            isSidechain: fields.decodeIfPresent(Bool.self, forKey: .isSidechain),
+            requestId: fields.decodeIfPresent(String.self, forKey: .requestId),
+            request_id: fields.decodeIfPresent(String.self, forKey: .request_id),
+            sessionId: fields.decodeIfPresent(String.self, forKey: .sessionId),
+            session_id: fields.decodeIfPresent(String.self, forKey: .session_id),
+            metadata: fields.decodeIfPresent(Metadata.self, forKey: .metadata),
+            message: fields.decodeIfPresent(Message.self, forKey: .message))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, timestamp, isSidechain, requestId, request_id, sessionId, session_id, metadata, message
     }
 }
