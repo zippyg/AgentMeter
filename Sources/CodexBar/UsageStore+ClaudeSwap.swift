@@ -154,13 +154,19 @@ extension UsageStore {
 
     /// A present but failing feed stays separate from the CLI login's legacy provider state.
     func refreshClaudeSwapAccounts(generation: UInt64?, forceLive: Bool = false) async -> Bool {
+        let clock = ContinuousClock()
+        let cooldownElapsed = self.lastClaudeSwapLiveRead.map { clock.now >= $0 + .seconds(60) } ?? true
+        let runLive = forceLive && cooldownElapsed
+        defer {
+            if runLive { self.lastClaudeSwapLiveRead = clock.now }
+        }
         do {
             let accounts: [AgentMeterProviderSnapshot]? = if let fetch = self._test_claudeSwapFetch {
-                try await fetch(forceLive)
+                try await fetch(runLive)
             } else if SettingsStore.isRunningTests {
                 nil
             } else {
-                try await ClaudeSwapUsage.fetch(forceLive: forceLive)
+                try await ClaudeSwapUsage.fetch(forceLive: runLive)
             }
             guard self.isCurrentProviderRefreshGeneration(.claude, generation: generation) else { return true }
             if forceLive, accounts?.isEmpty != false {

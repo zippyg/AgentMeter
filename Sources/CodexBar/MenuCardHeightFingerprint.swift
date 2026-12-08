@@ -12,6 +12,7 @@ extension UsageMenuCardView.Model {
             MenuCardHeightFingerprint.field("name", self.providerName),
             MenuCardHeightFingerprint.field("email", self.email),
             MenuCardHeightFingerprint.field("subtitle", self.subtitleText),
+            MenuCardHeightFingerprint.field("refresh", self.refreshText ?? ""),
             "subtitleStyle=\(self.subtitleStyle.heightFingerprint)",
             MenuCardHeightFingerprint.field("plan", self.planText),
             MenuCardHeightFingerprint.field("placeholder", self.placeholder),

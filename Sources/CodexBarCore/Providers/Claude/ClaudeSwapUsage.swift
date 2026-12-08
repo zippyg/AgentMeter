@@ -106,11 +106,11 @@ public enum ClaudeSwapUsage {
     static func fetch(
         forceLive: Bool, environment: [String: String], home: URL, loginPATH: [String]? = nil
     ) async throws -> [AgentMeterProviderSnapshot]? {
+        let binary = self.executable(environment: environment, home: home)
         var environment = environment
         if forceLive {
             environment["PATH"] = PathBuilder.effectivePATH(purposes: [.rpc], env: environment, loginPATH: loginPATH)
         }
-        let binary = self.executable(environment: environment, home: home)
         let refreshBinary = forceLive ? self.pinExecutable(nextTo: binary, home: home, environment: environment) : nil
         return try await self.fetch(
             binary: binary, timeout: 10, refreshBinary: refreshBinary, forceLive: forceLive,

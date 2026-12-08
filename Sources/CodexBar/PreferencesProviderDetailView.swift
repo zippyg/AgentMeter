@@ -311,7 +311,7 @@ private struct ProviderDetailBrandIcon: View {
 }
 
 @MainActor
-private struct ProviderDetailInfoGrid: View {
+struct ProviderDetailInfoGrid: View {
     let provider: UsageProvider
     @Bindable var store: UsageStore
     let isEnabled: Bool
@@ -374,10 +374,6 @@ private struct ProviderDetailInfoGrid: View {
             return text
         }
         if let updated = self.store.snapshot(for: self.provider)?.updatedAt {
-            if self.store.errors[self.provider] != nil {
-                return UsageRefreshReading(measuredAt: updated, isCached: true).text(for: updated, now: Date())
-                    ?? L("Unavailable")
-            }
             return UsageFormatter.updatedString(from: updated)
         }
         if self.store.refreshingProviders.contains(self.provider) {

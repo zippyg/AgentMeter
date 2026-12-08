@@ -316,7 +316,7 @@ extension UsageStore {
                 self.handleSessionQuotaTransition(provider: provider, snapshot: backfilled)
                 self.lastKnownResetSnapshots[provider] = backfilled
                 self.snapshots[provider] = backfilled
-                self.manualProviderReadings[provider] = nil
+                self.recordProviderRefreshSuccess(provider, measuredAt: backfilled.updatedAt)
                 if let tokenSnapshot = self.tokenSnapshot(fromProviderSnapshot: backfilled, provider: provider) {
                     self.tokenSnapshots[provider] = tokenSnapshot
                     self.tokenErrors[provider] = nil
@@ -600,6 +600,11 @@ extension UsageStore {
                 provider: provider, settings: self.settings, store: self)
             runtime.providerDidFail(context: context, provider: provider, error: error)
         }
+    }
+
+    func recordProviderRefreshSuccess(_ provider: UsageProvider, measuredAt: Date) {
+        self.manualProviderReadings[provider] = ManualUsageRefreshContext.active
+            ? UsageRefreshReading(measuredAt: measuredAt, isCached: false) : nil
     }
 
     func recordManualProviderFailure(_ provider: UsageProvider) {

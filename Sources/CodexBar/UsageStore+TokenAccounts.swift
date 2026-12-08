@@ -1290,7 +1290,7 @@ extension UsageStore {
             self.lastKnownResetSnapshots[.codex] = snapshot
             self.lastCodexAccountScopedRefreshGuard = Self.codexScopedRefreshGuard(for: account)
             self.snapshots[.codex] = snapshot
-            self.manualProviderReadings[.codex] = nil
+            self.recordProviderRefreshSuccess(.codex, measuredAt: snapshot.updatedAt)
             if let sourceLabel {
                 self.lastSourceLabels[.codex] = sourceLabel
             }
@@ -1356,7 +1356,7 @@ extension UsageStore {
                 self.handleSessionQuotaTransition(provider: provider, snapshot: backfilled)
                 self.lastKnownResetSnapshots[provider] = backfilled
                 self.snapshots[provider] = backfilled
-                self.manualProviderReadings[provider] = nil
+                self.recordProviderRefreshSuccess(provider, measuredAt: backfilled.updatedAt)
                 self.lastSourceLabels[provider] = result.sourceLabel
                 self.errors[provider] = nil
                 self.failureGates[provider]?.recordSuccess()

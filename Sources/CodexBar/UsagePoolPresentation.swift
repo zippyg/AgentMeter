@@ -9,13 +9,13 @@ struct UsageRefreshReading: Equatable {
 
     func text(for latestReading: Date?, now: Date) -> String? {
         if let latestReading, latestReading > (self.measuredAt ?? .distantPast) { return nil }
-        if self.isCached {
-            guard let measuredAt else { return "No cached reading" }
-            let seconds = Int(max(0, now.timeIntervalSince(measuredAt)))
-            let age = seconds < 60 ? "\(seconds)s" : UsagePoolFleet.age(measuredAt, now: now)
-            return "Cached · \(age) ago"
-        }
-        return self.measuredAt.map { UsageFormatter.updatedString(from: $0, now: now) }
+        guard let measuredAt = self.measuredAt else { return self.isCached ? "No cached reading" : nil }
+        let readingTime = min(measuredAt, now)
+        guard self.isCached else { return UsageFormatter.updatedString(from: readingTime, now: now) }
+        let seconds = Int(now.timeIntervalSince(readingTime))
+        if seconds == 0 { return "Cached · just now" }
+        let age = seconds < 60 ? "\(seconds)s" : UsagePoolFleet.age(readingTime, now: now)
+        return "Cached · \(age) ago"
     }
 }
 
@@ -24,7 +24,7 @@ struct UsageRefreshReading: Equatable {
 final class UsagePoolPresentation {
     var claudeManualRefreshReadings: [String: UsageRefreshReading] = [:]
     var codexManualRefreshReading: UsageRefreshReading?
-    let claudeMode: () -> ClaudeMode?
+    var claudeMode: () -> ClaudeMode?
     private let overflowConfiguration: () -> CodexOverflowConfiguration?
     private let creditCapConfiguration: () -> UsagePoolCreditCap?
     private(set) var creditCap: UsagePoolCreditCap?
@@ -546,7 +546,9 @@ final class UsagePoolPresentation {
         case 124: self.tab = self.tab.moved(1, geminiEnabled: self.geminiEnabled)
         default:
             let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-            if key == "r" { refresh() }
+            if key == "r" {
+                if !event.isARepeat { refresh() }
+            }
             else if let number = Int(key), (1...self.tabs.count).contains(number) {
                 self.tab = self.tabs[number - 1]
             } else { return false }

@@ -109,9 +109,7 @@ extension StatusItemController {
                 ?? codexProjection?.userFacingErrors.usage
                 ?? self.store.userFacingError(for: target),
             refreshReading: claudeSwapAccount.flatMap { self.store.claudeManualRefreshReadings[$0.id] }
-                ?? (usesOverrideCard ? snapshotOverride.flatMap { snapshot in
-                    errorOverride.map { _ in UsageRefreshReading(measuredAt: snapshot.updatedAt, isCached: true) }
-                } : self.store.manualProviderReadings[target]),
+                ?? (usesOverrideCard ? nil : self.store.manualProviderReadings[target]),
             quotaRefreshFailed: claudeSwapAccount.map { $0.status != .ok }
                 ?? (usesOverrideCard ? errorOverride != nil : self.store.errors[target] != nil),
             dashboardRefreshFailed: !usesOverrideCard && self.store.lastOpenAIDashboardError != nil,

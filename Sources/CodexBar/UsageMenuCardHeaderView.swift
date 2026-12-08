@@ -118,6 +118,11 @@ struct UsageMenuCardHeaderView: View {
                         .lineLimit(1)
                 }
             }
+            if let refreshText = self.model.refreshText {
+                Text(refreshText)
+                    .font(.footnote)
+                    .foregroundStyle(MenuHighlightStyle.secondary(self.isHighlighted))
+            }
         }
     }
 

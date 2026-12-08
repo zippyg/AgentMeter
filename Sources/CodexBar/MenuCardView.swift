@@ -116,6 +116,7 @@ struct UsageMenuCardView: View {
         let email: String
         let subtitleText: String
         let subtitleStyle: SubtitleStyle
+        var refreshText: String?
         var usesLiveSubtitle: Bool = false
         let planText: String?
         let metrics: [Metric]
@@ -816,20 +817,14 @@ extension UsageMenuCardView.Model {
             enabled: input.tokenCostUsageEnabled,
             snapshot: tokenUsageSnapshot,
             error: input.tokenError)
-        let subtitle: (text: String, style: SubtitleStyle)
+        let subtitle = Self.subtitle(
+            snapshot: input.snapshot,
+            isRefreshing: input.isRefreshing,
+            lastError: Self.lastError(input: input),
+            now: input.now)
         let measuredAt = input.claudeSwapAccount == nil
             ? input.snapshot?.updatedAt : input.claudeSwapAccount?.claudeSwapReading?.measuredAt
-        if !input.isRefreshing, let reading = input.refreshReading,
-           let text = reading.text(for: measuredAt, now: input.now)
-        {
-            subtitle = (text, reading.isCached ? .error : .info)
-        } else {
-            subtitle = Self.subtitle(
-                snapshot: input.snapshot,
-                isRefreshing: input.isRefreshing,
-                lastError: Self.lastError(input: input),
-                now: input.now)
-        }
+        let refreshText = input.isRefreshing ? nil : input.refreshReading?.text(for: measuredAt, now: input.now)
         let redacted = Self.redactedText(input: input, subtitle: subtitle)
         let placeholder = Self.placeholder(input: input)
         let resetCredits = input.provider == .codex ? input.snapshot?.codexResetCredits : nil
@@ -844,6 +839,7 @@ extension UsageMenuCardView.Model {
             email: redacted.email,
             subtitleText: redacted.subtitleText,
             subtitleStyle: subtitle.style,
+            refreshText: refreshText == subtitle.text ? nil : refreshText,
             usesLiveSubtitle: input.usesLiveSubtitle,
             planText: planText,
             metrics: metrics,

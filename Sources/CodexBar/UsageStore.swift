@@ -179,6 +179,7 @@ final class UsageStore {
     @ObservationIgnored var claudeSwapWatchCheckGrant = false
     @ObservationIgnored var claudeSwapWatchLastRefresh: ContinuousClock.Instant?
     @ObservationIgnored var claudeSwapPopoverVisible = false
+    @ObservationIgnored var lastClaudeSwapLiveRead: ContinuousClock.Instant?
     var claudeSwapAccounts: [AgentMeterProviderSnapshot]?
     var claudeManualRefreshReadings: [String: UsageRefreshReading] = [:]
     var manualProviderReadings: [UsageProvider: UsageRefreshReading] = [:]
