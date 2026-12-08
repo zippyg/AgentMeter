@@ -686,7 +686,7 @@ final class UsageStore {
                 await self.refreshTokenUsageSequenceNow(force: true)
             } else {
                 // Token-cost usage can be slow; run it outside regular/menu-open refreshes so we don't block UI.
-                self.scheduleTokenRefresh(force: false)
+                self.scheduleTokenRefresh(force: false, startup: refreshPhase == .startup)
             }
 
             // OpenAI web scrape depends on the current Codex account email (which can change after login/account
@@ -789,7 +789,7 @@ final class UsageStore {
         }
     }
 
-    private func scheduleTokenRefresh(force: Bool) {
+    private func scheduleTokenRefresh(force: Bool, startup: Bool = false) {
         guard self.sessionIsActive else { return }
         if force {
             self.tokenRefreshSequenceTask?.cancel()
@@ -805,7 +805,7 @@ final class UsageStore {
                     self?.tokenRefreshSequenceTask = nil
                 }
             }
-            await self.refreshTokenUsageSequence(force: force)
+            await self.refreshTokenUsageSequence(force: force, startup: startup)
         }
     }
 
@@ -819,9 +819,14 @@ final class UsageStore {
         await self.refreshTokenUsageSequence(force: force)
     }
 
-    private func refreshTokenUsageSequence(force: Bool) async {
+    private func refreshTokenUsageSequence(force: Bool, startup: Bool = false) async {
         guard self.sessionIsActive else { return }
-        let providers = self.enabledProvidersForBackgroundWork()
+        var providers = self.enabledProvidersForBackgroundWork()
+        if startup {
+            // Show the cheaper local histories while the large Claude transcript corpus waits.
+            let localOrder: [UsageProvider] = [.codex, .vertexai, .claude]
+            providers = localOrder.filter(providers.contains) + providers.filter { !localOrder.contains($0) }
+        }
         if self.settings.costUsageEnabled {
             self.importedCostSources = await Task.detached(priority: .utility) {
                 SharedCostUsage.importedSources()
