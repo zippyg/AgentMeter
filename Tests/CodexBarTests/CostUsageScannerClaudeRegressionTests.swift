@@ -48,6 +48,43 @@ struct CostUsageScannerClaudeRegressionTests {
     }
 
     @Test
+    func unterminatedClaudeRecordsAreRetriedAndCountedOnce() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 6, day: 9)
+        let timestamp = env.isoString(for: day)
+        let first = Self.usageLine(id: "a", tokens: 10, timestamp: timestamp)
+        // Older records may have no message ID, so reconciliation cannot hide duplicate counts.
+        let last = Self.usageLine(id: "b", tokens: 20, timestamp: timestamp)
+            .replacingOccurrences(of: #""id":"b","#, with: "")
+        let split = last.index(last.endIndex, offsetBy: -5)
+        let file = try env.writeClaudeProjectFile(relativePath: "p/live.jsonl", contents: first + last[..<split])
+        var options = CostUsageScanner.Options(claudeProjectsRoots: [env.claudeProjectsRoot], cacheRoot: env.cacheRoot)
+        options.refreshMinIntervalSeconds = 0
+        func inputTokens() -> Int? {
+            CostUsageScanner.loadDailyReport(
+                provider: .claude, since: day, until: day, now: day, options: options).summary?.totalInputTokens
+        }
+        func checkpoint() -> Int64? {
+            // The temporary directory can be presented as either /var or /private/var.
+            CostUsageCacheIO.load(provider: .claude, cacheRoot: env.cacheRoot).files.values.first?.parsedBytes
+        }
+
+        #expect(inputTokens() == 10)
+        #expect(checkpoint() == Int64(first.utf8.count))
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(last[split...].dropLast().utf8))
+        #expect(inputTokens() == 30)
+        #expect(checkpoint() == Int64(first.utf8.count))
+        #expect(inputTokens() == 30)
+
+        try handle.write(contentsOf: Data(("\n" + Self.usageLine(id: "c", tokens: 40, timestamp: timestamp)).utf8))
+        #expect(inputTokens() == 70)
+    }
+
+    @Test
     func `parseClaudeFile snapshots keep the last streaming chunk`() throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }

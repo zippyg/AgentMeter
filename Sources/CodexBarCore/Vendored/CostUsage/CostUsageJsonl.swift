@@ -4,6 +4,13 @@ package enum CostUsageJsonl {
     package struct Line {
         package let bytes: Data
         package let wasTruncated: Bool
+        let isUnterminated: Bool
+
+        init(bytes: Data, wasTruncated: Bool, isUnterminated: Bool = false) {
+            self.bytes = bytes
+            self.wasTruncated = wasTruncated
+            self.isUnterminated = isUnterminated
+        }
     }
 
     @discardableResult
@@ -47,6 +54,7 @@ package enum CostUsageJsonl {
         var lineBytes = 0
         var truncated = false
         var bytesRead: Int64 = 0
+        var checkpoint = startOffset
 
         func appendSegment(_ bytes: UnsafePointer<UInt8>, count: Int) {
             guard count > 0 else { return }
@@ -62,9 +70,9 @@ package enum CostUsageJsonl {
             }
         }
 
-        func flushLine() {
+        func flushLine(isUnterminated: Bool = false) {
             guard lineBytes > 0 else { return }
-            onLine(Line(bytes: current, wasTruncated: truncated))
+            onLine(Line(bytes: current, wasTruncated: truncated, isUnterminated: isUnterminated))
             current.removeAll(keepingCapacity: true)
             lineBytes = 0
             truncated = false
@@ -75,12 +83,13 @@ package enum CostUsageJsonl {
             let reachedEOF = try autoreleasepool {
                 let chunk = try handle.read(upToCount: 256 * 1024) ?? Data()
                 if chunk.isEmpty {
-                    flushLine()
+                    // Readers can still use a complete final record with no newline. Keep the
+                    // incremental checkpoint before it so a write in progress is never lost.
+                    flushLine(isUnterminated: true)
                     return true
                 }
 
                 try checkCancellation?()
-                bytesRead += Int64(chunk.count)
                 chunk.withUnsafeBytes { rawBuffer in
                     guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
                     var segmentStart = 0
@@ -92,16 +101,20 @@ package enum CostUsageJsonl {
                         flushLine()
                         segmentStart = index + 1
                     }
+                    if segmentStart > 0 {
+                        checkpoint = startOffset + bytesRead + Int64(segmentStart)
+                    }
                     if segmentStart < rawBuffer.count {
                         appendSegment(base.advanced(by: segmentStart), count: rawBuffer.count - segmentStart)
                     }
                 }
+                bytesRead += Int64(chunk.count)
                 return false
             }
             if reachedEOF { break }
             try checkCancellation?()
         }
 
-        return startOffset + bytesRead
+        return checkpoint
     }
 }

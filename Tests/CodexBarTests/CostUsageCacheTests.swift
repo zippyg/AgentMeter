@@ -15,8 +15,8 @@ struct CostUsageCacheTests {
         let vertexURL = CostUsageCacheIO.cacheFileURL(provider: .vertexai, cacheRoot: root)
 
         #expect(codexURL.lastPathComponent == "codex-v12.json")
-        #expect(claudeURL.lastPathComponent == "claude-v7.json.lzfse")
-        #expect(vertexURL.lastPathComponent == "vertexai-v7.json.lzfse")
+        #expect(claudeURL.lastPathComponent == "claude-v8.json.lzfse")
+        #expect(vertexURL.lastPathComponent == "vertexai-v8.json.lzfse")
     }
 
     @Test
@@ -180,13 +180,19 @@ struct CostUsageCacheTests {
         cache.days = [range.sinceKey: ["claude-sonnet-4-5": [12, 0, 0, 1]]]
 
         let legacy = CostUsageCacheIO.legacyCacheFileURL(provider: .claude, cacheRoot: root)
+        #expect(legacy.lastPathComponent == "claude-v7.json")
         try FileManager.default.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(cache).write(to: legacy)
+        let original = try JSONEncoder().encode(cache)
+        try original.write(to: legacy)
+        let rollbackCache = legacy.deletingPathExtension().appendingPathExtension("json.lzfse")
+        let rollbackBytes = Data("previous build's cache".utf8)
+        try rollbackBytes.write(to: rollbackCache)
         let options = CostUsageScanner.Options(claudeProjectsRoots: [], cacheRoot: root)
         let report = CostUsageScanner.loadDailyReport(
             provider: .claude, since: now, until: now, now: now, options: options)
         #expect(report.summary?.totalInputTokens == 12)
-        #expect(FileManager.default.fileExists(atPath: legacy.path))
+        #expect(try Data(contentsOf: legacy) == original)
+        #expect(try Data(contentsOf: rollbackCache) == rollbackBytes)
         let compact = CostUsageCacheIO.cacheFileURL(provider: .claude, cacheRoot: root)
         #expect(FileManager.default.fileExists(atPath: compact.path))
     }

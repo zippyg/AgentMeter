@@ -259,7 +259,8 @@ enum PiSessionCostScanner {
            let cached,
            size > cached.size,
            cached.parsedBytes > 0,
-           cached.parsedBytes <= size
+           // Rebuild the contribution if its final record had no newline.
+           cached.parsedBytes == cached.size
         {
             let delta = try self.parsePiSessionFile(
                 fileURL: fileURL,

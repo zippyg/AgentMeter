@@ -1350,9 +1350,9 @@ enum CostUsageScanner {
         let newline = Data([0x0A])
         let maxMetadataLineBytes = 512 * 1024
 
-        func parseSessionMetadata(from lineData: Data) -> CodexSessionMetadata? {
+        func parseSessionMetadata(from lineData: Data, isUnterminated: Bool = false) -> CodexSessionMetadata? {
             guard !lineData.isEmpty else { return nil }
-            if case let .sessionMeta(metadata) = Self.parseCodexFastLine(lineData) {
+            if !isUnterminated, case let .sessionMeta(metadata) = Self.parseCodexFastLine(lineData) {
                 return metadata
             }
             return autoreleasepool {
@@ -1396,10 +1396,7 @@ enum CostUsageScanner {
             return nil
         }
 
-        if let metadata = parseSessionMetadata(from: buffer) {
-            return metadata
-        }
-        return nil
+        return parseSessionMetadata(from: buffer, isUnterminated: true)
     }
 
     private static func parseCodexTokenSnapshots(
@@ -1491,7 +1488,7 @@ enum CostUsageScanner {
                 checkCancellation: checkCancellation,
                 onLine: { line in
                     guard !line.bytes.isEmpty, !line.wasTruncated else { return }
-                    if let fastLine = Self.parseCodexFastLine(line.bytes) {
+                    if !line.isUnterminated, let fastLine = Self.parseCodexFastLine(line.bytes) {
                         switch fastLine {
                         case let .sessionMeta(metadata):
                             if sessionId == nil {
@@ -1955,7 +1952,9 @@ enum CostUsageScanner {
                         return
                     }
 
-                    if let fastLine = Self.parseCodexFastLine(line.bytes) {
+                    // At EOF a record may still be in flight. The fast parser can extract fields
+                    // from a prefix, so require the whole JSON object for an unterminated line.
+                    if !line.isUnterminated, let fastLine = Self.parseCodexFastLine(line.bytes) {
                         do {
                             try handleFastLine(fastLine)
                         } catch {

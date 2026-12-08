@@ -686,7 +686,9 @@ extension CostUsageScanner {
         if let cached = state.cache.files[path], !state.forceFullScan {
             let startOffset = cached.parsedBytes ?? cached.size
             let canIncremental = identity != nil && cached.fileIdentity == identity
-                && size > cached.size && startOffset > 0 && startOffset <= size
+                // A final record without a newline may already contribute. Replace this file
+                // on growth so even records without message IDs cannot be counted twice.
+                && size > cached.size && startOffset > 0 && startOffset == cached.size
                 && cached.claudeRows != nil
             if canIncremental {
                 let delta = try Self.parseClaudeFileCancellable(

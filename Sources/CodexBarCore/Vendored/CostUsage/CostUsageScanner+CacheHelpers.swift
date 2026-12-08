@@ -728,7 +728,8 @@ extension CostUsageScanner {
         let initialRawTotalsBaseline = cached.lastRawTotalsBaseline ?? cached.lastTotals
         let canIncremental = input.metadata.fileId != nil && cached.fileIdentity == input.metadata.fileId
             && input.metadata.size > cached.size && startOffset > 0
-            && startOffset <= input.metadata.size
+            // Replace the file's contribution if its final record might have been provisional.
+            && startOffset == cached.size
             && initialCountedTotals != nil
             && cached.forkedFromId == nil
             // Offsets count decompressed bytes, so a changed compressed log is read again in full.

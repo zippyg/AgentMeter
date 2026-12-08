@@ -1,8 +1,6 @@
 import Foundation
 
 enum PiSessionCostCacheIO {
-    private static let artifactVersion = 3
-
     private static func defaultCacheRoot() -> URL {
         let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         return root.appendingPathComponent("CodexBar", isDirectory: true)
@@ -12,16 +10,16 @@ enum PiSessionCostCacheIO {
         let root = cacheRoot ?? self.defaultCacheRoot()
         return root
             .appendingPathComponent("cost-usage", isDirectory: true)
-            .appendingPathComponent("pi-sessions-v\(Self.artifactVersion).json", isDirectory: false)
+            .appendingPathComponent("pi-sessions-v\(PiSessionCostCache.artifactVersion).json", isDirectory: false)
     }
 
     static func load(cacheRoot: URL? = nil) -> PiSessionCostCache {
         let url = self.cacheFileURL(cacheRoot: cacheRoot)
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(PiSessionCostCache.self, from: data),
-              decoded.version == Self.artifactVersion
+              decoded.version == PiSessionCostCache.artifactVersion
         else {
-            return PiSessionCostCache(version: Self.artifactVersion)
+            return PiSessionCostCache()
         }
         return decoded
     }
@@ -47,6 +45,9 @@ enum PiSessionCostCacheIO {
 }
 
 struct PiSessionCostCache: Codable {
+    // Older binaries treat the end of a provisional final record as a committed offset.
+    static let artifactVersion = 4
+
     var version: Int
     var lastScanUnixMs: Int64 = 0
     var scanSinceKey: String?
@@ -54,7 +55,7 @@ struct PiSessionCostCache: Codable {
     var daysByProvider: [String: [String: [String: PiPackedUsage]]] = [:]
     var files: [String: PiSessionFileUsage] = [:]
 
-    init(version: Int = 3) {
+    init(version: Int = PiSessionCostCache.artifactVersion) {
         self.version = version
     }
 }

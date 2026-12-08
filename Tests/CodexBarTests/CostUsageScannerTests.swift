@@ -637,6 +637,27 @@ struct CostUsageScannerTests {
     }
 
     @Test
+    func codexDoesNotCountAPartiallyWrittenFinalObject() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2025, month: 12, day: 20)
+        let timestamp = env.isoString(for: day)
+        let full = #"{"type":"event_msg","timestamp":"\#(timestamp)","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10},"model":"gpt-5.2-codex"}}}"#
+        let file = try env.writeCodexSessionFile(day: day, filename: "session.jsonl", contents: String(full.dropLast()))
+        let range = CostUsageScanner.CostUsageDayRange(since: day, until: day)
+        let partial = CostUsageScanner.parseCodexFile(fileURL: file, range: range)
+        #expect(partial.days.isEmpty)
+        #expect(partial.parsedBytes == 0)
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("}".utf8))
+        let complete = CostUsageScanner.parseCodexFile(fileURL: file, range: range)
+        #expect(complete.lastTotals?.input == 100)
+        #expect(complete.parsedBytes == 0)
+    }
+
+    @Test
     func `codex incremental parsing keeps current turn id`() throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }

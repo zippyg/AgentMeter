@@ -19,8 +19,8 @@ enum CostUsageCacheIO {
             // 12: resumed rollouts share a session ID but have distinct metadata timestamps.
             12
         case .claude, .vertexai:
-            // 7: persist the final account marker, including markers after the last usage row.
-            7
+            // 8: the checkpoint can precede a final record that already contributes to totals.
+            8
         default:
             1
         }
@@ -32,21 +32,26 @@ enum CostUsageCacheIO {
     }
 
     static func cacheFileURL(provider: UsageProvider, cacheRoot: URL? = nil) -> URL {
-        let legacy = self.legacyCacheFileURL(provider: provider, cacheRoot: cacheRoot)
+        let current = self.jsonCacheFileURL(
+            provider: provider, version: self.artifactVersion(for: provider), cacheRoot: cacheRoot)
         #if canImport(Compression)
         if provider == .claude || provider == .vertexai {
-            return legacy.deletingPathExtension().appendingPathExtension("json.lzfse")
+            return current.deletingPathExtension().appendingPathExtension("json.lzfse")
         }
         #endif
-        return legacy
+        return current
     }
 
     static func legacyCacheFileURL(provider: UsageProvider, cacheRoot: URL?) -> URL {
+        let version = provider == .claude || provider == .vertexai ? 7 : self.artifactVersion(for: provider)
+        return self.jsonCacheFileURL(provider: provider, version: version, cacheRoot: cacheRoot)
+    }
+
+    private static func jsonCacheFileURL(provider: UsageProvider, version: Int, cacheRoot: URL?) -> URL {
         let root = cacheRoot ?? self.defaultCacheRoot()
-        let artifactVersion = self.artifactVersion(for: provider)
         return root
             .appendingPathComponent("cost-usage", isDirectory: true)
-            .appendingPathComponent("\(provider.rawValue)-v\(artifactVersion).json", isDirectory: false)
+            .appendingPathComponent("\(provider.rawValue)-v\(version).json", isDirectory: false)
     }
 
     static func load(
