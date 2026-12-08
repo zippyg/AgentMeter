@@ -42,7 +42,7 @@ extension UsageStore {
         coalesceIfRefreshing: Bool = false,
         forceClaudeLive: Bool = false) async
     {
-        guard self.sessionIsActive else { return }
+        guard !Task.isCancelled, self.sessionIsActive else { return }
         while let states = self.providerRefreshTasks[provider],
               let latestGeneration = self.latestProviderRefreshGenerations[provider],
               let existingState = states.last(where: { $0.generation == latestGeneration }),

@@ -89,7 +89,8 @@ struct StatusItemControllerShutdownTests {
         await pending.value
         #expect(controller.menuContentVersion == baseline + 1)
         #expect(controller.usagePoolPresentation.model.now == poolTime)
-        #expect(controller.usagePoolPresentation.refreshing)
+        #expect(!controller.usagePoolPresentation.refreshing)
+        #expect(!controller.usagePoolPresentation.refreshDisabled)
     }
 
     @Test
@@ -116,7 +117,8 @@ struct StatusItemControllerShutdownTests {
         #expect(pending.isCancelled)
         #expect(controller.storeMenuChangeTask == nil)
         #expect(controller.menuContentVersion > baseline)
-        #expect(controller.usagePoolPresentation.refreshing)
+        #expect(!controller.usagePoolPresentation.refreshing)
+        #expect(!controller.usagePoolPresentation.refreshDisabled)
     }
 
     @Test
@@ -434,19 +436,6 @@ struct StatusItemControllerShutdownTests {
         #expect(didTerminate)
     }
 
-    // These tests drive NSMenu directly without registering an item with the system menu bar.
-    private final class TestStatusBar: NSStatusBar {
-        var removedItems: [NSStatusItem] = []
-
-        override func statusItem(withLength length: CGFloat) -> NSStatusItem {
-            NSStatusItem()
-        }
-
-        override func removeStatusItem(_ item: NSStatusItem) {
-            self.removedItems.append(item)
-        }
-    }
-
     private func makeController() -> StatusItemController {
         StatusItemController.menuCardRenderingEnabled = false
         StatusItemController.setMenuRefreshEnabledForTesting(true)
@@ -484,5 +473,19 @@ struct StatusItemControllerShutdownTests {
             configStore: testConfigStore(suiteName: suite),
             zaiTokenStore: NoopZaiTokenStore(),
             syntheticTokenStore: NoopSyntheticTokenStore())
+    }
+}
+
+// Drive NSMenu directly without registering an item with the system menu bar.
+@MainActor
+final class TestStatusBar: NSStatusBar {
+    var removedItems: [NSStatusItem] = []
+
+    override func statusItem(withLength length: CGFloat) -> NSStatusItem {
+        NSStatusItem()
+    }
+
+    override func removeStatusItem(_ item: NSStatusItem) {
+        self.removedItems.append(item)
     }
 }

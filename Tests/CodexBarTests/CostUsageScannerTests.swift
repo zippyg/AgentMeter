@@ -464,6 +464,156 @@ struct CostUsageScannerTests {
         return output
     }
 
+    @Test(.enabled(if: CostUsageLogFile.systemZstdPath != nil, "needs the system zstd binary"))
+    func `unchanged compressed rollout without a session ID is not reopened`() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 10, day: 15)
+        let file = try env.writeCodexSessionFile(day: day, filename: "rollout-no-id.jsonl.zst", contents: "")
+        var lines = try Self.codexTokenLines([100, 300], session: "unused")
+        lines[3] = lines[3].replacingOccurrences(of: "2026-10-15", with: "2026-10-18")
+        try Self.zstd(Data((lines.dropFirst().joined(separator: "\n") + "\n").utf8)).write(to: file)
+        let (executable, launches) = try Self.makeZstdLaunchCounter(in: env.root)
+        var options = CostUsageScanner.Options(
+            codexSessionsRoot: env.codexSessionsRoot,
+            cacheRoot: env.cacheRoot,
+            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        options.refreshMinIntervalSeconds = 0
+
+        try CostUsageLogFile.$zstdPath.withValue(executable.path) {
+            let cold = CostUsageScanner.loadDailyReport(
+                provider: .codex, since: day, until: day, now: day, options: options)
+            #expect(cold.summary?.totalTokens == 100)
+            let files = CostUsageCacheIO.load(provider: .codex, cacheRoot: env.cacheRoot).files
+            let entry = try #require(files.first)
+            #expect(files.count == 1)
+            let cached = entry.value
+            let metadata = CostUsageScanner.codexFileMetadata(fileURL: file)
+            #expect(cached.sessionId == nil)
+            #expect(cached.size == metadata.size)
+            #expect(cached.mtimeUnixMs == metadata.mtimeUnixMs)
+            #expect(cached.fileIdentity == metadata.fileId)
+            #expect(!(try Data(contentsOf: launches)).isEmpty)
+            try Data().write(to: launches)
+
+            let warm = CostUsageScanner.loadDailyReport(
+                provider: .codex, since: day, until: day, now: day, options: options)
+            #expect(warm.summary == cold.summary)
+            #expect(try Data(contentsOf: launches).isEmpty)
+
+            let later = day.addingTimeInterval(3 * 86_400)
+            let wider = CostUsageScanner.loadDailyReport(
+                provider: .codex, since: day, until: later, now: later, options: options)
+            #expect(wider.summary?.totalTokens == 300)
+            #expect(!(try Data(contentsOf: launches)).isEmpty)
+            try Data().write(to: launches)
+
+            // Reproduce a narrow cache save that discarded aggregate days while still holding the archive.
+            var narrowed = CostUsageCacheIO.load(provider: .codex, cacheRoot: env.cacheRoot)
+            narrowed.scanSinceKey = "2026-10-17"
+            narrowed.days.removeValue(forKey: "2026-10-15")
+            CostUsageCacheIO.save(provider: .codex, cache: narrowed, cacheRoot: env.cacheRoot)
+            let widenedAgain = CostUsageScanner.loadDailyReport(
+                provider: .codex, since: day, until: later, now: later, options: options)
+            #expect(widenedAgain.summary == wider.summary)
+            #expect(try Data(contentsOf: launches).isEmpty)
+
+            // Searching for a missing fork parent must not reopen known files either.
+            let index = CostUsageScanner.CodexSessionFileIndex(
+                files: [URL(fileURLWithPath: entry.key)], roots: [env.codexSessionsRoot], cachedFiles: files)
+            #expect(try index.fileURL(for: "missing-parent") == nil)
+            #expect(try Data(contentsOf: launches).isEmpty)
+        }
+    }
+
+    @Test(.enabled(if: CostUsageLogFile.systemZstdPath != nil, "needs the system zstd binary"))
+    func `unchanged compressed duplicate becomes readable when the first copy is removed`() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 10, day: 15)
+        let lines = try Self.codexTokenLines([176], session: "duplicate-session")
+        let contents = lines.joined(separator: "\n") + "\n"
+        let plain = try env.writeCodexSessionFile(day: day, filename: "primary.jsonl", contents: contents)
+        let archive = try env.writeCodexArchivedSessionFile(filename: "duplicate.jsonl.zst", contents: "")
+        try Self.zstd(Data(contents.utf8)).write(to: archive)
+        let (executable, launches) = try Self.makeZstdLaunchCounter(in: env.root)
+        var options = CostUsageScanner.Options(
+            codexSessionsRoot: env.codexSessionsRoot,
+            cacheRoot: env.cacheRoot,
+            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        options.refreshMinIntervalSeconds = 0
+
+        try CostUsageLogFile.$zstdPath.withValue(executable.path) {
+            let first = CostUsageScanner.loadDailyReport(
+                provider: .codex, since: day, until: day, now: day, options: options)
+            #expect(first.summary?.totalTokens == 176)
+            #expect(!(try Data(contentsOf: launches)).isEmpty)
+            try Data().write(to: launches)
+
+            let warm = CostUsageScanner.loadDailyReport(
+                provider: .codex, since: day, until: day, now: day, options: options)
+            #expect(warm.summary == first.summary)
+            #expect(try Data(contentsOf: launches).isEmpty)
+
+            try FileManager.default.removeItem(at: plain)
+            let promoted = CostUsageScanner.loadDailyReport(
+                provider: .codex, since: day, until: day, now: day, options: options)
+            #expect(promoted.summary == first.summary)
+            #expect(!(try Data(contentsOf: launches)).isEmpty)
+        }
+    }
+
+    @Test(.enabled(if: CostUsageLogFile.systemZstdPath != nil), arguments: [false, true])
+    func unchangedCompressedLogsAreNotReadAtRollover(withRelatedSessions: Bool) throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let day = try env.makeLocalNoon(year: 2026, month: 10, day: 15)
+        let previousDay = try #require(Calendar.current.date(byAdding: .day, value: -1, to: day))
+        let nextDay = try #require(Calendar.current.date(byAdding: .day, value: 1, to: day))
+        let parent = "rollover-parent"
+        var sessions = [try Self.codexTokenLines([100], session: parent)]
+        if withRelatedSessions {
+            var fork = try Self.codexTokenLines([120], session: "rollover-fork")
+            fork[0] = #"{"type":"session_meta","payload":{"id":"rollover-fork","forked_from_id":"rollover-parent","timestamp":"2026-10-15T12:00:03Z"}}"#
+            var child = try Self.codexTokenLines([30], session: "rollover-child")
+            child[0] = #"{"type":"session_meta","payload":{"id":"rollover-child","session_id":"rollover-parent","parent_thread_id":"rollover-parent"}}"#
+            sessions += [fork, child]
+        }
+        for (index, lines) in sessions.enumerated() {
+            let file = try env.writeCodexSessionFile(day: day, filename: "\(index).jsonl.zst", contents: "")
+            try Self.zstd(Data((lines.joined(separator: "\n") + "\n").utf8)).write(to: file)
+        }
+
+        var options = CostUsageScanner.Options(
+            codexSessionsRoot: env.codexSessionsRoot, cacheRoot: env.cacheRoot,
+            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        options.refreshMinIntervalSeconds = 0
+        let first = CostUsageScanner.loadDailyReport(
+            provider: .codex, since: previousDay, until: day, now: day, options: options)
+        #expect(first.summary?.totalTokens == (withRelatedSessions ? 150 : 100))
+        let io = TranscriptReadCounter()
+        let rollover = CostUsageLogFile.$observeRead.withValue(io.record) {
+            CostUsageScanner.loadDailyReport(
+                provider: .codex, since: day, until: nextDay, now: nextDay, options: options)
+        }
+        #expect(rollover.data == first.data)
+        #expect(io.bytes == 0)
+        #expect(io.launches == 0)
+    }
+
+    private static func makeZstdLaunchCounter(in root: URL) throws -> (URL, URL) {
+        let executable = root.appendingPathComponent("counting-zstd")
+        let launches = root.appendingPathComponent("counting-zstd.calls")
+        let zstd = try #require(CostUsageLogFile.systemZstdPath)
+        try """
+        #!/bin/sh
+        printf . >> "$0.calls"
+        exec '\(zstd)' "$@"
+        """.write(to: executable, atomically: false, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        return (executable, launches)
+    }
+
     private static func codexTokenLines(_ totals: [Int], session: String) throws -> [String] {
         let meta = #"{"type":"session_meta","timestamp":"2026-10-15T12:00:00Z","payload":{"id":"\#(session)"}}"#
         let turn = #"{"type":"turn_context","timestamp":"2026-10-15T12:00:01Z","payload":{"model":"gpt-5.5"}}"#

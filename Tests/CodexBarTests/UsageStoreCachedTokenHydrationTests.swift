@@ -116,6 +116,26 @@ struct UsageStoreCachedTokenHydrationTests {
         #expect(store.overviewTokenSnapshots[.codex]?.historyDays == 30)
     }
 
+    @Test func backgroundCodexBackfillCanFinishPastTheInteractiveDeadline() async throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+        let settings = TokenCostTestSupport.makeCodexOnlySettings(historyDays: 30)
+        let store = UsageStore(fetcher: UsageFetcher(environment: [:]),
+            browserDetection: BrowserDetection(cacheTTL: 0), settings: settings,
+            startupBehavior: .testing, environmentBase: [:])
+        store._test_tokenFetchTimeout = 0.02
+        store._test_tokenSnapshotLoad = { days in
+            if days == 30 { try await Task.sleep(for: .milliseconds(100)) }
+            return Self.testSnapshot(historyDays: days)
+        }
+
+        await store.refreshTokenUsage(.codex, force: false, homeDirectory: env.root, exportDirectory: env.root)
+
+        #expect(store.tokenError(for: .codex) == nil)
+        #expect(store.tokenSnapshot(for: .codex)?.historyDays == 30)
+        #expect(store.overviewTokenSnapshots[.codex]?.historyDays == 30)
+    }
+
     @Test func failedBackfillKeepsCachedHistoryThatArrivedMidScan() async throws {
         struct BackfillFailure: Error {}
         let env = try CostUsageTestEnvironment()

@@ -36,7 +36,7 @@ struct UsagePoolPopoverView: View {
                     if self.state.refreshing { ProgressView().controlSize(.mini) }
                     else { Image(systemName: "arrow.clockwise") }
                 }
-                .buttonStyle(.plain).disabled(self.state.refreshing).accessibilityLabel("Refresh usage")
+                .buttonStyle(.plain).disabled(self.state.refreshDisabled).accessibilityLabel("Refresh usage")
             }.padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 8)
             self.tabs
             Divider().padding(.horizontal, 16)

@@ -84,8 +84,12 @@ struct StatusMenuPersistentRefreshTests {
         updater: UpdaterProviding = DisabledUpdaterController(),
         account: AccountInfo? = nil) -> StatusItemController
     {
-        let fetcher = UsageFetcher()
-        let store = UsageStore(fetcher: fetcher, browserDetection: BrowserDetection(cacheTTL: 0), settings: settings)
+        let store = UsageStore(
+            fetcher: UsageFetcher(environment: [:]),
+            browserDetection: BrowserDetection(cacheTTL: 0),
+            settings: settings,
+            startupBehavior: .testing,
+            environmentBase: [:])
         if let account {
             store.accountInfoCache[.codex] = UsageStore.AccountInfoCacheEntry(
                 account: account,
@@ -95,10 +99,10 @@ struct StatusMenuPersistentRefreshTests {
         return StatusItemController(
             store: store,
             settings: settings,
-            account: account ?? fetcher.loadAccountInfo(),
+            account: account ?? AccountInfo(email: nil, plan: nil),
             updater: updater,
             preferencesSelection: PreferencesSelection(),
-            statusBar: .system)
+            statusBar: TestStatusBar())
     }
 
     private static func makeTokenSnapshot() -> CostUsageTokenSnapshot {
@@ -232,7 +236,7 @@ struct StatusMenuPersistentRefreshTests {
     }
 
     @Test
-    func `persistent refresh rows reflect store refresh state in place`() {
+    func `persistent refresh rows show manual work in place`() {
         let settings = self.makeSettings()
         settings.refreshFrequency = .manual
         settings.mergeIcons = false
@@ -255,10 +259,9 @@ struct StatusMenuPersistentRefreshTests {
         controller.updatePersistentRefreshRowsInProgress()
         #expect(row?.isInProgressForTesting == false)
 
-        // And a live refresh flag is mirrored onto the row.
         controller.store.isRefreshing = true
         controller.updatePersistentRefreshRowsInProgress()
-        #expect(row?.isInProgressForTesting == true)
+        #expect(row?.isInProgressForTesting == false)
     }
 
     @Test
@@ -536,6 +539,99 @@ struct StatusMenuPersistentRefreshTests {
     }
 
     @Test
+    func `manual refresh can start during a periodic sweep`() async throws {
+        let settings = self.makeSettings()
+        settings.refreshFrequency = .manual
+        settings.statusChecksEnabled = false
+        let controller = self.makeController(settings: settings)
+        let backgroundStarted = ManualRefreshGate()
+        let manualStarted = ManualRefreshGate()
+        let finishManual = ManualRefreshGate()
+        let provider = try #require(controller.store.enabledProvidersForBackgroundWork().first)
+        controller.store._test_providerRefreshOverride = {
+            guard $0 == provider else { return }
+            if ManualUsageRefreshContext.active {
+                manualStarted.resume()
+                await finishManual.wait()
+            } else {
+                backgroundStarted.resume()
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+        let background = Task { await controller.store.refresh() }
+        defer { background.cancel() }
+        await backgroundStarted.wait()
+        #expect(controller.store.isRefreshing)
+        controller.refreshUsagePoolPresentation()
+        #expect(!controller.usagePoolPresentation.refreshing)
+        #expect(!controller.usagePoolPresentation.refreshDisabled)
+
+        controller.refreshNow()
+        let manual = try #require(controller.manualRefreshTask)
+        #expect(controller.usagePoolPresentation.refreshing)
+        await manualStarted.wait()
+        #expect(controller.store.isManualUsageRefreshInProgress)
+        finishManual.resume()
+        await manual.value
+        await background.value
+
+        #expect(!controller.usagePoolPresentation.refreshing)
+        #expect(!controller.usagePoolPresentation.refreshDisabled)
+    }
+
+    @Test(arguments: [false, true])
+    func `a cancelled manual provider refresh clears the popover spinner`(superseded: Bool) async throws {
+        let settings = self.makeSettings()
+        settings.refreshFrequency = .manual
+        let controller = self.makeController(settings: settings)
+        let started = ManualRefreshGate()
+        let replacementStarted = ManualRefreshGate()
+        let finishReplacement = ManualRefreshGate()
+        var attempt = 0
+        var cancelled = false
+        controller.store._test_providerRefreshOverride = { _ in
+            attempt += 1
+            if attempt == 2 {
+                replacementStarted.resume()
+                await finishReplacement.wait()
+                return
+            }
+            started.resume()
+            do {
+                try await Task.sleep(for: .seconds(60))
+            } catch {
+                cancelled = Task.isCancelled
+            }
+        }
+        controller._test_manualRefreshOperation = {
+            await controller.store.refreshProvider(.codex, allowDisabled: true)
+        }
+
+        controller.refreshNow()
+        let task = try #require(controller.manualRefreshTask)
+        await started.wait()
+        #expect(controller.usagePoolPresentation.refreshing)
+
+        let replacement: Task<Void, Never>?
+        if superseded {
+            replacement = Task { await controller.store.refreshProvider(.codex, allowDisabled: true) }
+            await replacementStarted.wait()
+        } else {
+            replacement = nil
+            task.cancel()
+        }
+        await task.value
+
+        #expect(cancelled)
+        #expect(controller.manualRefreshTask == nil)
+        #expect(!controller.store.isManualUsageRefreshInProgress)
+        #expect(controller.store.refreshingProviders.contains(.codex) == superseded)
+        #expect(!controller.usagePoolPresentation.refreshing)
+        finishReplacement.resume()
+        await replacement?.value
+    }
+
+    @Test
     func `repeated manual refresh clicks share one lifecycle`() async throws {
         let settings = self.makeSettings()
         settings.refreshFrequency = .manual
@@ -563,6 +659,7 @@ struct StatusMenuPersistentRefreshTests {
         #expect(requestCount == 1)
         #expect(row.isInProgressForTesting)
         #expect(controller.menuCardRefreshMonitor.isManualRefreshInFlight)
+        #expect(controller.usagePoolPresentation.refreshing)
 
         gate.resume()
         await task.value
@@ -570,6 +667,7 @@ struct StatusMenuPersistentRefreshTests {
         #expect(controller.manualRefreshTask == nil)
         #expect(!row.isInProgressForTesting)
         #expect(!controller.menuCardRefreshMonitor.isManualRefreshInFlight)
+        #expect(!controller.usagePoolPresentation.refreshing)
     }
 
     @Test

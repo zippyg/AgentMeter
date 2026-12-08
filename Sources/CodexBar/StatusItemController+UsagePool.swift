@@ -215,7 +215,7 @@ extension StatusItemController {
                 }, uniquingKeysWith: max)
         }
         self.usagePoolPresentation.hideNames = self.settings.hidePersonalInfo
-        self.usagePoolPresentation.refreshing = self.isRefreshControlInProgress
+        self.syncUsagePoolRefreshControl()
         self.usagePoolPresentation.claudeManualRefreshReadings = self.store.claudeManualRefreshReadings
         self.usagePoolPresentation.codexManualRefreshReading = self.store.manualProviderReadings[.codex]
         self.usagePoolPresentation.geminiUsageReading = self.store.manualProviderReadings[.gx]

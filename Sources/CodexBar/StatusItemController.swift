@@ -671,15 +671,24 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
     }
 
     var isRefreshControlInProgress: Bool {
-        self.manualRefreshTask != nil || self.store.isManualUsageRefreshInProgress || self.store.isRefreshing
+        !self.hasPreparedForAppShutdown &&
+            (self.manualRefreshTask != nil || self.store.isManualUsageRefreshInProgress)
+    }
+
+    var isRefreshControlDisabled: Bool {
+        self.hasPreparedForAppShutdown || self.isRefreshControlInProgress
     }
 
     func syncRefreshControls() {
-        let inProgress = self.isRefreshControlInProgress
-        if self.usagePoolPresentation.refreshing != inProgress {
-            self.usagePoolPresentation.refreshing = inProgress
-        }
+        self.syncUsagePoolRefreshControl()
         self.updatePersistentRefreshRowsInProgress()
+    }
+
+    func syncUsagePoolRefreshControl() {
+        let inProgress = self.isRefreshControlInProgress
+        let disabled = self.isRefreshControlDisabled
+        if self.usagePoolPresentation.refreshing != inProgress { self.usagePoolPresentation.refreshing = inProgress }
+        if self.usagePoolPresentation.refreshDisabled != disabled { self.usagePoolPresentation.refreshDisabled = disabled }
     }
 
     func publishManualRefreshState() {

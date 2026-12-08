@@ -250,7 +250,7 @@ private struct ProviderDetailHeaderView: View {
                 Button {
                     self.onRefresh()
                 } label: {
-                    if self.store.isManualUsageRefreshInProgress || self.store.refreshingProviders.contains(self.provider) {
+                    if self.store.isManualUsageRefreshInProgress {
                         ProgressView().controlSize(.mini)
                     } else {
                         Image(systemName: "arrow.clockwise")
@@ -260,8 +260,7 @@ private struct ProviderDetailHeaderView: View {
                 .controlSize(.small)
                 .help(L("Refresh"))
                 .accessibilityLabel(L("Refresh"))
-                .disabled(self.store.isManualUsageRefreshInProgress || self.store.isRefreshing ||
-                    self.store.refreshingProviders.contains(self.provider))
+                .disabled(self.store.isManualUsageRefreshInProgress)
 
                 Toggle("", isOn: self.$isEnabled)
                     .labelsHidden()

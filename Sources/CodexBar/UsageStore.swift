@@ -629,7 +629,8 @@ final class UsageStore {
     }
 
     func withManualUsageRefresh(_ operation: () async -> Void) async {
-        guard !self.isManualUsageRefreshInProgress, !self.isRefreshing, self.sessionIsActive else { return }
+        guard !Task.isCancelled, !self.isManualUsageRefreshInProgress, self.sessionIsActive
+        else { return }
         self.isManualUsageRefreshInProgress = true
         self.onManualUsageRefreshStateChange?()
         defer {
@@ -649,28 +650,37 @@ final class UsageStore {
         startupConnectivityRetryAttempt: Int?,
         coalesceProviderRefreshesOverride: Bool? = nil) async
     {
-        guard self.sessionIsActive else { return }
-        guard !self.isRefreshing else { return }
+        guard !Task.isCancelled, self.sessionIsActive else { return }
+        let manual = ManualUsageRefreshContext.active
+        guard manual || (!self.isRefreshing && !self.isManualUsageRefreshInProgress) else { return }
+        let ownsSweep = !self.isRefreshing
         self.prepareRefreshState()
         let refreshPhase = Self.refreshPhase(hasCompletedInitialRefresh: self.hasCompletedInitialRefresh)
         let openAIWebRefreshPhase = Self.openAIWebRefreshPhase(
             providerRefreshPhase: refreshPhase,
             startupConnectivityRetryAttempt: startupConnectivityRetryAttempt)
-        let allowsStartupConnectivityRetry = refreshPhase == .startup || startupConnectivityRetryAttempt != nil
-        self.startupConnectivityRetryRefreshActive = allowsStartupConnectivityRetry
-        self.startupConnectivityRetryNeeded = false
+        let allowsStartupConnectivityRetry = ownsSweep &&
+            (refreshPhase == .startup || startupConnectivityRetryAttempt != nil)
+        if ownsSweep {
+            self.startupConnectivityRetryRefreshActive = allowsStartupConnectivityRetry
+            self.startupConnectivityRetryNeeded = false
+        }
         let displayEnabledProviders = self.enabledProvidersForDisplay()
         let enabledProviderSet = Set(displayEnabledProviders)
         let refreshProviders = self.enabledProvidersForBackgroundWork()
         let availableRefreshProviders = Set(self.enabledProviders())
+        let statusProviders = refreshProviders.filter(availableRefreshProviders.contains)
+        let refreshGemini = enabledProviderSet.contains(.gx) || self.overviewTokenSnapshots[.gx] != nil
         let refreshStartedAt = Date()
 
         await ProviderRefreshContext.$current.withValue(refreshPhase) {
-            self.isRefreshing = true
+            if ownsSweep { self.isRefreshing = true }
             defer {
-                self.isRefreshing = false
-                self.hasCompletedInitialRefresh = true
-                self.startupConnectivityRetryRefreshActive = false
+                if ownsSweep {
+                    self.isRefreshing = false
+                    self.hasCompletedInitialRefresh = true
+                    self.startupConnectivityRetryRefreshActive = false
+                }
             }
 
             self.clearDisabledProviderState(enabledProviders: enabledProviderSet)
@@ -679,6 +689,12 @@ final class UsageStore {
                 availableProviders: availableRefreshProviders)
             self.scheduleStorageFootprintRefresh(for: displayEnabledProviders)
 
+            if manual, ownsSweep {
+                Task(priority: .utility) { [weak self] in
+                    await self?.refreshSupplementaryUsage(
+                        statusProviders: statusProviders, refreshGemini: refreshGemini, now: refreshStartedAt)
+                }
+            }
             await withTaskGroup(of: Void.self) { group in
                 for provider in refreshProviders {
                     group.addTask {
@@ -688,35 +704,29 @@ final class UsageStore {
                                 (ProviderInteractionContext.current == .background),
                             forceClaudeLive: forceClaudeLive && provider == .claude)
                     }
-                    if availableRefreshProviders.contains(provider) {
-                        group.addTask { await self.refreshStatus(provider) }
-                    }
                 }
-                if enabledProviderSet.contains(.gx) || self.overviewTokenSnapshots[.gx] != nil {
-                    group.addTask { await self.refreshGeminiUsage(now: refreshStartedAt) }
+                if !manual {
+                    group.addTask {
+                        await self.refreshSupplementaryUsage(
+                            statusProviders: statusProviders, refreshGemini: refreshGemini, now: refreshStartedAt)
+                    }
                 }
                 if forceTokenUsage {
                     group.addTask { await self.refreshCreditsNow(minimumSnapshotUpdatedAt: refreshStartedAt) }
                 }
             }
 
+            guard !Task.isCancelled, self.sessionIsActive else { return }
             if !forceTokenUsage {
-                guard self.sessionIsActive else { return }
                 self.scheduleCreditsRefreshIfNeeded(minimumSnapshotUpdatedAt: refreshStartedAt)
             }
 
-            if forceTokenUsage {
-                guard self.sessionIsActive else { return }
-                await self.refreshTokenUsageSequenceNow(force: true)
-            } else {
-                // Token-cost usage can be slow; run it outside regular/menu-open refreshes so we don't block UI.
-                self.scheduleTokenRefresh(force: false, startup: refreshPhase == .startup)
-            }
+            self.scheduleTokenRefresh(force: forceTokenUsage, startup: refreshPhase == .startup)
 
             // OpenAI web scrape depends on the current Codex account email (which can change after login/account
             // switch). Run this after Codex usage refresh so we don't accidentally scrape with stale credentials.
+            guard !Task.isCancelled, self.sessionIsActive else { return }
             self.syncOpenAIWebState()
-            guard self.sessionIsActive else { return }
             let refreshPolicy = OpenAIWebRefreshPolicyContext(
                 accessEnabled: self.isEnabled(.codex) &&
                     self.settings.openAIWebAccessEnabled &&
@@ -747,7 +757,7 @@ final class UsageStore {
             }
 
             if forceTokenUsage, self.openAIDashboardRequiresLogin {
-                guard self.sessionIsActive else { return }
+                guard !Task.isCancelled, self.sessionIsActive else { return }
                 await self.refreshProvider(.codex)
                 await self.refreshCreditsNow(minimumSnapshotUpdatedAt: refreshStartedAt)
             }
@@ -758,7 +768,7 @@ final class UsageStore {
         if allowsStartupConnectivityRetry {
             self.completeStartupConnectivityRetryPass(currentAttempt: startupConnectivityRetryAttempt ?? 0)
         }
-        if refreshPhase == .startup {
+        if ownsSweep, refreshPhase == .startup {
         }
     }
 
@@ -814,33 +824,20 @@ final class UsageStore {
     }
 
     private func scheduleTokenRefresh(force: Bool, startup: Bool = false) {
-        guard self.sessionIsActive else { return }
-        if force {
-            self.tokenRefreshSequenceTask?.cancel()
-            self.tokenRefreshSequenceTask = nil
-        } else if self.tokenRefreshSequenceTask != nil {
-            return
-        }
+        guard self.sessionIsActive, self.tokenRefreshSequenceTask == nil else { return }
 
         self.tokenRefreshSequenceTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             defer {
-                Task { @MainActor [weak self] in
-                    self?.tokenRefreshSequenceTask = nil
+                // Cancellation paths clear the handle. An older task must not clear a replacement.
+                if !Task.isCancelled { self.tokenRefreshSequenceTask = nil }
+            }
+            await ProviderInteractionContext.$current.withValue(.background) {
+                await ManualUsageRefreshContext.$active.withValue(false) {
+                    await self.refreshTokenUsageSequence(force: force, startup: startup)
                 }
             }
-            await self.refreshTokenUsageSequence(force: force, startup: startup)
         }
-    }
-
-    private func refreshTokenUsageSequenceNow(force: Bool) async {
-        if force, let existing = self.tokenRefreshSequenceTask {
-            existing.cancel()
-            await existing.value
-            self.tokenRefreshSequenceTask = nil
-        }
-
-        await self.refreshTokenUsageSequence(force: force)
     }
 
     private func refreshTokenUsageSequence(force: Bool, startup: Bool = false) async {
@@ -859,7 +856,7 @@ final class UsageStore {
         for provider in providers {
             if Task.isCancelled { break }
             if !self.sessionIsActive { break }
-            await self.refreshTokenUsage(provider, force: force)
+            await self.refreshTokenUsage(provider, force: force, scheduled: true)
         }
     }
 
@@ -977,6 +974,22 @@ final class UsageStore {
         self.sessionQuotaNotifier.post(transition: transition, provider: provider, badge: nil)
     }
 
+    private func refreshSupplementaryUsage(
+        statusProviders: [UsageProvider],
+        refreshGemini: Bool,
+        now: Date) async
+    {
+        guard self.sessionIsActive else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for provider in statusProviders {
+                group.addTask { await self.refreshStatus(provider) }
+            }
+            if refreshGemini {
+                group.addTask { await self.refreshGeminiUsage(now: now) }
+            }
+        }
+    }
+
     private func refreshStatus(_ provider: UsageProvider) async {
         guard self.settings.statusChecksEnabled else { return }
         guard let meta = self.providerMetadata[provider] else { return }
@@ -992,8 +1005,10 @@ final class UsageStore {
             } else {
                 return
             }
-            await MainActor.run { self.statuses[provider] = status }
+            guard self.sessionIsActive, !Task.isCancelled else { return }
+            self.statuses[provider] = status
         } catch {
+            guard self.sessionIsActive, !Task.isCancelled else { return }
             self.recordStartupConnectivityRetryableFailure(error)
             // Keep the previous status to avoid flapping when the API hiccups.
             await MainActor.run {
@@ -1566,6 +1581,7 @@ extension UsageStore {
 
     func refreshTokenUsage(
         _ provider: UsageProvider, force: Bool,
+        scheduled: Bool = false,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         exportDirectory: URL? = nil) async
     {
@@ -1676,18 +1692,26 @@ extension UsageStore {
                 } else { nil }
                 return (snapshot, overview)
             }
-            let (snapshot, overview) = try await withThrowingTaskGroup(
-                of: (CostUsageTokenSnapshot, CostUsageTokenSnapshot?).self) { group in
-                group.addTask(priority: .utility) { try await loadSnapshots() }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                    throw CostUsageError.timedOut(seconds: Int(timeoutSeconds))
+            let result: (CostUsageTokenSnapshot, CostUsageTokenSnapshot?)
+            if provider == .codex, !force || scheduled {
+                // Cost scanning runs outside the interactive refresh and can outlast its deadline.
+                result = try await loadSnapshots()
+            } else {
+                result = try await withThrowingTaskGroup(
+                    of: (CostUsageTokenSnapshot, CostUsageTokenSnapshot?).self) { group in
+                    group.addTask(priority: .utility) { try await loadSnapshots() }
+                    group.addTask {
+                        try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                        throw CostUsageError.timedOut(seconds: Int(timeoutSeconds))
+                    }
+                    defer { group.cancelAll() }
+                    guard let snapshot = try await group.next() else { throw CancellationError() }
+                    return snapshot
                 }
-                defer { group.cancelAll() }
-                guard let snapshot = try await group.next() else { throw CancellationError() }
-                return snapshot
             }
+            let (snapshot, overview) = result
 
+            try Task.checkCancellation()
             guard self.sessionIsActive, self.settings.costUsageEnabled, self.isEnabled(provider) else { return }
             if provider == .claude || provider == .codex {
                 await self.publishOverviewTokenSnapshot(

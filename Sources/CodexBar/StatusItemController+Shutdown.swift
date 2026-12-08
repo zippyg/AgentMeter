@@ -39,6 +39,7 @@ extension StatusItemController {
         self.usagePoolChangeTask?.cancel()
         self.usagePoolChangeTask = nil
         self.menuCardRefreshMonitor.isManualRefreshInFlight = false
+        self.syncRefreshControls()
         self.screenChangeVisibilityTask?.cancel()
         self.screenChangeVisibilityTask = nil
         self.menuBarVisibilityWatchdogTask?.cancel()

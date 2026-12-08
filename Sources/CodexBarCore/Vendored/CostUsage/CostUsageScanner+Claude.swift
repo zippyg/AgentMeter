@@ -86,17 +86,20 @@ extension CostUsageScanner {
         return Self.claudeAccountKey(uuid: raw)
     }
 
+    static func claudeSwapTimelineFiles(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
+        let url = home.appendingPathComponent(".claude-swap-backup/claude-swap.log")
+        // Python's RotatingFileHandler uses .1 for the newest backup.
+        return (0...9).reversed().map { $0 == 0 ? url : url.appendingPathExtension(String($0)) }
+    }
+
     /// claude-swap's activation history (when, slot now active), oldest first.
     /// Used only for rows whose transcript names no account.
     static func claudeSwapTimeline(
         home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [(at: Int64, slot: Int)]
     {
-        let url = home.appendingPathComponent(".claude-swap-backup/claude-swap.log")
         let formatter = self.claudeSwapLogDateFormatter(timeZone: .current)
         var timeline: [(at: Int64, slot: Int)] = []
-        // Python's RotatingFileHandler uses .1 for the newest backup. Missing rotations are OK.
-        for rotation in (0...9).reversed() {
-            let file = rotation == 0 ? url : url.appendingPathExtension(String(rotation))
+        for file in self.claudeSwapTimelineFiles(home: home) {
             guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
                   size <= 64 * 1024 * 1024 else { continue }
             _ = try? CostUsageJsonl.scan(fileURL: file, maxLineBytes: 16 * 1024, prefixBytes: 16 * 1024) { line in
@@ -224,6 +227,8 @@ extension CostUsageScanner {
         let prefixBytes = maxLineBytes
         let costScale = 1_000_000_000.0
 
+        var hasEarlierUsage = false
+        var hasLaterUsage = false
         let position: CostUsageJsonl.ScanPosition?
         do {
             position = try CostUsageJsonl.scanToEnd(
@@ -259,11 +264,14 @@ extension CostUsageScanner {
                         let output = max(0, usage.output_tokens ?? 0)
                         if input == 0, cacheCreate == 0, cacheRead == 0, output == 0 { return }
 
-                        guard CostUsageDayRange.isInRange(
-                            dayKey: dayKey,
-                            since: range.scanSinceKey,
-                            until: range.scanUntilKey)
-                        else { return }
+                        if dayKey < range.scanSinceKey {
+                            hasEarlierUsage = true
+                            return
+                        }
+                        if dayKey > range.scanUntilKey {
+                            hasLaterUsage = true
+                            return
+                        }
 
                         let cost = pricing.costUSD(
                             model: model, input: input, cacheRead: cacheRead, cacheCreation: cacheCreate,
@@ -331,7 +339,12 @@ extension CostUsageScanner {
 
         return ClaudeParseResult(
             days: days, rows: rows, parsedBytes: position?.checkpoint ?? startOffset, endOffset: position?.endOffset,
-            finalAccount: currentAccount)
+            finalAccount: currentAccount,
+            scanWindow: position.map { _ in
+                FileScanWindow(
+                    since: hasEarlierUsage ? range.scanSinceKey : nil,
+                    until: hasLaterUsage ? range.scanUntilKey : nil)
+            })
     }
 
     // The fallback remains the reference for older numeric shapes and arbitrary Vertex metadata.
@@ -788,7 +801,7 @@ extension CostUsageScanner {
         var fileIdentities: Set<String> = []
         let range: CostUsageDayRange
         let providerFilter: ClaudeLogProviderFilter
-        let forceFullScan: Bool
+        let windowExpanded: Bool
         let pricing: CostUsagePricing.ClaudePricingResolver
         let checkCancellation: CancellationCheck?
 
@@ -796,7 +809,7 @@ extension CostUsageScanner {
             cache: CostUsageCache,
             range: CostUsageDayRange,
             providerFilter: ClaudeLogProviderFilter,
-            forceFullScan: Bool,
+            windowExpanded: Bool,
             pricing: CostUsagePricing.ClaudePricingResolver,
             checkCancellation: CancellationCheck?)
         {
@@ -804,7 +817,7 @@ extension CostUsageScanner {
             self.touched = []
             self.range = range
             self.providerFilter = providerFilter
-            self.forceFullScan = forceFullScan
+            self.windowExpanded = windowExpanded
             self.pricing = pricing
             self.checkCancellation = checkCancellation
         }
@@ -814,30 +827,32 @@ extension CostUsageScanner {
         url: URL,
         size: Int64,
         mtimeMs: Int64,
-        state: ClaudeScanState) throws
+        state: ClaudeScanState) throws -> Bool
     {
         try state.checkCancellation?()
         let path = url.path
         let identity = Self.codexFileMetadata(fileURL: url).fileId
         if let identity, !state.fileIdentities.insert(identity).inserted
         {
-            return
+            return false
         }
         state.touched.insert(path)
+        let cached = state.cache.files[path]
+        let needsWiderRead = state.windowExpanded && cached?.claudeScanWindow?.covers(state.range) != true
 
-        if let cached = state.cache.files[path],
+        if let cached,
            cached.mtimeUnixMs == mtimeMs,
            cached.size == size,
            cached.fileIdentity == nil || cached.fileIdentity == identity,
-           !state.forceFullScan
+           !needsWiderRead
         {
             if cached.fileIdentity == nil {
                 state.cache.files[path]?.fileIdentity = identity
             }
-            return
+            return false
         }
 
-        if let cached = state.cache.files[path], let rows = cached.claudeRows, !state.forceFullScan {
+        if let cached, let rows = cached.claudeRows, !needsWiderRead {
             let startOffset = cached.parsedBytes ?? cached.size
             let canIncremental = identity != nil && cached.fileIdentity == identity
                 // A final record without a newline may already contribute. Replace this file
@@ -867,7 +882,10 @@ extension CostUsageScanner {
                     checkpointFingerprint: CostUsageJsonl.checkpointFingerprint(fileURL: url, offset: delta.parsedBytes),
                     finalAccount: delta.finalAccount,
                     fileIdentity: identity)
-                return
+                if let oldWindow = cached.claudeScanWindow, let newWindow = delta.scanWindow {
+                    state.cache.files[path]?.claudeScanWindow = oldWindow.appending(newWindow)
+                }
+                return true
             }
         }
 
@@ -887,11 +905,14 @@ extension CostUsageScanner {
             finalAccount: parsed.finalAccount,
             fileIdentity: identity)
         state.cache.files[path] = usage
+        state.cache.files[path]?.claudeScanWindow = parsed.scanWindow
+        return true
     }
 
     private static func scanClaudeRoot(
         root: URL,
-        state: ClaudeScanState) throws
+        state: ClaudeScanState,
+        didProcessFile: (Bool) -> Void) throws
     {
         try state.checkCancellation?()
         let rootPath = root.path
@@ -941,11 +962,11 @@ extension CostUsageScanner {
 
                 let mtime = values.contentModificationDate?.timeIntervalSince1970 ?? 0
                 let mtimeMs = Int64(mtime * 1000)
-                try Self.processClaudeFile(
+                try didProcessFile(Self.processClaudeFile(
                     url: url,
                     size: size,
                     mtimeMs: mtimeMs,
-                    state: state)
+                    state: state))
             }
         }
 
@@ -960,14 +981,19 @@ extension CostUsageScanner {
         checkCancellation: CancellationCheck?) throws -> CostUsageDailyReport
     {
         let cacheURL = CostUsageCacheIO.cacheFileURL(provider: provider, cacheRoot: options.cacheRoot)
-        var cache = options.forceRescan ? CostUsageCache() : CostUsageCacheIO.load(
-            provider: provider, cacheRoot: options.cacheRoot, persistMigration: false)
+        let canResume = provider == .claude && !options.forceRescan
+        var (cache, resuming) = if canResume {
+            CostUsageCacheIO.loadForScan(provider: provider, cacheRoot: options.cacheRoot)
+        } else {
+            (options.forceRescan ? CostUsageCache() : CostUsageCacheIO.load(
+                provider: provider, cacheRoot: options.cacheRoot, persistMigration: false), false)
+        }
         let needsMigration = cache.lastScanUnixMs != 0 && !FileManager.default.fileExists(atPath: cacheURL.path)
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
 
         let refreshMs = Int64(max(0, options.refreshMinIntervalSeconds) * 1000)
         let windowExpanded = Self.requestedWindowExpandsCache(range: range, cache: cache)
-        let shouldRefresh = options.forceRescan
+        let shouldRefresh = options.forceRescan || resuming
             || windowExpanded
             || refreshMs == 0
             || cache.lastScanUnixMs == 0
@@ -985,16 +1011,20 @@ extension CostUsageScanner {
                 cache: cache,
                 range: range,
                 providerFilter: providerFilter,
-                forceFullScan: options.forceRescan || windowExpanded,
+                windowExpanded: windowExpanded || resuming,
                 pricing: pricing,
                 checkCancellation: checkCancellation)
             // Let the scan mutate the file dictionary without retaining the old backing storage.
             cache = CostUsageCache()
 
+            var progress = CostUsageCheckpointProgress()
             for root in roots {
-                try Self.scanClaudeRoot(
-                    root: root,
-                    state: scanState)
+                try Self.scanClaudeRoot(root: root, state: scanState) { readFile in
+                    if canResume, progress.shouldSave(readFile: readFile) {
+                        CostUsageCacheIO.save(
+                            provider: provider, cache: scanState.cache, cacheRoot: options.cacheRoot, checkpoint: true)
+                    }
+                }
             }
             try checkCancellation?()
 
