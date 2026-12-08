@@ -333,6 +333,9 @@ final class UsageStore {
     @ObservationIgnored private let providerAvailabilityCacheTTL: TimeInterval = 1
     @ObservationIgnored let accountInfoCacheTTL: TimeInterval = 30
     @ObservationIgnored private let tokenFetchTTL: TimeInterval = 300
+    @ObservationIgnored private var tokenCostVisible = false
+    @ObservationIgnored private var tokenTimerInterval: TimeInterval?
+    @ObservationIgnored private var pendingTokenCostCatchUpAt: Date?
     @ObservationIgnored var _test_tokenSnapshotLoad: (@MainActor (Int) async throws -> CostUsageTokenSnapshot)?
     @ObservationIgnored var _test_tokenFetchTimeout: TimeInterval?
     @ObservationIgnored private let tokenFetchTimeout: TimeInterval = 10 * 60
@@ -806,15 +809,35 @@ final class UsageStore {
         }
     }
 
+    var tokenCostRefreshInterval: TimeInterval {
+        self.tokenCostVisible ? self.tokenFetchTTL : 2 * self.tokenFetchTTL
+    }
+
+    func updateTokenCostVisibility(_ visible: Bool, opened: Bool = false) {
+        if self.tokenCostVisible != visible {
+            self.tokenCostVisible = visible
+            if self.tokenTimerTask != nil { self.startTokenTimer() }
+        }
+        if opened, self.settings.costUsageEnabled {
+            self.scheduleTokenRefresh(force: false, catchUpAt: Date())
+        }
+    }
+
     func startTokenTimer() {
         guard self.sessionIsActive, self.settings.costUsageEnabled else {
             self.tokenTimerTask?.cancel()
             self.tokenTimerTask = nil
             return
         }
-        guard self.tokenTimerTask == nil else { return }
         // Local cost counters have their own refresh cadence for the widget, exports, and menu.
-        let wait = self.tokenFetchTTL
+        let hasOtherCostProviders = self.enabledProvidersForDisplay().contains { provider in
+            provider != .claude && provider != .codex
+                && ProviderDescriptorRegistry.descriptor(for: provider).tokenCost.supportsTokenCost
+        }
+        let wait = hasOtherCostProviders ? self.tokenFetchTTL : self.tokenCostRefreshInterval
+        if self.tokenTimerTask != nil, self.tokenTimerInterval == wait { return }
+        self.tokenTimerTask?.cancel()
+        self.tokenTimerInterval = wait
         self.tokenTimerTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(wait)) } catch { return }
@@ -823,24 +846,34 @@ final class UsageStore {
         }
     }
 
-    private func scheduleTokenRefresh(force: Bool, startup: Bool = false) {
-        guard self.sessionIsActive, self.tokenRefreshSequenceTask == nil else { return }
+    private func scheduleTokenRefresh(force: Bool, startup: Bool = false, catchUpAt: Date? = nil) {
+        guard self.sessionIsActive, !Task.isCancelled else { return }
+        guard self.tokenRefreshSequenceTask == nil else {
+            if let catchUpAt { self.pendingTokenCostCatchUpAt = catchUpAt }
+            return
+        }
+        self.pendingTokenCostCatchUpAt = nil
 
         self.tokenRefreshSequenceTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             defer {
                 // Cancellation paths clear the handle. An older task must not clear a replacement.
-                if !Task.isCancelled { self.tokenRefreshSequenceTask = nil }
+                if !Task.isCancelled {
+                    self.tokenRefreshSequenceTask = nil
+                    if let pending = self.pendingTokenCostCatchUpAt {
+                        self.scheduleTokenRefresh(force: false, catchUpAt: pending)
+                    }
+                }
             }
             await ProviderInteractionContext.$current.withValue(.background) {
                 await ManualUsageRefreshContext.$active.withValue(false) {
-                    await self.refreshTokenUsageSequence(force: force, startup: startup)
+                    await self.refreshTokenUsageSequence(force: force, startup: startup, catchUpAt: catchUpAt)
                 }
             }
         }
     }
 
-    private func refreshTokenUsageSequence(force: Bool, startup: Bool = false) async {
+    private func refreshTokenUsageSequence(force: Bool, startup: Bool, catchUpAt: Date?) async {
         guard self.sessionIsActive else { return }
         var providers = self.enabledProvidersForBackgroundWork()
         if startup {
@@ -848,7 +881,9 @@ final class UsageStore {
             let localOrder: [UsageProvider] = [.codex, .vertexai, .claude]
             providers = localOrder.filter(providers.contains) + providers.filter { !localOrder.contains($0) }
         }
-        if self.settings.costUsageEnabled {
+        if catchUpAt != nil {
+            providers = providers.filter { $0 == .claude || $0 == .codex }
+        } else if self.settings.costUsageEnabled {
             self.importedCostSources = await Task.detached(priority: .utility) {
                 SharedCostUsage.importedSources()
             }.value
@@ -856,7 +891,7 @@ final class UsageStore {
         for provider in providers {
             if Task.isCancelled { break }
             if !self.sessionIsActive { break }
-            await self.refreshTokenUsage(provider, force: force, scheduled: true)
+            await self.refreshTokenUsage(provider, force: force, scheduled: true, catchUpAt: catchUpAt)
         }
     }
 
@@ -1582,6 +1617,7 @@ extension UsageStore {
     func refreshTokenUsage(
         _ provider: UsageProvider, force: Bool,
         scheduled: Bool = false,
+        catchUpAt: Date? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         exportDirectory: URL? = nil) async
     {
@@ -1627,13 +1663,18 @@ extension UsageStore {
         guard !self.tokenRefreshInFlight.contains(provider) else { return }
 
         let now = Date()
+        let last = self.lastTokenFetchAt[provider]
+        if let catchUpAt, let last, catchUpAt.timeIntervalSince(last) <= 60 { return }
         let historyDays = self.settings.costUsageHistoryDays
         let costScope = self.tokenCostScope(for: provider)
         let costScopeSignature = "\(costScope)|historyDays=\(historyDays)"
+        let isLocalCost = provider == .claude || provider == .codex
+        let refreshInterval = isLocalCost ? self.tokenCostRefreshInterval : self.tokenFetchTTL
         if !force,
-           let last = self.lastTokenFetchAt[provider],
+           catchUpAt == nil,
+           let last,
            self.lastTokenFetchScope[provider] == costScopeSignature,
-           now.timeIntervalSince(last) < self.tokenFetchTTL
+           now.timeIntervalSince(last) < refreshInterval
         {
             return
         }
