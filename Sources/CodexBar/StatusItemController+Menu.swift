@@ -64,6 +64,7 @@ extension StatusItemController {
     func menuWillOpen(_ menu: NSMenu) {
         let trace = self.beginMenuOperationTrace("menuWillOpen", breadcrumb: "menuWillOpen")
         defer { self.endMenuOperationTrace(trace, menu: menu, provider: self.menuProvider(for: menu)) }
+        self.flushPendingStoreMenuChange()
 
         // Keep the menu drawing in the current system appearance rather than the menu bar's
         // (possibly dark) vibrant appearance. Done before any early return so submenus match too.

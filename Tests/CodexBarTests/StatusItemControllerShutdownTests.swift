@@ -32,7 +32,7 @@ struct StatusItemControllerShutdownTests {
         let controller = StatusItemController(
             store: store,
             settings: settings,
-            account: fetcher.loadAccountInfo(),
+            account: AccountInfo(email: nil, plan: nil),
             updater: DisabledUpdaterController(),
             preferencesSelection: PreferencesSelection(),
             statusBar: .system)
@@ -80,6 +80,29 @@ struct StatusItemControllerShutdownTests {
         await pending.value
         #expect(controller.menuContentVersion == baseline + 1)
         #expect(controller.usagePoolPresentation.model.now == poolTime)
+        #expect(controller.usagePoolPresentation.refreshing)
+    }
+
+    @Test
+    func `opening a menu flushes the pending closed menu observation`() async throws {
+        let controller = self.makeController()
+        defer {
+            controller.prepareForAppShutdown()
+            StatusItemController.menuCardRenderingEnabled = !SettingsStore.isRunningTests
+            StatusItemController.resetMenuRefreshEnabledForTesting()
+        }
+        let baseline = controller.menuContentVersion
+        controller.store.isRefreshing = true
+        try await Task.sleep(for: .milliseconds(100))
+        let pending = try #require(controller.storeMenuChangeTask)
+        #expect(controller.menuContentVersion == baseline)
+
+        let menu = controller.makeMenu()
+        controller.menuWillOpen(menu)
+        defer { controller.menuDidClose(menu) }
+        #expect(pending.isCancelled)
+        #expect(controller.storeMenuChangeTask == nil)
+        #expect(controller.menuContentVersion > baseline)
         #expect(controller.usagePoolPresentation.refreshing)
     }
 
@@ -135,7 +158,7 @@ struct StatusItemControllerShutdownTests {
         let controller = StatusItemController(
             store: store,
             settings: settings,
-            account: fetcher.loadAccountInfo(),
+            account: AccountInfo(email: nil, plan: nil),
             updater: DisabledUpdaterController(),
             preferencesSelection: PreferencesSelection(),
             statusBar: .system)

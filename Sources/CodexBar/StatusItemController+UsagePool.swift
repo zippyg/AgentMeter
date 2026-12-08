@@ -40,6 +40,7 @@ extension StatusItemController {
             return
         }
         guard let button = sender as? NSStatusBarButton ?? self.statusItem.button else { return }
+        self.flushPendingStoreMenuChange()
         // Opening always reflects claude-swap's current login, even if a change event was missed.
         if !SettingsStore.isRunningTests { self.store.reloadUsagePoolClaudeCache() }
         self.refreshUsagePoolPresentation(includePanelDetails: true)

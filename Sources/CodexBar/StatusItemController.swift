@@ -571,12 +571,18 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
                 self.storeMenuChangeTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: self?.observedRefreshInterval ?? .seconds(10))
                     guard let self, !Task.isCancelled else { return }
-                    self.storeMenuChangeTask = nil
-                    self.observeStoreChanges()
-                    self.handleObservedStoreMenuChange()
+                    self.flushPendingStoreMenuChange()
                 }
             }
         }
+    }
+
+    func flushPendingStoreMenuChange() {
+        guard let pending = self.storeMenuChangeTask else { return }
+        pending.cancel()
+        self.storeMenuChangeTask = nil
+        self.observeStoreChanges()
+        self.handleObservedStoreMenuChange()
     }
 
     private func observeUsagePoolChanges() {
