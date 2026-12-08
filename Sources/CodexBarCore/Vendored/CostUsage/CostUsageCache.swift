@@ -344,11 +344,13 @@ enum CostUsageCacheIO {
             }
             try self.encodeRecords(cache) { try stream.write($0) }
             try stream.finalize()
+            try handle.synchronize()
             try handle.close()
             return
         }
         #endif
         try self.encode(cache) { try handle.write(contentsOf: $0) }
+        try handle.synchronize()
         try handle.close()
     }
 

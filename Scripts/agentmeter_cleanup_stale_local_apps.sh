@@ -18,7 +18,7 @@ Archives stale AgentMeter .app bundles from .agentmeter-artifacts so macOS canno
 discovering old timestamped apps as menu-bar/background items.
 
 Default is dry-run. --apply unregisters each found bundle from LaunchServices and
-compresses it under .agentmeter-artifacts/archived-app-bundles/<timestamp>.
+compresses it and its matching dSYM under .agentmeter-artifacts/archived-app-bundles/<timestamp>.
 
 This script never touches /Applications/AgentMeter.app, DashPad, Codex, provider
 caches, Keychain, or generic Item-0 menu-bar preferences.
@@ -85,6 +85,9 @@ for app in "${apps[@]}"; do
   display_name="$(plist_value "${app}" CFBundleDisplayName)"
   signing_id="$(codesign_identifier "${app}")"
   echo "  $(basename "${app}") bundle=${bundle_id:-unknown} display=${display_name:-unknown} codesign=${signing_id:-unknown}"
+  if [[ -d "${app}.dSYM" ]]; then
+    echo "    with $(basename "${app}.dSYM")"
+  fi
 done
 
 if [[ "${APPLY}" != "1" ]]; then
@@ -94,7 +97,7 @@ fi
 
 mkdir -p "${ARCHIVE_ROOT}"
 manifest="${ARCHIVE_ROOT}/manifest.tsv"
-printf 'original_path\tarchived_path\tbundle_id\tdisplay_name\tcodesign_identifier\n' > "${manifest}"
+printf 'original_path\tarchived_path\tbundle_id\tdisplay_name\tcodesign_identifier\tdsym_archive\n' > "${manifest}"
 
 for app in "${apps[@]}"; do
   base="$(basename "${app}")"
@@ -102,6 +105,8 @@ for app in "${apps[@]}"; do
   bundle_id="$(plist_value "${app}" CFBundleIdentifier)"
   display_name="$(plist_value "${app}" CFBundleDisplayName)"
   signing_id="$(codesign_identifier "${app}")"
+  dsym="${app}.dSYM"
+  dsym_dest=""
 
   if [[ -e "${dest}" ]]; then
     dest="${ARCHIVE_ROOT}/${base%.app}-bundle.${STAMP}.$$.zip"
@@ -112,13 +117,20 @@ for app in "${apps[@]}"; do
 
   echo "Archiving ${base} -> ${dest}"
   /usr/bin/ditto -c -k --sequesterRsrc --keepParent "${app}" "${dest}"
+  if [[ -d "${dsym}" ]]; then
+    dsym_dest="${dest%.zip}-dSYM.zip"
+    echo "Archiving ${base}.dSYM -> ${dsym_dest}"
+    /usr/bin/ditto -c -k --sequesterRsrc --keepParent "${dsym}" "${dsym_dest}"
+    /bin/rm -R "${dsym}"
+  fi
   /bin/rm -R "${app}"
-  printf '%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
     "${app}" \
     "${dest}" \
     "${bundle_id}" \
     "${display_name}" \
-    "${signing_id}" >> "${manifest}"
+    "${signing_id}" \
+    "${dsym_dest}" >> "${manifest}"
 done
 
 if [[ "${REBUILD_USER_DOMAIN}" == "1" ]]; then
