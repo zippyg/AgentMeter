@@ -860,9 +860,9 @@ final class UsageStore {
                 // Cancellation paths clear the handle. An older task must not clear a replacement.
                 if !Task.isCancelled {
                     self.tokenRefreshSequenceTask = nil
-                    if let pending = self.pendingTokenCostCatchUpAt {
-                        self.scheduleTokenRefresh(force: false, catchUpAt: pending)
-                    }
+                    // The scan that just finished is the catch-up an open asked for while it ran:
+                    // replaying it would start a second full scan straight after the first.
+                    self.pendingTokenCostCatchUpAt = nil
                 }
             }
             await ProviderInteractionContext.$current.withValue(.background) {
