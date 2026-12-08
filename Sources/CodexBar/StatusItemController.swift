@@ -206,6 +206,8 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
 
     var openMenuInvalidationRetryTask: Task<Void, Never>?
     #if DEBUG
+    var onStoreMenuChangeScheduledForTesting: (() -> Void)?
+    var onUsagePoolChangeScheduledForTesting: (() -> Void)?
     var onDelayedMenuRefreshAttemptForTesting: (() -> Void)?
     var onDeferredMenuInteractionRefreshForTesting: (() -> Void)?
     var onOpenMenuInvalidationRetryForTesting: (() -> Void)?
@@ -573,6 +575,9 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
                     guard let self, !Task.isCancelled else { return }
                     self.flushPendingStoreMenuChange()
                 }
+                #if DEBUG
+                self.onStoreMenuChangeScheduledForTesting?()
+                #endif
             }
         }
     }
@@ -602,6 +607,9 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
                     self.refreshUsagePoolPresentation()
                     self.scheduleMenuBarCountdownRefreshIfNeeded()
                 }
+                #if DEBUG
+                self.onUsagePoolChangeScheduledForTesting?()
+                #endif
             }
         }
     }

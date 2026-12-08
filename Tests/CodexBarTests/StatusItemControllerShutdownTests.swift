@@ -1,6 +1,7 @@
 import AppKit
 import CodexBarCore
 import Testing
+import XCTest
 @testable import AgentMeter
 
 @MainActor
@@ -28,7 +29,9 @@ struct StatusItemControllerShutdownTests {
         }
 
         let fetcher = UsageFetcher()
-        let store = UsageStore(fetcher: fetcher, browserDetection: BrowserDetection(cacheTTL: 0), settings: settings)
+        let store = UsageStore(
+            fetcher: fetcher, browserDetection: BrowserDetection(cacheTTL: 0), settings: settings,
+            startupBehavior: .testing, environmentBase: [:])
         let controller = StatusItemController(
             store: store,
             settings: settings,
@@ -62,7 +65,7 @@ struct StatusItemControllerShutdownTests {
     }
 
     @Test
-    func `store changes coalesce without refreshing the pool for menu only changes`() async throws {
+    func storeChangesCoalesceWithoutRefreshingThePoolForMenuOnlyChanges() async throws {
         let controller = self.makeController()
         defer {
             controller.prepareForAppShutdown()
@@ -71,8 +74,12 @@ struct StatusItemControllerShutdownTests {
         }
         let baseline = controller.menuContentVersion
         let poolTime = controller.usagePoolPresentation.model.now
+        let scheduled = XCTestExpectation(description: "Store observation scheduled")
+        controller.onStoreMenuChangeScheduledForTesting = { scheduled.fulfill() }
         controller.store.isRefreshing = true
-        try await Task.sleep(for: .milliseconds(100))
+        let result = await XCTWaiter.fulfillment(of: [scheduled], timeout: 2)
+        #expect(result == .completed)
+        controller.onStoreMenuChangeScheduledForTesting = nil
         let pending = try #require(controller.storeMenuChangeTask)
         controller.store.isRefreshing = false
         controller.store.isRefreshing = true
@@ -84,7 +91,7 @@ struct StatusItemControllerShutdownTests {
     }
 
     @Test
-    func `opening a menu flushes the pending closed menu observation`() async throws {
+    func openingAMenuFlushesThePendingClosedMenuObservation() async throws {
         let controller = self.makeController()
         defer {
             controller.prepareForAppShutdown()
@@ -92,8 +99,12 @@ struct StatusItemControllerShutdownTests {
             StatusItemController.resetMenuRefreshEnabledForTesting()
         }
         let baseline = controller.menuContentVersion
+        let scheduled = XCTestExpectation(description: "Store observation scheduled")
+        controller.onStoreMenuChangeScheduledForTesting = { scheduled.fulfill() }
         controller.store.isRefreshing = true
-        try await Task.sleep(for: .milliseconds(100))
+        let result = await XCTWaiter.fulfillment(of: [scheduled], timeout: 2)
+        #expect(result == .completed)
+        controller.onStoreMenuChangeScheduledForTesting = nil
         let pending = try #require(controller.storeMenuChangeTask)
         #expect(controller.menuContentVersion == baseline)
 
@@ -107,7 +118,7 @@ struct StatusItemControllerShutdownTests {
     }
 
     @Test
-    func `pool changes share one refresh within a fixed window`() async throws {
+    func poolChangesShareOneRefreshWithinAFixedWindow() async throws {
         let controller = self.makeController()
         defer {
             controller.prepareForAppShutdown()
@@ -116,8 +127,14 @@ struct StatusItemControllerShutdownTests {
         }
         let baseline = controller.usagePoolPresentation.model.now
         let hideNames = controller.usagePoolPresentation.hideNames
+        let scheduled = XCTestExpectation(description: "Pool observation scheduled")
+        controller.onUsagePoolChangeScheduledForTesting = { scheduled.fulfill() }
         controller.settings.hidePersonalInfo = !hideNames
-        try await Task.sleep(for: .milliseconds(50))
+        let result = await XCTWaiter.fulfillment(of: [scheduled], timeout: 2)
+        #expect(result == .completed)
+        let duplicate = XCTestExpectation(description: "Pool observation scheduled twice for the same burst")
+        duplicate.isInverted = true
+        controller.onUsagePoolChangeScheduledForTesting = { duplicate.fulfill() }
         let pending = try #require(controller.usagePoolChangeTask)
         #expect(controller.usagePoolPresentation.model.now == baseline)
         controller.store.claudeSwapModeRevision &+= 1
@@ -129,11 +146,16 @@ struct StatusItemControllerShutdownTests {
         #expect(controller.usagePoolPresentation.hideNames == !hideNames)
         let refreshTime = controller.usagePoolPresentation.model.now
         #expect(refreshTime > baseline)
-        try await Task.sleep(for: .milliseconds(300))
+        let coalesced = await XCTWaiter.fulfillment(of: [duplicate], timeout: 0.3)
+        #expect(coalesced == .completed)
         #expect(controller.usagePoolPresentation.model.now == refreshTime)
 
+        let rearmed = XCTestExpectation(description: "Pool observation scheduled for the next change")
+        controller.onUsagePoolChangeScheduledForTesting = { rearmed.fulfill() }
         controller.store.claudeSwapModeRevision &+= 1
-        try await Task.sleep(for: .milliseconds(50))
+        let rearmResult = await XCTWaiter.fulfillment(of: [rearmed], timeout: 2)
+        #expect(rearmResult == .completed)
+        controller.onUsagePoolChangeScheduledForTesting = nil
         let next = try #require(controller.usagePoolChangeTask)
         controller.refreshUsagePoolPresentation(includePanelDetails: true)
         #expect(next.isCancelled)
@@ -175,6 +197,15 @@ struct StatusItemControllerShutdownTests {
         #expect(didTerminate)
     }
 
+    // These tests drive NSMenu directly without registering an item with the system menu bar.
+    private final class TestStatusBar: NSStatusBar {
+        override func statusItem(withLength length: CGFloat) -> NSStatusItem {
+            NSStatusItem()
+        }
+
+        override func removeStatusItem(_ item: NSStatusItem) {}
+    }
+
     private func makeController() -> StatusItemController {
         StatusItemController.menuCardRenderingEnabled = false
         StatusItemController.setMenuRefreshEnabledForTesting(true)
@@ -188,14 +219,16 @@ struct StatusItemControllerShutdownTests {
         }
 
         let fetcher = UsageFetcher()
-        let store = UsageStore(fetcher: fetcher, browserDetection: BrowserDetection(cacheTTL: 0), settings: settings)
+        let store = UsageStore(
+            fetcher: fetcher, browserDetection: BrowserDetection(cacheTTL: 0), settings: settings,
+            startupBehavior: .testing, environmentBase: [:])
         let controller = StatusItemController(
             store: store,
             settings: settings,
             account: AccountInfo(email: nil, plan: nil),
             updater: DisabledUpdaterController(),
             preferencesSelection: PreferencesSelection(),
-            statusBar: .system)
+            statusBar: TestStatusBar())
         controller.menuRefreshEnabledOverrideForTesting = true
         return controller
     }
@@ -204,6 +237,7 @@ struct StatusItemControllerShutdownTests {
         let suite = "StatusItemControllerShutdownTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
+        defaults.set(true, forKey: "providerDetectionCompleted")
         return SettingsStore(
             userDefaults: defaults,
             configStore: testConfigStore(suiteName: suite),
