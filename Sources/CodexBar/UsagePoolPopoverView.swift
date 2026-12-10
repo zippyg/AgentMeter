@@ -541,7 +541,7 @@ struct UsagePoolPopoverView: View {
     @ViewBuilder var gemini: some View {
         let tint = UsageMenuCardView.Model.progressColor(for: .gx)
         self.geminiQuotaCard(self.state.agyUsage)
-        self.loginSectionTitle("API key")
+        self.loginSectionTitle("API key (overflow)")
         VStack(alignment: .leading, spacing: 9) {
             if let budget = self.state.geminiBudget {
                 if let reading = self.state.geminiUsageReading,
