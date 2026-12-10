@@ -634,9 +634,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
                 }
                 // Observation fires once. Rearm after the coalescing interval and read the latest state.
                 self.storeMenuChangeTask = Task { @MainActor [weak self] in
-                    let interval = self?.observedRefreshInterval ?? .seconds(10)
-                    let tolerance: Duration = (self?.isUsageSurfaceVisible == true) ? .milliseconds(100) : .seconds(1)
-                    try? await Task.sleep(for: interval, tolerance: tolerance)
+                    try? await Task.sleep(for: self?.observedRefreshInterval ?? .seconds(10))
                     guard let self, !Task.isCancelled else { return }
                     self.flushPendingStoreMenuChange()
                 }

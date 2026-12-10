@@ -173,10 +173,9 @@ final class UsageStore {
     @ObservationIgnored var claudeGrantManualPending = false
     @ObservationIgnored var claudeSwapStateWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeSwapUsageWatcher: ClaudeSwapStateWatcher?
+    @ObservationIgnored var claudeSwapModeWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeStatusLineWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeSwapWatchRefreshTask: Task<Void, Never>?
-    @ObservationIgnored var claudeSwapWatchRefreshTaskID: UInt64 = 0
-    @ObservationIgnored var claudeSwapCacheGeneration: UInt64 = 0
     @ObservationIgnored var claudeSwapWatchNeedsReload = false
     @ObservationIgnored var claudeSwapWatchNeedsMode = false
     @ObservationIgnored var claudeSwapWatchCheckGrant = false
@@ -189,7 +188,6 @@ final class UsageStore {
     private(set) var isManualUsageRefreshInProgress = false
     @ObservationIgnored var onManualUsageRefreshStateChange: (() -> Void)?
     @ObservationIgnored var _test_claudeSwapFetch: (@Sendable (Bool) async throws -> [AgentMeterProviderSnapshot]?)?
-    @ObservationIgnored var _test_claudeSwapAsyncReadDelay: (@Sendable () async -> Void)?
     var accountSnapshots: [UsageProvider: [TokenAccountUsageSnapshot]] = [:]
     var codexAccountSnapshots: [CodexAccountUsageSnapshot] = []
     var kiloScopeSnapshots: [KiloScopeSnapshot] = []
@@ -809,11 +807,9 @@ final class UsageStore {
         guard let wait = self.settings.refreshFrequency.seconds else { return }
 
         // Background poller so the menu stays responsive; canceled when settings change or store deallocates.
-        // Small slack lets macOS coalesce wakeups without visibly delaying refreshes.
-        let tolerance = min(1.0, wait * 0.1)
         self.timerTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(wait), tolerance: .seconds(tolerance)) } catch { return }
+                do { try await Task.sleep(for: .seconds(wait)) } catch { return }
                 await self?.refresh()
             }
         }
@@ -848,10 +844,9 @@ final class UsageStore {
         if self.tokenTimerTask != nil, self.tokenTimerInterval == wait { return }
         self.tokenTimerTask?.cancel()
         self.tokenTimerInterval = wait
-        let tolerance = min(1.0, wait * 0.1)
         self.tokenTimerTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(wait), tolerance: .seconds(tolerance)) } catch { return }
+                do { try await Task.sleep(for: .seconds(wait)) } catch { return }
                 await self?.scheduleTokenRefresh(force: false)
             }
         }
