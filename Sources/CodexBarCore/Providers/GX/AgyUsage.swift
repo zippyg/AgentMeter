@@ -12,8 +12,14 @@ public struct AgyUsage: Decodable, Equatable, Sendable {
     }
 
     public struct Windows: Decodable, Equatable, Sendable {
-        public let fiveHour: Window
-        public let weekly: Window
+        public let fiveHour: Window?
+        public let weekly: Window?
+
+        /// At least one window, each within 0...1: agy can report only one of them.
+        var isValid: Bool {
+            let present = [self.fiveHour, self.weekly].compactMap { $0 }
+            return !present.isEmpty && present.allSatisfy { (0...1).contains($0.used) }
+        }
     }
 
     public let readAt: Date?
@@ -46,9 +52,7 @@ public struct AgyUsage: Decodable, Equatable, Sendable {
         self.readAt = try? container.decode(Date.self, forKey: .readAt)
         let state = (try? container.decode(State.self, forKey: .state)) ?? .failed
         let windows = state == .ok ? try? container.decode(Windows.self, forKey: .windows) : nil
-        if state == .ok, let windows, self.readAt != nil,
-           (0...1).contains(windows.fiveHour.used), (0...1).contains(windows.weekly.used)
-        {
+        if state == .ok, let windows, self.readAt != nil, windows.isValid {
             self.state = .ok
             self.windows = windows
         } else {

@@ -442,8 +442,12 @@ struct UsagePoolPopoverView: View {
             self.brand(.gx, tint: tint)
                 .frame(minHeight: 22)
             if let windows = usage.windows {
-                self.geminiQuotaMeter("5-hour", window: windows.fiveHour, tint: tint, isStale: isStale)
-                self.geminiQuotaMeter("Weekly", window: windows.weekly, tint: tint, isStale: isStale)
+                if let fiveHour = windows.fiveHour {
+                    self.geminiQuotaMeter("5-hour", window: fiveHour, tint: tint, isStale: isStale)
+                }
+                if let weekly = windows.weekly {
+                    self.geminiQuotaMeter("Weekly", window: weekly, tint: tint, isStale: isStale)
+                }
             } else {
                 Text(usage.state == .notSignedIn ? "agy: sign in" : "Gemini usage unavailable")
                     .font(.system(size: 12)).foregroundStyle(self.secondaryText)
@@ -465,11 +469,13 @@ struct UsagePoolPopoverView: View {
     }()
 
     private func geminiQuotaMeter(_ title: String, window: AgyUsage.Window, tint: Color, isStale: Bool) -> some View {
+        // Compare on the percent the label shows, so "95% used" is always red.
+        let shown = (window.used * 100).rounded()
         let barTint: Color = if isStale {
             tint
-        } else if window.used >= 0.95 {
+        } else if shown >= 95 {
             .red
-        } else if window.used >= 0.8 {
+        } else if shown >= 80 {
             .orange
         } else {
             tint

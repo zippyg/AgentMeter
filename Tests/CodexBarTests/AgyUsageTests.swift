@@ -20,10 +20,19 @@ struct AgyUsageTests {
         let weeklyReset = try #require(clock.date(from: "2026-12-17T12:00:00Z"))
         #expect(usage.state == .ok)
         #expect(usage.readAt == clock.date(from: "2026-12-10T12:05:00Z"))
-        #expect(windows.fiveHour.used == 0.42)
-        #expect(windows.fiveHour.resetsAt == clock.date(from: "2026-12-10T17:00:00Z"))
-        #expect(windows.weekly.used == 0.18)
-        #expect(abs(windows.weekly.resetsAt.timeIntervalSince(weeklyReset) - 0.123456) < 0.000001)
+        #expect(windows.fiveHour?.used == 0.42)
+        #expect(windows.fiveHour?.resetsAt == clock.date(from: "2026-12-10T17:00:00Z"))
+        #expect(windows.weekly?.used == 0.18)
+        let weeklyResetAt = try #require(windows.weekly?.resetsAt)
+        #expect(abs(weeklyResetAt.timeIntervalSince(weeklyReset) - 0.123456) < 0.000001)
+    }
+
+    @Test func oneWindowAloneIsStillShown() throws {
+        let usage = Self.decode(Self.fixture.replacingOccurrences(of: #","weekly":\#(Self.weekly)"#, with: ""))
+        let windows = try #require(usage.windows)
+        #expect(usage.state == .ok)
+        #expect(windows.fiveHour?.used == 0.42)
+        #expect(windows.weekly == nil)
     }
 
     @Test(arguments: [AgyUsage.State.notSignedIn, .unparsed, .failed])
@@ -40,7 +49,7 @@ struct AgyUsageTests {
         #"{"state":"ok"}"#,
         #"{"read_at":"2026-12-10T12:05:00+00:00","state":"ok"}"#,
         "{\"state\":\"ok\",\(AgyUsageTests.windows)}",
-        AgyUsageTests.fixture.replacingOccurrences(of: #","weekly":\#(AgyUsageTests.weekly)"#, with: ""),
+        "{\"read_at\":\"\(AgyUsageTests.readAt)\",\"state\":\"ok\",\"windows\":{}}",
         AgyUsageTests.fixture.replacingOccurrences(of: #""used":0.42,"#, with: ""),
         AgyUsageTests.fixture.replacingOccurrences(of: #","resets_at":"2026-12-10T17:00:00+00:00""#, with: ""),
         AgyUsageTests.fixture.replacingOccurrences(of: #""state":"ok","#, with: ""),
