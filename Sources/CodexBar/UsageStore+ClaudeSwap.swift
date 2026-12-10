@@ -56,7 +56,7 @@ extension UsageStore {
         self.scheduleClaudeSwapWatchRefresh(home: home)
     }
 
-    private func queueClaudeSwapWatchRefresh(home: URL, checkGrant: Bool = false, modeOnly: Bool = false) {
+    func queueClaudeSwapWatchRefresh(home: URL, checkGrant: Bool = false, modeOnly: Bool = false) {
         guard self.sessionIsActive, self.isEnabled(.claude) else { return }
         self.claudeSwapWatchNeedsReload = self.claudeSwapWatchNeedsReload || !modeOnly
         self.claudeSwapWatchNeedsMode = self.claudeSwapWatchNeedsMode || modeOnly
@@ -70,10 +70,17 @@ extension UsageStore {
         let interval: Duration = self.claudeSwapPopoverVisible ? .seconds(1) : .seconds(10)
         let tolerance: Duration = self.claudeSwapPopoverVisible ? .milliseconds(100) : .seconds(2)
         let deadline = self.claudeSwapWatchLastRefresh?.advanced(by: interval) ?? clock.now
+        self.claudeSwapWatchRefreshTaskID &+= 1
+        let taskID = self.claudeSwapWatchRefreshTaskID
         self.claudeSwapWatchRefreshTask = Task { @MainActor [weak self] in
             if deadline > clock.now { try? await clock.sleep(until: deadline, tolerance: tolerance) }
-            guard let self, !Task.isCancelled else { return }
-            self.claudeSwapWatchRefreshTask = nil
+            guard let self else { return }
+            defer {
+                if self.claudeSwapWatchRefreshTaskID == taskID {
+                    self.claudeSwapWatchRefreshTask = nil
+                }
+            }
+            guard !Task.isCancelled else { return }
             let reload = self.claudeSwapWatchNeedsReload
             let mode = self.claudeSwapWatchNeedsMode
             let checkGrant = self.claudeSwapWatchCheckGrant
@@ -83,46 +90,67 @@ extension UsageStore {
             guard self.sessionIsActive, self.isEnabled(.claude) else { return }
             self.claudeSwapWatchLastRefresh = clock.now
             let previous = self.usagePoolClaudeAccounts
-            if reload {
+            let appliedReload: Bool = if reload {
                 await self.reloadUsagePoolClaudeCacheAsync(home: home, preserveOnEmpty: true)
+            } else {
+                false
             }
+            guard !Task.isCancelled, self.sessionIsActive, self.isEnabled(.claude) else { return }
             if mode { self.claudeSwapModeRevision &+= 1 }
-            if checkGrant, self.usagePoolClaudeAccounts.contains(where: { account in
+            if checkGrant, (!reload || appliedReload), self.usagePoolClaudeAccounts.contains(where: { account in
                 guard let prior = previous.first(where: { $0.id == account.id }) else { return true }
                 return prior.claudeSignInKey != account.claudeSignInKey ||
                     prior.isCurrentLogin != account.isCurrentLogin
             }) {
                 self.startClaudeGrantRefresh(home: home, manual: false)
             }
+            if self.claudeSwapWatchRefreshTaskID == taskID {
+                self.claudeSwapWatchRefreshTask = nil
+                if self.claudeSwapWatchNeedsReload || self.claudeSwapWatchNeedsMode {
+                    self.scheduleClaudeSwapWatchRefresh(home: home)
+                }
+            }
         }
     }
 
     /// Reads claude-swap's cache and status-line JSON files off `@MainActor` before applying results.
+    /// Returns `true` when the read was still current and applied.
+    @discardableResult
     private func reloadUsagePoolClaudeCacheAsync(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        preserveOnEmpty: Bool = false) async
+        preserveOnEmpty: Bool = false) async -> Bool
     {
-        guard self.isEnabled(.claude) else { return }
+        guard self.isEnabled(.claude) else { return false }
+        self.claudeSwapCacheGeneration &+= 1
+        let generation = self.claudeSwapCacheGeneration
         let feed = self.claudeSwapAccounts
         let defaults = UserDefaults.standard
         let history = defaults.dictionary(forKey: Self.claudeNoSeatHistoryKey) as? [String: Date] ?? [:]
+        let testDelay = self._test_claudeSwapAsyncReadDelay
         let accounts = await Task.detached(priority: .utility) {
             let now = Date()
             let statusLine = home.appendingPathComponent(".claude/usage-by-account", isDirectory: true)
-            return UsagePoolClaudeCache.merging(
+            let merged = UsagePoolClaudeCache.merging(
                 feed: feed, cache: Self.readUsagePoolClaudeCache(home: home, now: now), now: now,
                 noSeatHistory: history) { key in
                 try? Data(contentsOf: statusLine.appendingPathComponent(key + ".json"))
             }
+            if let testDelay { await testDelay() }
+            return merged
         }.value
-        guard !Task.isCancelled, self.isEnabled(.claude) else { return }
+        guard !Task.isCancelled,
+              self.isEnabled(.claude),
+              self.claudeSwapCacheGeneration == generation
+        else { return false }
         self.applyReloadedUsagePoolClaudeAccounts(accounts, history: history, preserveOnEmpty: preserveOnEmpty)
+        return true
     }
 
     func reloadUsagePoolClaudeCache(
         home: URL = FileManager.default.homeDirectoryForCurrentUser, preserveOnEmpty: Bool = false)
     {
         guard self.isEnabled(.claude) else { return }
+        self.claudeSwapCacheGeneration &+= 1
         let now = Date()
         let statusLine = home.appendingPathComponent(".claude/usage-by-account", isDirectory: true)
         let defaults = UserDefaults.standard
@@ -213,6 +241,7 @@ extension UsageStore {
                 }
             }
             let hadFeed = self.claudeSwapAccounts != nil
+            self.claudeSwapCacheGeneration &+= 1
             self.claudeSwapAccounts = accounts?.isEmpty == false ? accounts : nil
             if SettingsStore.isRunningTests {
                 self.usagePoolClaudeAccounts = UsagePoolClaudeCache.merging(
@@ -258,6 +287,7 @@ extension UsageStore {
             }
             let now = Date()
             let message = "claude-swap feed unavailable. Retry refresh."
+            self.claudeSwapCacheGeneration &+= 1
             self.claudeSwapAccounts = self.claudeSwapAccounts?.map {
                 $0.withStatus(
                     $0.status == .unavailable ? .unavailable : .stale,

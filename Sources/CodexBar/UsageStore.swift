@@ -175,6 +175,8 @@ final class UsageStore {
     @ObservationIgnored var claudeSwapUsageWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeStatusLineWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeSwapWatchRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var claudeSwapWatchRefreshTaskID: UInt64 = 0
+    @ObservationIgnored var claudeSwapCacheGeneration: UInt64 = 0
     @ObservationIgnored var claudeSwapWatchNeedsReload = false
     @ObservationIgnored var claudeSwapWatchNeedsMode = false
     @ObservationIgnored var claudeSwapWatchCheckGrant = false
@@ -187,6 +189,7 @@ final class UsageStore {
     private(set) var isManualUsageRefreshInProgress = false
     @ObservationIgnored var onManualUsageRefreshStateChange: (() -> Void)?
     @ObservationIgnored var _test_claudeSwapFetch: (@Sendable (Bool) async throws -> [AgentMeterProviderSnapshot]?)?
+    @ObservationIgnored var _test_claudeSwapAsyncReadDelay: (@Sendable () async -> Void)?
     var accountSnapshots: [UsageProvider: [TokenAccountUsageSnapshot]] = [:]
     var codexAccountSnapshots: [CodexAccountUsageSnapshot] = []
     var kiloScopeSnapshots: [KiloScopeSnapshot] = []

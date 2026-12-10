@@ -389,6 +389,7 @@ extension UsageStore {
             self.lastFetchAttempts.removeValue(forKey: provider)
             self.accountSnapshots.removeValue(forKey: provider)
             if provider == .claude {
+                self.claudeSwapCacheGeneration &+= 1
                 self.claudeSwapAccounts = nil
                 self.usagePoolClaudeAccounts = []
             }
