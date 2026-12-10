@@ -95,13 +95,28 @@ extension UsageStore {
             } else {
                 false
             }
-            guard !Task.isCancelled, self.sessionIsActive, self.isEnabled(.claude) else { return }
-            if mode { self.claudeSwapModeRevision &+= 1 }
-            if checkGrant, (!reload || appliedReload), self.usagePoolClaudeAccounts.contains(where: { account in
+            // Compare against whatever is now published, even when a newer synchronous reload
+            // superseded this read, so a login change still triggers the grant check as on main.
+            let loginChanged = self.usagePoolClaudeAccounts.contains(where: { account in
                 guard let prior = previous.first(where: { $0.id == account.id }) else { return true }
                 return prior.claudeSignInKey != account.claudeSignInKey ||
                     prior.isCurrentLogin != account.isCurrentLogin
-            }) {
+            })
+            if Task.isCancelled {
+                // Superseded (for example the popover opened): hand the cleared work to the
+                // replacement task instead of dropping it.
+                self.claudeSwapWatchNeedsReload = self.claudeSwapWatchNeedsReload || (reload && !appliedReload)
+                self.claudeSwapWatchNeedsMode = self.claudeSwapWatchNeedsMode || mode
+                if checkGrant, loginChanged, self.sessionIsActive, self.isEnabled(.claude) {
+                    self.startClaudeGrantRefresh(home: home, manual: false)
+                } else {
+                    self.claudeSwapWatchCheckGrant = self.claudeSwapWatchCheckGrant || checkGrant
+                }
+                return
+            }
+            guard self.sessionIsActive, self.isEnabled(.claude) else { return }
+            if mode { self.claudeSwapModeRevision &+= 1 }
+            if checkGrant, loginChanged {
                 self.startClaudeGrantRefresh(home: home, manual: false)
             }
             if self.claudeSwapWatchRefreshTaskID == taskID {

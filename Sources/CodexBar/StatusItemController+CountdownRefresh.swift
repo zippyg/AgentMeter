@@ -4,6 +4,7 @@ import Foundation
 extension StatusItemController {
     private nonisolated static let menuBarCountdownRefreshEpsilon: TimeInterval = 0.05
     nonisolated static let closedPoolRefreshCeiling: TimeInterval = 900
+    nonisolated static let closedPoolRefreshMaxDelay: TimeInterval = 60
 
     func scheduleMenuBarCountdownRefreshIfNeeded(now: Date = .init()) {
         self.menuBarCountdownRefreshTask?.cancel()
@@ -29,7 +30,10 @@ extension StatusItemController {
         } else if isPopoverOpen {
             Self.usagePoolRefreshDelay(accounts: allAccounts, now: now)
         } else {
-            Self.closedUsagePoolRefreshDelay(presentation: self.usagePoolPresentation, now: now)
+            // Main refreshes at least once a minute while closed; forecasts, tooltips and alert
+            // windows depend on the clock, not just on the listed deadlines.
+            min(Self.closedPoolRefreshMaxDelay,
+                Self.closedUsagePoolRefreshDelay(presentation: self.usagePoolPresentation, now: now))
         }
         guard let delay = [legacyDelay, poolDelay].compactMap({ $0 }).min() else { return }
 

@@ -551,7 +551,19 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
             object: nil)
     }
 
-    @objc private func handleSystemTimeOrWakeDidChange(_ notification: Notification) {
+    /// Clock and time-zone notifications are not guaranteed to arrive on the main thread, so this
+    /// entry point is nonisolated and hops to the main actor itself instead of trapping.
+    @objc nonisolated private func handleSystemTimeOrWakeDidChange(_ notification: Notification) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { self.applySystemTimeOrWakeChange() }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.applySystemTimeOrWakeChange() }
+            }
+        }
+    }
+
+    private func applySystemTimeOrWakeChange() {
         guard !self.hasPreparedForAppShutdown else { return }
         self.refreshUsagePoolPresentation()
         self.updateIcons()
