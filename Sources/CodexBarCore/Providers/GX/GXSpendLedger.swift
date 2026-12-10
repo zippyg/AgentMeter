@@ -419,12 +419,25 @@ public enum GXSpendLedger {
         CFGetTypeID(number) == CFBooleanGetTypeID()
     }
 
+    private static func parseExactInt(_ num: NSNumber) -> Int? {
+        guard !self.isNSBoolean(num) else { return nil }
+        if !CFNumberIsFloatType(num) {
+            if num.compare(NSNumber(value: Int.min)) == .orderedAscending
+                || num.compare(NSNumber(value: Int.max)) == .orderedDescending
+            {
+                return nil
+            }
+            return num.intValue
+        }
+        return Int(exactly: num.doubleValue)
+    }
+
     private static func parseOptionalNonNegativeInt(_ raw: Any?) -> (valid: Bool, value: Int) {
         guard let raw, !(raw is NSNull) else { return (true, 0) }
-        guard let num = raw as? NSNumber, !self.isNSBoolean(num) else { return (false, 0) }
-        let dbl = num.doubleValue
-        guard dbl.isFinite, dbl >= 0, dbl <= Double(Int.max), floor(dbl) == dbl else { return (false, 0) }
-        return (true, Int(dbl))
+        guard let num = raw as? NSNumber, let value = self.parseExactInt(num), value >= 0 else {
+            return (false, 0)
+        }
+        return (true, value)
     }
 
     private static func parseOptionalString(_ raw: Any?) -> (valid: Bool, value: String?) {
@@ -513,11 +526,10 @@ public enum GXSpendLedger {
                   trimWhitespace: true,
                   allowSpaceSeparator: true,
                   defaultUTCIfNoOffset: true),
-              let rawExit = obj["exit"] as? NSNumber, !self.isNSBoolean(rawExit)
+              let rawExit = obj["exit"] as? NSNumber,
+              let exitCode = self.parseExactInt(rawExit)
         else { return nil }
-        let dbl = rawExit.doubleValue
-        guard dbl.isFinite, dbl >= Double(Int.min), dbl <= Double(Int.max), floor(dbl) == dbl else { return nil }
-        return ParsedLaneLine(epochSeconds: epoch, exitCode: Int(dbl))
+        return ParsedLaneLine(epochSeconds: epoch, exitCode: exitCode)
     }
 
     @inline(__always)

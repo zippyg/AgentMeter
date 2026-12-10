@@ -294,4 +294,43 @@ struct GXSpendLedgerTests {
         let warmB2 = try GXSpendLedger.summarize(ledgerURL: urlB, monthlyCapUSD: 400, now: Self.now)
         #expect(abs(warmB2.monthToDateUSD - 15.0) < 1e-9)
     }
+
+    @Test
+    func `ledger and lane integer decoders handle Int64 boundary values without trapping`() throws {
+        let spendLedger = """
+        {"timestamp":"2026-12-06T09:00:00Z","model":"gemini-4-neon","input_tokens":9223372036854775807,"estimated_usd":1.0}
+        {"timestamp":"2026-12-06T09:01:00Z","model":"gemini-4-neon","input_tokens":9223372036854775808,"estimated_usd":2.0}
+        """
+        let snapshot = GXSpendLedger.summarize(data: Data(spendLedger.utf8), monthlyCapUSD: 400, now: Self.now)
+        #expect(snapshot.monthCalls == 1)
+        #expect(abs(snapshot.monthToDateUSD - 1.0) < 1e-9)
+        #expect(snapshot.skippedLines == 1)
+
+        let base: URL = if let tmp = ProcessInfo.processInfo.environment["TMPDIR"], !tmp.isEmpty {
+            URL(fileURLWithPath: tmp, isDirectory: true)
+        } else {
+            FileManager.default.temporaryDirectory
+        }
+        let dir = base.appendingPathComponent("gx-int64-bounds-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let laneURL = dir.appendingPathComponent("gx-rw.jsonl")
+        let laneLedger = """
+        {"end":"2026-12-06T09:00:00Z","exit":9223372036854775807}
+        {"end":"2026-12-06T09:01:00Z","exit":-9223372036854775808}
+        {"end":"2026-12-06T09:02:00Z","exit":9223372036854775808}
+        {"end":"2026-12-06T09:03:00Z","exit":0}
+        """
+        try Data(laneLedger.utf8).write(to: laneURL)
+
+        let analytics = try GXSpendLedger.analytics(
+            ledgerURL: dir.appendingPathComponent("missing-spend.jsonl"),
+            laneURL: laneURL,
+            now: Self.now)
+        #expect(analytics.history.skippedLaneLines == 1)
+        let today = try #require(analytics.history.daily.first)
+        #expect(today.completedLanes == 3)
+        #expect(today.successfulLanes == 1)
+    }
 }
