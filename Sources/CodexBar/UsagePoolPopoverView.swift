@@ -460,7 +460,7 @@ struct UsagePoolPopoverView: View {
         UsagePoolViewModel.overviewReset(date, short: short, now: self.model.now, london: london)
     }
 
-    private func geminiQuotaCard(_ usage: AgyUsage?) -> some View {
+    func geminiQuotaCard(_ usage: AgyUsage?) -> some View {
         let status = UsagePoolViewModel.geminiQuotaStatus(usage, now: self.model.now)
         let accent = UsageMenuCardView.Model.progressColor(for: .gx)
         let tint = status == .stale ? accent.opacity(0.55) : accent
@@ -525,7 +525,7 @@ struct UsagePoolPopoverView: View {
         }
     }
 
-    @ViewBuilder private var gemini: some View {
+    @ViewBuilder var gemini: some View {
         let tint = UsageMenuCardView.Model.progressColor(for: .gx)
         self.geminiQuotaCard(self.state.agyUsage)
         self.loginSectionTitle("API key (overflow)")

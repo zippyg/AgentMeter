@@ -1,5 +1,6 @@
 import CodexBarCore
 import Foundation
+import SwiftUI
 import Testing
 @testable import AgentMeter
 
@@ -103,16 +104,21 @@ struct AgyUsageTests {
         state.update(accounts: [], codex: nil, sources: [], now: now)
         state.updateGemini(enabled: true, budget: nil, environment: ["HOME": home.path])
 
-        for tab in [UsagePoolViewModel.Tab.overview, .gemini] {
-            state.tab = tab
-            let text = RefreshTestRendering.text(in: UsagePoolPopoverView(state: state), width: UsagePoolPopoverView.panelWidth)
+        // The popover body scrolls, which ImageRenderer leaves blank, so render the cards directly as
+        // UsagePoolPopoverTests does: the Overview card, then the whole Gemini tab body.
+        let popover = UsagePoolPopoverView(state: state)
+        let width = UsagePoolPopoverView.panelWidth - 32
+        let overview = RefreshTestRendering.text(in: VStack(alignment: .leading) { popover.geminiQuotaCard(state.agyUsage) }, width: width)
+        let geminiTab = RefreshTestRendering.text(in: VStack(alignment: .leading) { popover.gemini }, width: width)
+        for text in [overview, geminiTab] {
             for label in ["Ultra", "Active", "Session", "5 hour", "42% used", "Weekly", "7 day", "18% used",
                           "Resets 16:57 · 4h 24m", "Resets Fri 12:33 · 7d 0h"] {
-                #expect(text.contains(label))
+                #expect(text.contains(label), "missing \(label) in: \(text)")
             }
             #expect(!text.contains("Read 0m ago"))
-            #expect(text.contains("API key (overflow)") == (tab == .gemini))
         }
+        #expect(!overview.contains("API KEY (OVERFLOW)"))
+        #expect(geminiTab.contains("API KEY (OVERFLOW)")) // section titles render upper-case
     }
 
     @Test func cacheReusesUnchangedMtimeAndClearsOnRemoval() throws {
