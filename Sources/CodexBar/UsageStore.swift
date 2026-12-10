@@ -173,7 +173,6 @@ final class UsageStore {
     @ObservationIgnored var claudeGrantManualPending = false
     @ObservationIgnored var claudeSwapStateWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeSwapUsageWatcher: ClaudeSwapStateWatcher?
-    @ObservationIgnored var claudeSwapModeWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeStatusLineWatcher: ClaudeSwapStateWatcher?
     @ObservationIgnored var claudeSwapWatchRefreshTask: Task<Void, Never>?
     @ObservationIgnored var claudeSwapWatchNeedsReload = false

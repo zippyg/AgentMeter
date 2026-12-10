@@ -478,4 +478,20 @@ struct PerfBudgetTests {
             "PERF[presentation_50x]: closed=\(String(format: "%.2f", closedMs))ms (\(String(format: "%.2f", closedMs / 50.0))ms/op) " +
                 "open=\(String(format: "%.2f", openMs))ms (\(String(format: "%.2f", openMs / 50.0))ms/op)")
     }
+
+    // MARK: - 8. In-Process Host Process Scan (LiveAgentCount)
+
+    @Test
+    func `benchmark in-process host process scan`() throws {
+        let warmup = try #require(LiveAgentCount.readHostProcessesInProcess())
+        #expect(!warmup.isEmpty)
+
+        let ms = Self.elapsedMilliseconds {
+            for _ in 0..<20 {
+                let list = LiveAgentCount.readHostProcessesInProcess()
+                #expect(list?.isEmpty == false)
+            }
+        }
+        print("PERF[live_agents_sysctl_20x]: elapsed=\(String(format: "%.2f", ms))ms per_scan=\(String(format: "%.2f", ms / 20.0))ms procs=\(warmup.count)")
+    }
 }

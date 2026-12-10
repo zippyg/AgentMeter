@@ -5,7 +5,7 @@ extension UsageStore {
     private static let claudeNoSeatHistoryKey = "claudeSwapNoSeatHistory"
 
     /// Read the switcher's existing cache during its normal refresh, with no extra provider polling.
-    static func readUsagePoolClaudeCache(
+    nonisolated static func readUsagePoolClaudeCache(
         home: URL = FileManager.default.homeDirectoryForCurrentUser, now: Date = Date()) -> [UsagePoolForecast.Account]
     {
         do {
@@ -24,22 +24,25 @@ extension UsageStore {
             Task { @MainActor [weak self] in self?.queueClaudeSwapWatchRefresh(home: home) }
         }
         let root = home.appendingPathComponent(".claude-swap-backup")
+        // Consolidate sequence.json, umbrella*.json, and umbrella-mode.json onto a single
+        // directory watcher so ~/.claude-swap-backup is only watched once.
         self.claudeSwapStateWatcher = ClaudeSwapStateWatcher(
-            directory: root, relatedFiles: ["umbrella.json", "umbrella-state.json"]
-        ) { [weak self] in
+            directory: root,
+            relatedFiles: ["umbrella.json", "umbrella-state.json", "umbrella-mode.json"]
+        ) { [weak self] changedFiles in
+            let modeChanged = changedFiles.isEmpty || changedFiles.contains("umbrella-mode.json")
+            let stateChanged = changedFiles.isEmpty || changedFiles.contains { $0 != "umbrella-mode.json" }
             Task { @MainActor [weak self] in
-                self?.queueClaudeSwapWatchRefresh(home: home, checkGrant: true)
+                if stateChanged {
+                    self?.queueClaudeSwapWatchRefresh(home: home, checkGrant: true, modeOnly: false)
+                }
+                if modeChanged {
+                    self?.queueClaudeSwapWatchRefresh(home: home, checkGrant: false, modeOnly: true)
+                }
             }
         }
         self.claudeSwapUsageWatcher = ClaudeSwapStateWatcher(
             directory: root.appendingPathComponent("cache"), filename: "usage.json", onChange: reload)
-        self.claudeSwapModeWatcher = ClaudeSwapStateWatcher(
-            directory: root, filename: "umbrella-mode.json"
-        ) { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.queueClaudeSwapWatchRefresh(home: home, modeOnly: true)
-            }
-        }
         self.claudeStatusLineWatcher = ClaudeSwapStateWatcher(
             directory: home.appendingPathComponent(".claude/usage-by-account"), filename: nil, onChange: reload)
     }
@@ -65,9 +68,10 @@ extension UsageStore {
         guard self.claudeSwapWatchRefreshTask == nil else { return }
         let clock = ContinuousClock()
         let interval: Duration = self.claudeSwapPopoverVisible ? .seconds(1) : .seconds(10)
+        let tolerance: Duration = self.claudeSwapPopoverVisible ? .milliseconds(100) : .seconds(2)
         let deadline = self.claudeSwapWatchLastRefresh?.advanced(by: interval) ?? clock.now
         self.claudeSwapWatchRefreshTask = Task { @MainActor [weak self] in
-            if deadline > clock.now { try? await clock.sleep(until: deadline) }
+            if deadline > clock.now { try? await clock.sleep(until: deadline, tolerance: tolerance) }
             guard let self, !Task.isCancelled else { return }
             self.claudeSwapWatchRefreshTask = nil
             let reload = self.claudeSwapWatchNeedsReload
@@ -79,7 +83,9 @@ extension UsageStore {
             guard self.sessionIsActive, self.isEnabled(.claude) else { return }
             self.claudeSwapWatchLastRefresh = clock.now
             let previous = self.usagePoolClaudeAccounts
-            if reload { self.reloadUsagePoolClaudeCache(home: home, preserveOnEmpty: true) }
+            if reload {
+                await self.reloadUsagePoolClaudeCacheAsync(home: home, preserveOnEmpty: true)
+            }
             if mode { self.claudeSwapModeRevision &+= 1 }
             if checkGrant, self.usagePoolClaudeAccounts.contains(where: { account in
                 guard let prior = previous.first(where: { $0.id == account.id }) else { return true }
@@ -89,6 +95,28 @@ extension UsageStore {
                 self.startClaudeGrantRefresh(home: home, manual: false)
             }
         }
+    }
+
+    /// Reads claude-swap's cache and status-line JSON files off `@MainActor` before applying results.
+    private func reloadUsagePoolClaudeCacheAsync(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        preserveOnEmpty: Bool = false) async
+    {
+        guard self.isEnabled(.claude) else { return }
+        let feed = self.claudeSwapAccounts
+        let defaults = UserDefaults.standard
+        let history = defaults.dictionary(forKey: Self.claudeNoSeatHistoryKey) as? [String: Date] ?? [:]
+        let accounts = await Task.detached(priority: .utility) {
+            let now = Date()
+            let statusLine = home.appendingPathComponent(".claude/usage-by-account", isDirectory: true)
+            return UsagePoolClaudeCache.merging(
+                feed: feed, cache: Self.readUsagePoolClaudeCache(home: home, now: now), now: now,
+                noSeatHistory: history) { key in
+                try? Data(contentsOf: statusLine.appendingPathComponent(key + ".json"))
+            }
+        }.value
+        guard !Task.isCancelled, self.isEnabled(.claude) else { return }
+        self.applyReloadedUsagePoolClaudeAccounts(accounts, history: history, preserveOnEmpty: preserveOnEmpty)
     }
 
     func reloadUsagePoolClaudeCache(
@@ -104,6 +132,14 @@ extension UsageStore {
             noSeatHistory: history) { key in
             try? Data(contentsOf: statusLine.appendingPathComponent(key + ".json"))
         }
+        self.applyReloadedUsagePoolClaudeAccounts(accounts, history: history, preserveOnEmpty: preserveOnEmpty)
+    }
+
+    private func applyReloadedUsagePoolClaudeAccounts(
+        _ accounts: [UsagePoolForecast.Account],
+        history: [String: Date],
+        preserveOnEmpty: Bool)
+    {
         // A watcher can fire between writes to the switcher's state files.
         guard !preserveOnEmpty || !accounts.isEmpty else { return }
         if self.usagePoolClaudeAccounts != accounts {
@@ -122,7 +158,7 @@ extension UsageStore {
                 updated[key] = observedAt
             }
         }
-        if updated != history { defaults.set(updated, forKey: Self.claudeNoSeatHistoryKey) }
+        if updated != history { UserDefaults.standard.set(updated, forKey: Self.claudeNoSeatHistoryKey) }
     }
 
     private func startClaudeGrantRefresh(

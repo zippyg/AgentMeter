@@ -67,7 +67,7 @@ final class MainThreadHangWatchdog: @unchecked Sendable {
     }
 
     init(
-        pingInterval: TimeInterval = 0.025,
+        pingInterval: TimeInterval = 0.5,
         hangThreshold: TimeInterval = 0.15,
         sampleThreshold: TimeInterval = 2.0,
         sampleCooldown: TimeInterval = 300,

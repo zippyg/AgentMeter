@@ -409,4 +409,50 @@ extension LiveAgentCountTests {
         #expect(legacy.nextSeat == nil)
         #expect(legacy.lastSwitch == nil)
     }
+
+    @Test
+    func inProcessHostProcessScanIncludesCurrentProcessWithoutSubprocess() throws {
+        let currentPID = Int(ProcessInfo.processInfo.processIdentifier)
+        let processes = try #require(LiveAgentCount.readHostProcessesInProcess(t3PID: currentPID))
+        let current = try #require(processes.first { $0.pid == currentPID })
+        #expect(current.parent > 0)
+        #expect(!current.command.isEmpty)
+    }
+
+    @Test
+    func consolidatedClaudeSwapWatcherReportsChangedFileNames() async throws {
+        let base: URL = if let tmp = ProcessInfo.processInfo.environment["TMPDIR"], !tmp.isEmpty {
+            URL(fileURLWithPath: tmp, isDirectory: true)
+        } else {
+            FileManager.default.temporaryDirectory
+        }
+        let dir = base.appendingPathComponent("cswap-watch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try Data("{}".utf8).write(to: dir.appendingPathComponent("sequence.json"))
+        try Data("{}".utf8).write(to: dir.appendingPathComponent("umbrella-mode.json"))
+
+        final class Collector: @unchecked Sendable {
+            private let lock = NSLock()
+            var events: [Set<String>] = []
+            func append(_ files: Set<String>) { self.lock.withLock { self.events.append(files) } }
+            func snapshot() -> [Set<String>] { self.lock.withLock { self.events } }
+        }
+        let collector = Collector()
+        let watcher = ClaudeSwapStateWatcher(
+            directory: dir,
+            relatedFiles: ["umbrella.json", "umbrella-state.json", "umbrella-mode.json"],
+            onChangedFiles: { collector.append($0) })
+        defer { withExtendedLifetime(watcher) {} }
+
+        try await Task.sleep(for: .milliseconds(100))
+        try Data(#"{"mode":"work"}"#.utf8).write(to: dir.appendingPathComponent("umbrella-mode.json"))
+
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline, collector.snapshot().isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(collector.snapshot().contains { $0.contains("umbrella-mode.json") && !$0.contains("sequence.json") })
+    }
 }

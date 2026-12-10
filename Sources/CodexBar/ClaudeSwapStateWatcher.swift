@@ -6,12 +6,16 @@ import Foundation
 /// catch in-place writes. Events are coalesced, file sources are re-opened after a replace, and
 /// a missing or replaced folder is re-attached: at once when possible, otherwise on a slow retry.
 final class ClaudeSwapStateWatcher: @unchecked Sendable {
+    private static let sharedQueue = DispatchQueue(
+        label: "com.zain.agentmeter.claude-swap-watch",
+        qos: .utility)
+
     private let directory: URL
     private let retryInterval: TimeInterval
     private let filename: String?
     private let relatedFiles: [String]
-    private let queue = DispatchQueue(label: "com.zain.agentmeter.claude-swap-watch")
-    private let onChange: @Sendable () -> Void
+    private let queue: DispatchQueue
+    private let onChangedFiles: @Sendable (Set<String>) -> Void
     private var directorySource: DispatchSourceFileSystemObject?
     private var fileSources: [DispatchSourceFileSystemObject] = []
     private var pending: DispatchWorkItem?
@@ -28,15 +32,28 @@ final class ClaudeSwapStateWatcher: @unchecked Sendable {
         let nanoseconds: Int
     }
 
-    init(
+    convenience init(
         directory: URL, filename: String? = "sequence.json", relatedFiles: [String] = [], retryInterval: TimeInterval = 5,
         onChange: @escaping @Sendable () -> Void)
+    {
+        self.init(
+            directory: directory,
+            filename: filename,
+            relatedFiles: relatedFiles,
+            retryInterval: retryInterval,
+            onChangedFiles: { _ in onChange() })
+    }
+
+    init(
+        directory: URL, filename: String? = "sequence.json", relatedFiles: [String] = [], retryInterval: TimeInterval = 5,
+        onChangedFiles: @escaping @Sendable (Set<String>) -> Void)
     {
         self.directory = directory
         self.filename = filename
         self.relatedFiles = relatedFiles
         self.retryInterval = retryInterval
-        self.onChange = onChange
+        self.queue = Self.sharedQueue
+        self.onChangedFiles = onChangedFiles
         self.queue.async { [self] in self.attach(notify: false) }
     }
 
@@ -151,7 +168,14 @@ final class ClaudeSwapStateWatcher: @unchecked Sendable {
             // Check stamps once per burst. Rebind only when a tracked descriptor changed, not for
             // every write in the directory or every in-place update of the same file.
             let current = self.fileStamps()
-            let changed = current != self.stamps
+            var changedNames: Set<String> = []
+            for (name, stamp) in current where self.stamps[name] != stamp {
+                changedNames.insert(name)
+            }
+            for name in self.stamps.keys where current[name] == nil {
+                changedNames.insert(name)
+            }
+            let changed = !changedNames.isEmpty
             if current.count != self.stamps.count ||
                 current.contains(where: { self.stamps[$0.key]?.inode != $0.value.inode })
             {
@@ -160,7 +184,7 @@ final class ClaudeSwapStateWatcher: @unchecked Sendable {
             self.stamps = current
             let notify = changed || self.notifyAfterAttach
             self.notifyAfterAttach = false
-            if notify { self.onChange() }
+            if notify { self.onChangedFiles(changedNames) }
         }
         self.pending = work
         self.queue.asyncAfter(deadline: .now() + Self.debounce, execute: work)

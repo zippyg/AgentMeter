@@ -173,21 +173,6 @@ struct LiveAgentCount: Equatable, Sendable {
     }
 
     private static func readHost() -> Self? {
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-U", NSUserName(), "-ww", "-o", "pid=,ppid=,args="]
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0, let processes = String(bytes: data, encoding: .utf8) else { return nil }
-
         let home = FileManager.default.homeDirectoryForCurrentUser
         let t3Data = home.appendingPathComponent(".t3/userdata", isDirectory: true)
         struct Runtime: Decodable {
@@ -196,12 +181,127 @@ struct LiveAgentCount: Equatable, Sendable {
         let runtime = try? JSONDecoder().decode(
             Runtime.self,
             from: Data(contentsOf: t3Data.appendingPathComponent("server-runtime.json")))
+        guard let hostProcesses = self.readHostProcessesInProcess(t3PID: runtime?.pid) else { return nil }
         return self.read(
-            processes: processes,
+            hostProcesses: hostProcesses,
             t3PID: runtime?.pid,
             database: t3Data.appendingPathComponent("statev2.sqlite"),
             claudeSessions: home.appendingPathComponent(".claude/sessions"),
             executablePath: self.executablePath)
+    }
+
+    /// Reads the current user's process table directly via Darwin `sysctl(KERN_PROC_UID)` and
+    /// `sysctl(KERN_PROCARGS2)`, avoiding spawning `/bin/ps` subprocesses.
+    /// Processes whose `p_comm` cannot match any agent, wrapper, or T3/Codex runtime skip
+    /// `KERN_PROCARGS2` while keeping their `pid`/`parent` link for ancestry traversal.
+    static func readHostProcessesInProcess(t3PID: Int? = nil) -> [(pid: Int, parent: Int, command: String)]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(getuid())]
+        var byteSize: size_t = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &byteSize, nil, 0) == 0, byteSize > 0 else {
+            return nil
+        }
+
+        let stride = MemoryLayout<kinfo_proc>.stride
+        let capacity = (byteSize / stride) + 32
+        var rawBuffer = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
+        var actualSize = capacity * stride
+        guard rawBuffer.withUnsafeMutableBytes({ ptr in
+            sysctl(&mib, UInt32(mib.count), ptr.baseAddress, &actualSize, nil, 0)
+        }) == 0 else {
+            return nil
+        }
+
+        let procCount = actualSize / stride
+        var argMax: Int32 = 0
+        var argMaxSize = MemoryLayout<Int32>.size
+        var argMaxMib: [Int32] = [CTL_KERN, KERN_ARGMAX]
+        let maxArgBytes: Int = if sysctl(&argMaxMib, 2, &argMax, &argMaxSize, nil, 0) == 0, argMax > 0 {
+            min(Int(argMax), 256 * 1024)
+        } else {
+            64 * 1024
+        }
+        var argsBuffer = [UInt8](repeating: 0, count: maxArgBytes)
+
+        var result: [(pid: Int, parent: Int, command: String)] = []
+        result.reserveCapacity(procCount)
+        for index in 0..<procCount {
+            let proc = rawBuffer[index]
+            let pid = proc.kp_proc.p_pid
+            guard pid > 0 else { continue }
+            let parent = Int(proc.kp_eproc.e_ppid)
+            let comm = self.processCommName(proc.kp_proc)
+            let needsFullArgs = (t3PID == Int(pid)) || self.shouldInspectProcessArgs(comm: comm)
+            let command: String = if needsFullArgs {
+                self.commandLine(pid: pid, buffer: &argsBuffer) ?? comm
+            } else {
+                comm
+            }
+            guard !command.isEmpty else { continue }
+            result.append((pid: Int(pid), parent: parent, command: command))
+        }
+        return result
+    }
+
+    private static func shouldInspectProcessArgs(comm: String) -> Bool {
+        // Darwin `p_comm` is truncated at 15 chars (`MAXCOMLEN - 1`); inspect any potentially truncated name.
+        guard comm.utf8.count < 15, !comm.isEmpty else { return true }
+        // Claude versioned binaries are named like "2.1.45".
+        if let first = comm.utf8.first, first >= 0x30, first <= 0x39 { return true }
+        let lower = comm.lowercased()
+        switch lower {
+        case "claude", "codex", "gemini", "node", "bash", "zsh", "sh", "env", "gx", "cx", "lane-pool",
+             "electron", "t3 code", "t3code":
+            return true
+        default:
+            return lower.hasPrefix("python") || lower.hasPrefix("codex")
+                || lower.hasPrefix("claude") || lower.hasPrefix("gemini")
+                || lower.hasPrefix("t3")
+        }
+    }
+
+    private static func commandLine(pid: pid_t, buffer: inout [UInt8]) -> String? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = buffer.count
+        let status = buffer.withUnsafeMutableBytes { ptr in
+            sysctl(&mib, 3, ptr.baseAddress, &size, nil, 0)
+        }
+        guard status == 0, size >= MemoryLayout<Int32>.size else { return nil }
+
+        let argc: Int32 = buffer.withUnsafeBytes { ptr in
+            ptr.loadUnaligned(as: Int32.self)
+        }
+        guard argc > 0, argc <= 4096 else { return nil }
+
+        var cursor = MemoryLayout<Int32>.size
+        // Skip exec_path (NUL-terminated) and trailing NUL alignment padding.
+        while cursor < size, buffer[cursor] != 0 { cursor += 1 }
+        while cursor < size, buffer[cursor] == 0 { cursor += 1 }
+        guard cursor < size else { return nil }
+
+        var parts: [String] = []
+        parts.reserveCapacity(Int(argc))
+        var remaining = Int(argc)
+        while remaining > 0, cursor < size {
+            let argStart = cursor
+            while cursor < size, buffer[cursor] != 0 { cursor += 1 }
+            let slice = buffer[argStart..<cursor]
+            if let arg = String(bytes: slice, encoding: .utf8) {
+                parts.append(arg)
+            } else {
+                parts.append(String(decoding: slice, as: UTF8.self))
+            }
+            remaining -= 1
+            cursor += 1 // skip NUL terminator
+        }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: " ")
+    }
+
+    private static func processCommName(_ proc: extern_proc) -> String {
+        withUnsafeBytes(of: proc.p_comm) { raw in
+            let bytes = raw.prefix { $0 != 0 }
+            return String(decoding: bytes, as: UTF8.self)
+        }
     }
 
     static func read(
@@ -211,11 +311,27 @@ struct LiveAgentCount: Equatable, Sendable {
         claudeSessions: URL? = nil,
         executablePath: (Int) -> String?) -> Self
     {
-        let hostProcesses = processes.split(whereSeparator: \.isNewline).compactMap { line -> HostProcess? in
+        let parsed = processes.split(whereSeparator: \.isNewline).compactMap { line -> (pid: Int, parent: Int, command: String)? in
             let fields = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
             guard fields.count == 3, let pid = Int(fields[0]), let parent = Int(fields[1]) else { return nil }
-            return HostProcess(pid: pid, parent: parent, command: String(fields[2]))
+            return (pid: pid, parent: parent, command: String(fields[2]))
         }
+        return self.read(
+            hostProcesses: parsed,
+            t3PID: t3PID,
+            database: database,
+            claudeSessions: claudeSessions,
+            executablePath: executablePath)
+    }
+
+    private static func read(
+        hostProcesses rawProcesses: [(pid: Int, parent: Int, command: String)],
+        t3PID: Int?,
+        database: URL,
+        claudeSessions: URL? = nil,
+        executablePath: (Int) -> String?) -> Self
+    {
+        let hostProcesses = rawProcesses.map { HostProcess(pid: $0.pid, parent: $0.parent, command: $0.command) }
         let byPID = Dictionary(hostProcesses.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         let verifiedServer = t3PID.flatMap { pid -> Int? in
             guard let command = byPID[pid]?.command,
