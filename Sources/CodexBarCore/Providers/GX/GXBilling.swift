@@ -1,6 +1,6 @@
 import Foundation
 
-public struct GXBilling: Sendable {
+public struct GXBilling: Sendable, Equatable {
     public let creditTotalUSD: Double
     public let creditRemainingUSD: Double
     public let creditExpires: Date
@@ -13,33 +13,36 @@ public struct GXBilling: Sendable {
         100 * ((self.creditTotalUSD - self.creditRemainingUSD) / self.creditTotalUSD)
     }
 
+    private static let cache = StatCachedFile<Self>()
+
     public static func load(environment: [String: String] = ProcessInfo.processInfo.environment) -> Self? {
         let url = environment["GX_BILLING_PATH"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
             ?? GXSpendLedger.ledgerURL(environment: environment).deletingLastPathComponent()
             .appendingPathComponent("gx-billing.json")
-        guard let data = try? Data(contentsOf: url),
-              let record = try? JSONDecoder().decode(Record.self, from: data),
-              record.creditTotalUSD.isFinite, record.creditTotalUSD > 0,
-              record.creditRemainingUSD.isFinite, record.creditRemainingUSD >= 0,
-              let asOf = GXSpendLedger.parseTimestamp(record.asOf)
-        else { return nil }
+        return self.cache.load(url: url) { data in
+            guard let record = try? JSONDecoder().decode(Record.self, from: data),
+                  record.creditTotalUSD.isFinite, record.creditTotalUSD > 0,
+                  record.creditRemainingUSD.isFinite, record.creditRemainingUSD >= 0,
+                  let asOf = GXSpendLedger.parseTimestamp(record.asOf)
+            else { return nil }
 
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd"
-        guard let expires = formatter.date(from: record.creditExpires),
-              formatter.string(from: expires) == record.creditExpires
-        else { return nil }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "yyyy-MM-dd"
+            guard let expires = formatter.date(from: record.creditExpires),
+                  formatter.string(from: expires) == record.creditExpires
+            else { return nil }
 
-        return Self(
-            creditTotalUSD: record.creditTotalUSD,
-            creditRemainingUSD: min(record.creditRemainingUSD, record.creditTotalUSD),
-            creditExpires: expires,
-            monthCostUSD: record.monthCostUSD,
-            monthCreditsUSD: record.monthCreditsUSD,
-            asOf: asOf,
-            source: record.source)
+            return Self(
+                creditTotalUSD: record.creditTotalUSD,
+                creditRemainingUSD: min(record.creditRemainingUSD, record.creditTotalUSD),
+                creditExpires: expires,
+                monthCostUSD: record.monthCostUSD,
+                monthCreditsUSD: record.monthCreditsUSD,
+                asOf: asOf,
+                source: record.source)
+        }
     }
 
     private struct Record: Decodable {

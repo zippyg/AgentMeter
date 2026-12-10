@@ -37,13 +37,17 @@ public struct CodexOverflowConfiguration: Decodable, Sendable {
         environment["CODEX_OVERFLOW_CONFIG"].map { URL(fileURLWithPath: $0) } ?? Self.defaultURL
     }
 
+    private static let cache = StatCachedFile<Self>()
+
     public static func load(
         from url: URL? = nil, environment: [String: String] = ProcessInfo.processInfo.environment) -> Self?
     {
-        guard let data = try? Data(contentsOf: url ?? Self.configurationURL(environment: environment)),
-              let config = try? JSONDecoder().decode(Self.self, from: data),
-              !config.home.isEmpty else { return nil }
-        return config
+        let resolvedURL = url ?? Self.configurationURL(environment: environment)
+        return self.cache.load(url: resolvedURL) { data in
+            guard let config = try? JSONDecoder().decode(Self.self, from: data),
+                  !config.home.isEmpty else { return nil }
+            return config
+        }
     }
 
     public var homeURL: URL {
@@ -52,13 +56,27 @@ public struct CodexOverflowConfiguration: Decodable, Sendable {
 
     public func allowsOverflow(now: Date, calendar: Calendar = .current) -> Bool {
         guard self.enabled != false, let until else { return false }
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.isLenient = false
-        guard let end = formatter.date(from: until), formatter.string(from: end) == until else { return false }
+        let bytes = Array(until.utf8)
+        guard bytes.count == 10, bytes[4] == 0x2D, bytes[7] == 0x2D else { return false }
+        func digit(_ b: UInt8) -> Int? { (b >= 0x30 && b <= 0x39) ? Int(b - 0x30) : nil }
+        guard let y0 = digit(bytes[0]), let y1 = digit(bytes[1]), let y2 = digit(bytes[2]), let y3 = digit(bytes[3]),
+              let m0 = digit(bytes[5]), let m1 = digit(bytes[6]),
+              let d0 = digit(bytes[8]), let d1 = digit(bytes[9])
+        else { return false }
+        let year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+        let month = m0 * 10 + m1
+        let day = d0 * 10 + d1
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        var comps = DateComponents()
+        comps.calendar = gregorian
+        comps.timeZone = calendar.timeZone
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        guard let end = gregorian.date(from: comps) else { return false }
+        let check = gregorian.dateComponents([.year, .month, .day], from: end)
+        guard check.year == year, check.month == month, check.day == day else { return false }
         return calendar.startOfDay(for: now) <= end
     }
 }

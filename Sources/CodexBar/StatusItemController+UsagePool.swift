@@ -49,6 +49,7 @@ extension StatusItemController {
         panel.onClose = { [weak self, weak panel] dismissingClick in
             guard let self, let panel, self.usagePoolPanel === panel else { return }
             self.usagePoolPanel = nil
+            self.usagePoolPresentation.releasePanelDetails()
             self.updateTokenCostVisibility()
             self.store.setClaudeSwapPopoverVisible(false)
             self.usagePoolDismissingClick = dismissingClick
