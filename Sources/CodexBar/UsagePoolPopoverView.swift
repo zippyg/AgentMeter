@@ -180,7 +180,8 @@ struct UsagePoolPopoverView: View {
                               refreshText: self.state.claudeManualRefreshReadings[$0.id]?
                                   .text(for: $0.measuredAt, now: self.model.now))
         }
-        ForEach(Self.loginSections(cards, showsSeatRoles: showsSeatRoles), id: \.first?.row.id) {
+        // Keyed by state, so a section keeps its identity when a card moves into or out of it.
+        ForEach(Self.loginSections(cards, showsSeatRoles: showsSeatRoles), id: \.first?.group) {
             self.loginSection($0)
         }
     }
