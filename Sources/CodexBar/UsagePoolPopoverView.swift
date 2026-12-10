@@ -326,10 +326,15 @@ struct UsagePoolPopoverView: View {
             self.empty(isClaude ? "Claude" : "Codex").poolCard()
         } else {
             let fleet = isClaude ? self.state.claudeFleet : self.state.codexFleet
+            // A pace gauge only weighs several accounts against each other. With one account its weekly
+            // bar already says the same (Zain, 10 Dec 2026). The Overview gauge still counts every provider.
+            let pooled = accounts.count > 1
             VStack(alignment: .leading, spacing: 8) {
-                self.brand(provider, showsPlan: false, showsPace: true)
+                self.brand(provider, showsPlan: false, showsPace: pooled)
                 UsagePoolFleetStrip(fleet: fleet, now: self.model.now, showsNextTopUp: true) {
-                    self.providerPaceGauge(provider, showsLogins: false)
+                    if pooled {
+                        self.providerPaceGauge(provider, showsLogins: false)
+                    }
                 }
             }.poolCard()
         }
