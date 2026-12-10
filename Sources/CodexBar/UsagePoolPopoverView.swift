@@ -135,6 +135,7 @@ struct UsagePoolPopoverView: View {
         }
         self.overviewCard(.claude)
         self.overviewCard(.codex)
+        if let usage = self.state.agyUsage { self.geminiQuotaCard(usage) }
     }
 
     @ViewBuilder private var claude: some View {
@@ -434,6 +435,50 @@ struct UsagePoolPopoverView: View {
         return "\(UsagePoolViewModel.dateText(date, now: reference)) · \(self.countdown(to: date))"
     }
 
+    private func geminiQuotaCard(_ usage: AgyUsage) -> some View {
+        let isStale = usage.isStale(at: self.model.now)
+        let tint = isStale ? .gray : UsageMenuCardView.Model.progressColor(for: .gx)
+        return VStack(alignment: .leading, spacing: 9) {
+            self.brand(.gx, tint: tint)
+                .frame(minHeight: 22)
+            if let windows = usage.windows {
+                self.geminiQuotaMeter("5-hour", window: windows.fiveHour, tint: tint, isStale: isStale)
+                self.geminiQuotaMeter("Weekly", window: windows.weekly, tint: tint, isStale: isStale)
+            } else {
+                Text(usage.state == .notSignedIn ? "agy: sign in" : "Gemini usage unavailable")
+                    .font(.system(size: 12)).foregroundStyle(self.secondaryText)
+            }
+            if let readAt = usage.readAt {
+                let age = UsagePoolFleet.age(min(readAt, self.model.now), now: self.model.now)
+                Text(isStale ? "Read \(age) ago · Stale" : "Read \(age) ago")
+                    .font(.system(size: 11)).foregroundStyle(self.secondaryText)
+            }
+        }
+        .foregroundStyle(isStale ? .secondary : .primary)
+        .poolCard()
+    }
+
+    private static let londonCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/London")!
+        return calendar
+    }()
+
+    private func geminiQuotaMeter(_ title: String, window: AgyUsage.Window, tint: Color, isStale: Bool) -> some View {
+        let barTint: Color = if isStale {
+            tint
+        } else if window.used >= 0.95 {
+            .red
+        } else if window.used >= 0.8 {
+            .orange
+        } else {
+            tint
+        }
+        let reset = UsagePoolViewModel.dateText(window.resetsAt, now: self.model.now, calendar: Self.londonCalendar)
+        return self.geminiMeter(title, percent: window.used * 100, tint: barTint, amount: "Resets \(reset)")
+            .accessibilityElement(children: .combine)
+    }
+
     @ViewBuilder private var codex: some View {
         self.fleetHeader(.codex)
         ForEach(self.model.codexSections) { section in
@@ -671,13 +716,13 @@ struct UsagePoolPopoverView: View {
     }
 
     private func brand(
-        _ provider: UsageProvider, showsPlan: Bool = false, showsPace: Bool = false) -> some View
+        _ provider: UsageProvider, showsPlan: Bool = false, showsPace: Bool = false, tint: Color? = nil) -> some View
     {
         HStack(spacing: 7) {
             if let image = ProviderBrandIcon.image(for: provider) {
                 Image(nsImage: image).renderingMode(.template).resizable().scaledToFit()
                     .frame(width: 18, height: 18)
-                    .foregroundStyle(UsageMenuCardView.Model.progressColor(for: provider)).accessibilityHidden(true)
+                    .foregroundStyle(tint ?? UsageMenuCardView.Model.progressColor(for: provider)).accessibilityHidden(true)
             }
             Text(provider == .gx ? "Gemini" : provider == .claude ? "Claude" : "Codex")
                 .font(.system(size: 16, weight: .semibold))

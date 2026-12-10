@@ -1,0 +1,91 @@
+import CodexBarCore
+import Foundation
+import Testing
+
+struct AgyUsageTests {
+    private static let readAt = "2026-12-10T12:05:00+00:00"
+    private static let fiveHour = #"{"used":0.42,"resets_at":"2026-12-10T17:00:00+00:00"}"#
+    private static let weekly = #"{"used":0.18,"resets_at":"2026-12-17T12:00:00.123456+00:00"}"#
+    private static let windows = """
+    "windows":{"five_hour":\(fiveHour),"weekly":\(weekly)}
+    """
+    private static let fixture = """
+    {"read_at":"\(readAt)","state":"ok",\(windows)}
+    """
+
+    @Test func decodesBothQuotaWindows() throws {
+        let usage = Self.decode(Self.fixture)
+        let windows = try #require(usage.windows)
+        let clock = ISO8601DateFormatter()
+        let weeklyReset = try #require(clock.date(from: "2026-12-17T12:00:00Z"))
+        #expect(usage.state == .ok)
+        #expect(usage.readAt == clock.date(from: "2026-12-10T12:05:00Z"))
+        #expect(windows.fiveHour.used == 0.42)
+        #expect(windows.fiveHour.resetsAt == clock.date(from: "2026-12-10T17:00:00Z"))
+        #expect(windows.weekly.used == 0.18)
+        #expect(abs(windows.weekly.resetsAt.timeIntervalSince(weeklyReset) - 0.123456) < 0.000001)
+    }
+
+    @Test(arguments: [AgyUsage.State.notSignedIn, .unparsed, .failed])
+    func decodesStatesWithoutWindows(_ state: AgyUsage.State) {
+        let usage = Self.decode("""
+        {"read_at":"\(Self.readAt)","state":"\(state.rawValue)"}
+        """)
+        #expect(usage.state == state)
+        #expect(usage.readAt != nil)
+        #expect(usage.windows == nil)
+    }
+
+    @Test(arguments: [
+        #"{"state":"ok"}"#,
+        #"{"read_at":"2026-12-10T12:05:00+00:00","state":"ok"}"#,
+        "{\"state\":\"ok\",\(AgyUsageTests.windows)}",
+        AgyUsageTests.fixture.replacingOccurrences(of: #","weekly":\#(AgyUsageTests.weekly)"#, with: ""),
+        AgyUsageTests.fixture.replacingOccurrences(of: #""used":0.42,"#, with: ""),
+        AgyUsageTests.fixture.replacingOccurrences(of: #","resets_at":"2026-12-10T17:00:00+00:00""#, with: ""),
+        AgyUsageTests.fixture.replacingOccurrences(of: #""state":"ok","#, with: ""),
+        AgyUsageTests.fixture.replacingOccurrences(of: "0.42", with: "1.01"),
+        "{",
+    ])
+    func incompleteOrInvalidReadingIsUnavailable(_ json: String) {
+        let usage = Self.decode(json)
+        #expect(usage.state == .failed)
+        #expect(usage.windows == nil)
+    }
+
+    @Test func readingBecomesStaleAfterThirtyMinutes() throws {
+        let usage = Self.decode(Self.fixture)
+        let readAt = try #require(usage.readAt)
+        #expect(!usage.isStale(at: readAt.addingTimeInterval(1800)))
+        #expect(usage.isStale(at: readAt.addingTimeInterval(1801)))
+    }
+
+    @Test func cacheReusesUnchangedMtimeAndClearsOnRemoval() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("agy-usage.json")
+        let modifiedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        var cache = AgyUsage.Cache()
+        #expect(cache.load(from: url) == nil)
+        try Self.write(Self.fixture, to: url, modifiedAt: modifiedAt)
+        #expect(cache.load(from: url)?.state == .ok)
+        try Self.write("{", to: url, modifiedAt: modifiedAt)
+        #expect(cache.load(from: url)?.state == .ok)
+        try Self.write("{", to: url, modifiedAt: modifiedAt.addingTimeInterval(1))
+        #expect(cache.load(from: url)?.state == .failed)
+        try FileManager.default.removeItem(at: url)
+        #expect(cache.load(from: url) == nil)
+        try Self.write(Self.fixture, to: url, modifiedAt: modifiedAt.addingTimeInterval(1))
+        #expect(cache.load(from: url)?.state == .ok)
+    }
+
+    private static func decode(_ json: String) -> AgyUsage {
+        AgyUsage.decode(Data(json.utf8))
+    }
+
+    private static func write(_ json: String, to url: URL, modifiedAt: Date) throws {
+        try Data(json.utf8).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: modifiedAt], ofItemAtPath: url.path)
+    }
+}
