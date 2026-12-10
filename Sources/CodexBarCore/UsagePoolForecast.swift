@@ -224,10 +224,12 @@ public enum UsagePoolForecast {
         }.sorted { ($0.expires ?? .distantFuture) < ($1.expires ?? .distantFuture) } : []
         var initial = State(accounts: accounts, scenarios: resolved, now: now, credits: available)
         if provider == .codex { initial.active = 0 }
+        let personalIndex = accounts.firstIndex(where: \.isPersonal)
         var own = initial
         while own.time < end {
             own = Search(
-                accounts: accounts, pace: pace, end: min(own.time.addingTimeInterval(week), end),
+                accounts: accounts, personalIndex: personalIndex, pace: pace,
+                end: min(own.time.addingTimeInterval(week), end),
                 kappa: actionCost, provider: provider, manual: false).solve(own)
         }
         // Optimize each seven-day event horizon, then continue from its terminal state.
@@ -236,7 +238,7 @@ public enum UsagePoolForecast {
         while selected.time < end {
             let stop = min(selected.time.addingTimeInterval(week), end)
             selected = Search(
-                accounts: accounts, pace: pace, end: stop, kappa: actionCost,
+                accounts: accounts, personalIndex: personalIndex, pace: pace, end: stop, kappa: actionCost,
                 provider: provider, manual: true).solve(selected)
             if stop == horizon { horizonState = selected }
         }
@@ -289,6 +291,7 @@ public enum UsagePoolForecast {
         var events: [Event] = []
         var redemptions: [Redemption] = []
         var waste: [Double]
+        var totalWaste: Double = 0
         var loss: Double = 0
         var actions: Int = 0
         var runway: Date?
@@ -318,38 +321,57 @@ public enum UsagePoolForecast {
             }
             self.active = accounts.firstIndex { $0.isActive && !$0.isPersonal }
             self.credits = self.alive.contains(true) ? credits : []
-            self.waste = accounts.map { _ in 0 }
+            self.waste = Array(repeating: 0, count: accounts.count)
             self.creditMeasuredAt = now
             self.creditMeasuredBalance = self.balances.first ?? 0
         }
 
+        @inline(__always)
         func available(_ index: Int) -> Double {
             self.alive[index] && self.sessionEnds[index] == nil ? self.balances[index] : 0
         }
 
-        func automaticSource(accounts: [Account]) -> Int? {
-            let personal = accounts.indices.first { accounts[$0].isPersonal && self.available($0) > epsilon }
-            if self.personalSelected, let personal { return personal }
+        @inline(__always)
+        func automaticSource(personalIndex: Int?) -> Int? {
+            let personalAvailable: Int? = if let p = personalIndex, self.available(p) > epsilon { p } else { nil }
+            if self.personalSelected, let personalAvailable { return personalAvailable }
             if let active = self.active, self.available(active) > epsilon { return active }
-            return personal
+            return personalAvailable
         }
 
-        func score(kappa: Double) -> Double { self.waste.reduce(0, +) + Double(self.actions) * kappa }
+        @inline(__always)
+        func score(kappa: Double) -> Double { self.totalWaste + Double(self.actions) * kappa }
     }
 
-    private static func candidates(_ state: State, accounts: [Account], pace: Pace, manual: Bool) -> [Int] {
+    @_optimize(speed)
+    private static func candidates(
+        _ state: State, accountCount: Int, personalIndex: Int?, pace: Pace, manual: Bool) -> [Int]
+    {
+        let automatic = state.automaticSource(personalIndex: personalIndex)
+        if !manual {
+            guard let automatic else { return [] }
+            return [automatic]
+        }
+        var indices: [Int] = []
+        indices.reserveCapacity(accountCount)
+        for i in 0..<accountCount where state.available(i) > epsilon {
+            indices.append(i)
+        }
+        guard indices.count > 1 else { return indices }
         let rate = pace.rate(at: state.time)
-        let automatic = state.automaticSource(accounts: accounts)
-        return accounts.indices.filter {
-            state.available($0) > epsilon && (manual || $0 == automatic)
-        }.sorted { left, right in
-            if left == right { return false }
-            // Avoid a switch while automatic capacity remains unless capacity would be discarded.
-            func risk(_ i: Int) -> Double {
-                guard let topUp = state.topUps[i] else { return 0 }
-                return max(0, state.balances[i] - rate * topUp.timeIntervalSince(state.time) / 3600)
+        let nowEpoch = state.time.timeIntervalSinceReferenceDate
+        indices.sort { left, right in
+            let leftRisk: Double = if let topUp = state.topUps[left] {
+                max(0, state.balances[left] - rate * (topUp.timeIntervalSinceReferenceDate - nowEpoch) / 3600)
+            } else {
+                0
             }
-            if abs(risk(left) - risk(right)) > epsilon { return risk(left) > risk(right) }
+            let rightRisk: Double = if let topUp = state.topUps[right] {
+                max(0, state.balances[right] - rate * (topUp.timeIntervalSinceReferenceDate - nowEpoch) / 3600)
+            } else {
+                0
+            }
+            if abs(leftRisk - rightRisk) > epsilon { return leftRisk > rightRisk }
             let autoLeft = left == automatic
             let autoRight = right == automatic
             if autoLeft != autoRight { return autoLeft }
@@ -359,13 +381,16 @@ public enum UsagePoolForecast {
             let rightTopUp = state.topUps[right] ?? .distantFuture
             return leftTopUp == rightTopUp ? left < right : leftTopUp < rightTopUp
         }
+        return indices
     }
 
+    @_optimize(speed)
     private static func advance(
-        _ input: State, source: Int?, accounts: [Account], pace: Pace, end: Date, manual: Bool) -> State
+        _ input: State, source: Int?, accounts: [Account], personalIndex: Int?, pace: Pace, end: Date, manual: Bool) -> State
     {
         var state = input
-        if let source, source != state.automaticSource(accounts: accounts) {
+        let automatic = state.automaticSource(personalIndex: personalIndex)
+        if let source, source != automatic {
             state.personalSelected = accounts[source].isPersonal
             if !accounts[source].isPersonal { state.active = source }
             state.actions += 1
@@ -375,25 +400,37 @@ public enum UsagePoolForecast {
         }
         let rate = pace.rate(at: state.time)
         var next = min(end, pace.nextChange(after: state.time))
-        for date in state.topUps.compactMap({ $0 }) + state.sessionEnds.compactMap({ $0 }) where date > state.time {
-            next = min(next, date)
+        let count = accounts.count
+        for i in 0..<count {
+            if let date = state.topUps[i], date > state.time, date < next {
+                next = date
+            }
+            if let date = state.sessionEnds[i], date > state.time, date < next {
+                next = date
+            }
         }
         if let source, rate > 0 {
-            next = min(next, state.time.addingTimeInterval(state.available(source) / rate * 3600))
+            let emptyAt = state.time.addingTimeInterval(state.available(source) / rate * 3600)
+            if emptyAt < next { next = emptyAt }
         }
-        for i in candidates(state, accounts: accounts, pace: pace, manual: manual) {
+        let postAutomatic = state.automaticSource(personalIndex: personalIndex)
+        for i in 0..<count {
+            let avail = state.available(i)
+            guard avail > epsilon, (manual || i == postAutomatic) else { continue }
             if let topUp = state.topUps[i], topUp <= end,
-               let deadline = pace.latestStart(consuming: state.available(i), before: topUp, after: state.time),
-               deadline.timeIntervalSince(state.time) > 0.001
+               let deadline = pace.latestStart(consuming: avail, before: topUp, after: state.time),
+               deadline.timeIntervalSince(state.time) > 0.001,
+               deadline < next
             {
-                next = min(next, deadline)
+                next = deadline
             }
         }
         if manual {
             for credit in state.credits {
                 if let expiry = credit.expires, expiry > state.time {
                     let deadline = max(state.time, expiry.addingTimeInterval(-300))
-                    next = min(next, deadline > state.time ? deadline : expiry)
+                    let candidate = deadline > state.time ? deadline : expiry
+                    if candidate < next { next = candidate }
                 }
             }
         }
@@ -406,14 +443,15 @@ public enum UsagePoolForecast {
         }
         state.time = next
         // Natural top-ups happen before a redemption at exactly the same instant.
-        for i in accounts.indices {
-            if state.sessionEnds[i].map({ $0 <= next }) == true {
+        for i in 0..<count {
+            if let sessionEnd = state.sessionEnds[i], sessionEnd <= next {
                 state.sessionEnds[i] = nil
             }
             if let topUp = state.topUps[i], topUp <= next {
                 if state.alive[i] {
                     let unused = state.balances[i]
                     state.waste[i] += unused
+                    state.totalWaste += unused
                     state.events.append(Event(
                         kind: .topUp, at: next, accountID: accounts[i].id,
                         displayName: accounts[i].displayName, creditID: nil,
@@ -423,8 +461,12 @@ public enum UsagePoolForecast {
                 state.topUps[i] = topUp.addingTimeInterval(week)
             }
         }
-        if state.personalSelected, !accounts.indices.contains(where: { accounts[$0].isPersonal && state.available($0) > epsilon }) {
-            state.personalSelected = false
+        if state.personalSelected {
+            if let p = personalIndex, state.available(p) > epsilon {
+                // still available
+            } else {
+                state.personalSelected = false
+            }
         }
         return state
     }
@@ -435,6 +477,7 @@ public enum UsagePoolForecast {
         while let credit = state.credits.first {
             if let expiry = credit.expires, expiry <= state.time {
                 state.waste[0] += accounts[0].capacity
+                state.totalWaste += accounts[0].capacity
                 state.events.append(Event(
                     kind: .creditExpiry, at: expiry, accountID: accounts[0].id,
                     displayName: accounts[0].displayName, creditID: credit.id, unusedPercent: 100))
@@ -465,6 +508,7 @@ public enum UsagePoolForecast {
                 displayName: accounts[0].displayName, creditID: credit.id,
                 unusedPercent: state.balances[0] / accounts[0].capacity * 100))
             state.waste[0] += state.balances[0]
+            state.totalWaste += state.balances[0]
             state.balances[0] = accounts[0].capacity
             state.topUps[0] = state.time.addingTimeInterval(week)
             state.actions += 1
@@ -475,31 +519,45 @@ public enum UsagePoolForecast {
         return state
     }
 
+    @_optimize(speed)
     private static func continuePlan(
-        _ input: State, accounts: [Account], pace: Pace, end: Date, manual: Bool) -> State
+        _ input: State, accounts: [Account], personalIndex: Int?, pace: Pace, end: Date, manual: Bool) -> State
     {
         var state = input
         while state.time < end {
             if manual { state = self.redeemIfDue(state, accounts: accounts, pace: pace) }
-            let source = self.candidates(state, accounts: accounts, pace: pace, manual: manual).first
-            state = self.advance(state, source: source, accounts: accounts, pace: pace, end: end, manual: manual)
+            let source = self.candidates(
+                state, accountCount: accounts.count, personalIndex: personalIndex, pace: pace, manual: manual).first
+            state = self.advance(
+                state, source: source, accounts: accounts, personalIndex: personalIndex, pace: pace, end: end, manual: manual)
         }
         return state
     }
 
     private struct Search {
         let accounts: [Account]
+        let personalIndex: Int?
         let pace: Pace
         let end: Date
         let kappa: Double
         let provider: Provider
         let manual: Bool
 
+        @_optimize(speed)
         func solve(_ initial: State) -> State {
             if self.provider == .codex || !self.manual {
-                return continuePlan(initial, accounts: self.accounts, pace: self.pace, end: self.end, manual: self.manual)
+                return continuePlan(
+                    initial, accounts: self.accounts, personalIndex: self.personalIndex,
+                    pace: self.pace, end: self.end, manual: self.manual)
             }
-            var best = continuePlan(initial, accounts: self.accounts, pace: self.pace, end: self.end, manual: self.manual)
+            var best = continuePlan(
+                initial, accounts: self.accounts, personalIndex: self.personalIndex,
+                pace: self.pace, end: self.end, manual: self.manual)
+            var bestScore = best.score(kappa: self.kappa)
+            // Loss and score are monotonically non-decreasing; zero loss and zero score cannot be beaten.
+            if best.loss <= epsilon, bestScore <= epsilon {
+                return best
+            }
             struct Key: Hashable {
                 let time: Date
                 let balances: [Double]
@@ -507,34 +565,45 @@ public enum UsagePoolForecast {
                 let personalSelected: Bool
             }
             var visited: [Key: (loss: Double, score: Double)] = [:]
+            let accountCount = self.accounts.count
             // Retain the complete greedy plan if the event search exhausts its budget.
             var nodesRemaining = 4096
             func visit(_ state: State) {
                 guard nodesRemaining > 0 else { return }
                 nodesRemaining -= 1
+                let stateScore = state.score(kappa: self.kappa)
                 if state.loss > best.loss + epsilon { return }
-                if abs(state.loss - best.loss) <= epsilon, state.score(kappa: self.kappa) > best.score(kappa: self.kappa) + epsilon {
+                if abs(state.loss - best.loss) <= epsilon, stateScore > bestScore + epsilon {
                     return
                 }
                 let key = Key(
                     time: state.time, balances: state.balances, active: state.active,
                     personalSelected: state.personalSelected)
                 if let previous = visited[key], previous.loss <= state.loss,
-                   previous.score <= state.score(kappa: self.kappa) { return }
-                visited[key] = (state.loss, state.score(kappa: self.kappa))
+                   previous.score <= stateScore { return }
+                visited[key] = (state.loss, stateScore)
                 if state.time >= self.end {
                     let lessLoss = state.loss < best.loss - epsilon
                     let sameLoss = abs(state.loss - best.loss) <= epsilon
-                    if lessLoss || (sameLoss && state.score(kappa: self.kappa) < best.score(kappa: self.kappa) - epsilon) {
+                    if lessLoss || (sameLoss && stateScore < bestScore - epsilon) {
                         best = state
+                        bestScore = stateScore
                     }
                     return
                 }
-                let choices = candidates(state, accounts: self.accounts, pace: self.pace, manual: self.manual)
-                let sources: [Int?] = choices.isEmpty ? [nil] : choices.map(Optional.some)
-                for source in sources {
+                let choices = candidates(
+                    state, accountCount: accountCount, personalIndex: self.personalIndex,
+                    pace: self.pace, manual: self.manual)
+                if choices.isEmpty {
                     visit(advance(
-                        state, source: source, accounts: self.accounts, pace: self.pace, end: self.end, manual: self.manual))
+                        state, source: nil, accounts: self.accounts, personalIndex: self.personalIndex,
+                        pace: self.pace, end: self.end, manual: self.manual))
+                } else {
+                    for source in choices {
+                        visit(advance(
+                            state, source: source, accounts: self.accounts, personalIndex: self.personalIndex,
+                            pace: self.pace, end: self.end, manual: self.manual))
+                    }
                 }
             }
             visit(initial)

@@ -590,10 +590,10 @@ enum CostUsageScanner {
         static func dayKey(from date: Date) -> String {
             let cal = Calendar.current
             let comps = cal.dateComponents([.year, .month, .day], from: date)
-            let y = comps.year ?? 1970
-            let m = comps.month ?? 1
-            let d = comps.day ?? 1
-            return String(format: "%04d-%02d-%02d", y, m, d)
+            return FastISO8601Timestamp.formatDayKey(
+                year: comps.year ?? 1970,
+                month: comps.month ?? 1,
+                day: comps.day ?? 1)
         }
 
         static func isInRange(dayKey: String, since: String, until: String) -> Bool {
@@ -1226,24 +1226,40 @@ enum CostUsageScanner {
         in objectRange: Range<Int>?) -> CostUsageCodexTotals?
     {
         guard let objectRange else { return nil }
-        let input = max(
-            0,
-            Self.extractJSONByteIntField(Self.codexJSONFieldInputTokens, from: bytes, in: objectRange, atDepth: 1) ?? 0)
-        let cached = max(
-            0,
-            Self.extractJSONByteIntField(Self.codexJSONFieldCachedInputTokens, from: bytes, in: objectRange, atDepth: 1)
-                ?? Self.extractJSONByteIntField(
-                    Self.codexJSONFieldCacheReadInputTokens,
-                    from: bytes,
-                    in: objectRange,
-                    atDepth: 1)
-                ?? 0)
-        let output = max(
-            0,
-            Self
-                .extractJSONByteIntField(Self.codexJSONFieldOutputTokens, from: bytes, in: objectRange, atDepth: 1) ??
-                0)
-        return CostUsageCodexTotals(input: input, cached: cached, output: output)
+        var input: Int?
+        var cachedInput: Int?
+        var cacheReadInput: Int?
+        var output: Int?
+        let limit = objectRange.upperBound
+        Self.visitJSONByteObjectFields(in: bytes, range: objectRange) { key, hasEscapes, valueStart in
+            guard !hasEscapes else { return nil }
+            if input == nil, Self.byteRange(bytes, key, equals: Self.codexJSONFieldInputTokens) {
+                if let parsed = Self.parseJSONByteIntAt(in: bytes, start: valueStart, limit: limit) {
+                    input = parsed.value
+                    return parsed.nextIndex
+                }
+            } else if cachedInput == nil, Self.byteRange(bytes, key, equals: Self.codexJSONFieldCachedInputTokens) {
+                if let parsed = Self.parseJSONByteIntAt(in: bytes, start: valueStart, limit: limit) {
+                    cachedInput = parsed.value
+                    return parsed.nextIndex
+                }
+            } else if cacheReadInput == nil, Self.byteRange(bytes, key, equals: Self.codexJSONFieldCacheReadInputTokens) {
+                if let parsed = Self.parseJSONByteIntAt(in: bytes, start: valueStart, limit: limit) {
+                    cacheReadInput = parsed.value
+                    return parsed.nextIndex
+                }
+            } else if output == nil, Self.byteRange(bytes, key, equals: Self.codexJSONFieldOutputTokens) {
+                if let parsed = Self.parseJSONByteIntAt(in: bytes, start: valueStart, limit: limit) {
+                    output = parsed.value
+                    return parsed.nextIndex
+                }
+            }
+            return nil
+        }
+        return CostUsageCodexTotals(
+            input: max(0, input ?? 0),
+            cached: max(0, cachedInput ?? cacheReadInput ?? 0),
+            output: max(0, output ?? 0))
     }
 
     private static func parseCodexFastLine(_ bytes: Data) -> CodexFastLine? {
@@ -1251,20 +1267,44 @@ enum CostUsageScanner {
             let rawBuffer = rawBytes.bindMemory(to: UInt8.self)
             guard !rawBuffer.isEmpty else { return nil }
             let objectRange = 0..<rawBuffer.count
-            guard let type = Self.extractJSONByteStringField(
-                Self.codexJSONFieldType,
-                from: rawBuffer,
-                in: objectRange,
-                atDepth: 1)
-            else { return nil }
+            let rootLimit = rawBuffer.count
+
+            // Single pass over the top-level object.
+            var rootType: String?
+            var rootTimestamp: String?
+            var rootModel: String?
+            var payloadRange: Range<Int>?
+
+            Self.visitJSONByteObjectFields(in: rawBuffer, range: objectRange) { key, hasEscapes, valueStart in
+                guard !hasEscapes else { return nil }
+                if rootType == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldType) {
+                    if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: rootLimit) {
+                        rootType = parsed.value
+                        return parsed.nextIndex
+                    }
+                } else if rootTimestamp == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldTimestamp) {
+                    if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: rootLimit) {
+                        rootTimestamp = parsed.value
+                        return parsed.nextIndex
+                    }
+                } else if payloadRange == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldPayload) {
+                    if let parsed = Self.parseJSONByteObjectAt(in: rawBuffer, start: valueStart, limit: rootLimit) {
+                        payloadRange = parsed.range
+                        return parsed.nextIndex
+                    }
+                } else if rootModel == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldModel) {
+                    if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: rootLimit) {
+                        rootModel = parsed.value
+                        return parsed.nextIndex
+                    }
+                }
+                return nil
+            }
+
+            guard let type = rootType else { return nil }
 
             switch type {
             case "session_meta":
-                let payloadRange = Self.extractJSONByteObjectField(
-                    Self.codexJSONFieldPayload,
-                    from: rawBuffer,
-                    in: objectRange,
-                    atDepth: 1)
                 return .sessionMeta(CodexSessionMetadata(
                     sessionId: Self.codexSessionId(from: rawBuffer, in: objectRange, payloadRange: payloadRange),
                     forkedFromId: payloadRange.flatMap { Self.codexForkParentId(from: rawBuffer, in: $0) },
@@ -1274,20 +1314,11 @@ enum CostUsageScanner {
                             from: rawBuffer,
                             in: $0,
                             atDepth: 1)
-                    } ?? Self.extractJSONByteStringField(
-                        Self.codexJSONFieldTimestamp,
-                        from: rawBuffer,
-                        in: objectRange,
-                        atDepth: 1),
+                    } ?? rootTimestamp,
                     subagentParentId: payloadRange.flatMap { Self.codexSubagentParentId(from: rawBuffer, in: $0) }))
 
             case "turn_context":
-                guard let payloadRange = Self.extractJSONByteObjectField(
-                    Self.codexJSONFieldPayload,
-                    from: rawBuffer,
-                    in: objectRange,
-                    atDepth: 1)
-                else { return .turnContext(model: nil) }
+                guard let payloadRange else { return .turnContext(model: nil) }
                 let model = Self.extractJSONByteStringField(
                     Self.codexJSONFieldModel,
                     from: rawBuffer,
@@ -1317,73 +1348,122 @@ enum CostUsageScanner {
                 return .turnContext(model: model)
 
             case "event_msg":
-                guard let payloadRange = Self.extractJSONByteObjectField(
-                    Self.codexJSONFieldPayload,
-                    from: rawBuffer,
-                    in: objectRange,
-                    atDepth: 1),
-                    let payloadType = Self.extractJSONByteStringField(
-                        Self.codexJSONFieldType,
-                        from: rawBuffer,
-                        in: payloadRange,
-                        atDepth: 1)
-                else { return nil }
+                guard let payloadRange else { return nil }
+                let payloadLimit = payloadRange.upperBound
+                var payloadType: String?
+                var infoRange: Range<Int>?
+                var payloadModel: String?
+                var payloadTurnId: String?
+                var payloadTurnIdCamel: String?
+                var payloadId: String?
+
+                Self.visitJSONByteObjectFields(in: rawBuffer, range: payloadRange) { key, hasEscapes, valueStart in
+                    guard !hasEscapes else { return nil }
+                    if payloadType == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldType) {
+                        if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: payloadLimit) {
+                            payloadType = parsed.value
+                            return parsed.nextIndex
+                        }
+                    } else if infoRange == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldInfo) {
+                        if let parsed = Self.parseJSONByteObjectAt(in: rawBuffer, start: valueStart, limit: payloadLimit) {
+                            infoRange = parsed.range
+                            return parsed.nextIndex
+                        }
+                    } else if payloadModel == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldModel) {
+                        if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: payloadLimit) {
+                            payloadModel = parsed.value
+                            return parsed.nextIndex
+                        }
+                    } else if payloadTurnId == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldTurnId) {
+                        if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: payloadLimit) {
+                            payloadTurnId = parsed.value
+                            return parsed.nextIndex
+                        }
+                    } else if payloadTurnIdCamel == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldTurnIdCamel) {
+                        if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: payloadLimit) {
+                            payloadTurnIdCamel = parsed.value
+                            return parsed.nextIndex
+                        }
+                    } else if payloadId == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldId) {
+                        if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: payloadLimit) {
+                            payloadId = parsed.value
+                            return parsed.nextIndex
+                        }
+                    }
+                    return nil
+                }
+
+                guard let payloadType else { return nil }
 
                 if payloadType == "task_started" {
-                    return .taskStarted(turnID: Self.codexTurnID(from: rawBuffer, in: payloadRange))
+                    let turnID = payloadTurnId ?? payloadTurnIdCamel ?? payloadId
+                        ?? infoRange.flatMap { Self.codexTurnID(from: rawBuffer, in: $0) }
+                    return .taskStarted(turnID: turnID)
                 }
 
                 guard payloadType == "token_count",
-                      let timestamp = Self.extractJSONByteStringField(
-                          Self.codexJSONFieldTimestamp,
-                          from: rawBuffer,
-                          in: objectRange,
-                          atDepth: 1),
-                      let infoRange = Self.extractJSONByteObjectField(
-                          Self.codexJSONFieldInfo,
-                          from: rawBuffer,
-                          in: payloadRange,
-                          atDepth: 1)
+                      let timestamp = rootTimestamp,
+                      let infoRange
                 else { return nil }
 
-                let model = Self.extractJSONByteStringField(
-                    Self.codexJSONFieldModel,
-                    from: rawBuffer,
-                    in: infoRange,
-                    atDepth: 1)
-                    ?? Self.extractJSONByteStringField(
-                        Self.codexJSONFieldModelName,
-                        from: rawBuffer,
-                        in: infoRange,
-                        atDepth: 1)
-                    ?? Self.extractJSONByteStringField(
-                        Self.codexJSONFieldModel,
-                        from: rawBuffer,
-                        in: payloadRange,
-                        atDepth: 1)
-                    ?? Self.extractJSONByteStringField(
-                        Self.codexJSONFieldModel,
-                        from: rawBuffer,
-                        in: objectRange,
-                        atDepth: 1)
-                let total = Self.codexTotals(
-                    from: rawBuffer,
-                    in: Self.extractJSONByteObjectField(
-                        Self.codexJSONFieldTotalTokenUsage,
-                        from: rawBuffer,
-                        in: infoRange,
-                        atDepth: 1))
-                let last = Self.codexTotals(
-                    from: rawBuffer,
-                    in: Self.extractJSONByteObjectField(
-                        Self.codexJSONFieldLastTokenUsage,
-                        from: rawBuffer,
-                        in: infoRange,
-                        atDepth: 1))
+                let infoLimit = infoRange.upperBound
+                var infoModel: String?
+                var infoModelName: String?
+                var infoTurnId: String?
+                var infoTurnIdCamel: String?
+                var infoId: String?
+                var totalRange: Range<Int>?
+                var lastRange: Range<Int>?
+
+                Self.visitJSONByteObjectFields(in: rawBuffer, range: infoRange) { key, hasEscapes, valueStart in
+                    guard !hasEscapes else { return nil }
+                    if totalRange == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldTotalTokenUsage) {
+                        if let parsed = Self.parseJSONByteObjectAt(in: rawBuffer, start: valueStart, limit: infoLimit) {
+                            totalRange = parsed.range
+                            return parsed.nextIndex
+                        }
+                    } else if lastRange == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldLastTokenUsage) {
+                        if let parsed = Self.parseJSONByteObjectAt(in: rawBuffer, start: valueStart, limit: infoLimit) {
+                            lastRange = parsed.range
+                            return parsed.nextIndex
+                        }
+                    } else if infoModel == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldModel) {
+                        if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: infoLimit) {
+                            infoModel = parsed.value
+                            return parsed.nextIndex
+                        }
+                    } else if infoModelName == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldModelName) {
+                        if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: infoLimit) {
+                            infoModelName = parsed.value
+                            return parsed.nextIndex
+                        }
+                    } else if infoTurnId == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldTurnId) {
+                        if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: infoLimit) {
+                            infoTurnId = parsed.value
+                            return parsed.nextIndex
+                        }
+                    } else if infoTurnIdCamel == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldTurnIdCamel) {
+                        if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: infoLimit) {
+                            infoTurnIdCamel = parsed.value
+                            return parsed.nextIndex
+                        }
+                    } else if infoId == nil, Self.byteRange(rawBuffer, key, equals: Self.codexJSONFieldId) {
+                        if let parsed = Self.parseJSONByteStringAt(in: rawBuffer, start: valueStart, limit: infoLimit) {
+                            infoId = parsed.value
+                            return parsed.nextIndex
+                        }
+                    }
+                    return nil
+                }
+
+                let model = infoModel ?? infoModelName ?? payloadModel ?? rootModel
+                let turnID = payloadTurnId ?? payloadTurnIdCamel ?? payloadId ?? infoTurnId ?? infoTurnIdCamel ?? infoId
+                let total = Self.codexTotals(from: rawBuffer, in: totalRange)
+                let last = Self.codexTotals(from: rawBuffer, in: lastRange)
                 return .tokenCount(CodexTokenCountRecord(
                     timestamp: timestamp,
                     model: model,
-                    turnID: Self.codexTurnID(from: rawBuffer, in: payloadRange),
+                    turnID: turnID,
                     last: last,
                     total: total))
 
@@ -1687,8 +1767,17 @@ enum CostUsageScanner {
 
         var days: [String: [String: [Int]]] = [:]
         var rows: [CodexUsageRow] = []
+        var dayCache = LocalDayKeyCache()
+        var normalizedModelCache: [String: String] = [:]
 
-        func add(dayKey: String, model: String, input: Int, cached: Int, output: Int) {
+        func normalizedCodexModel(_ raw: String) -> String {
+            if let cached = normalizedModelCache[raw] { return cached }
+            let resolved = CostUsagePricing.normalizeCodexModel(raw)
+            normalizedModelCache[raw] = resolved
+            return resolved
+        }
+
+        func add(dayKey: String, model normModel: String, input: Int, cached: Int, output: Int) {
             if dayKey < range.scanSinceKey {
                 hasEarlierUsage = true
                 return
@@ -1697,7 +1786,6 @@ enum CostUsageScanner {
                 hasLaterUsage = true
                 return
             }
-            let normModel = CostUsagePricing.normalizeCodexModel(model)
 
             var dayModels = days[dayKey] ?? [:]
             var packed = dayModels[normModel] ?? [0, 0, 0]
@@ -1768,7 +1856,7 @@ enum CostUsageScanner {
 
         // swiftlint:disable:next function_body_length
         func handleTokenCount(_ record: CodexTokenCountRecord) throws {
-            guard let dayKey = Self.dayKeyFromTimestamp(record.timestamp) ?? Self.dayKeyFromParsedISO(record.timestamp)
+            guard let dayKey = Self.dayKeyFromTimestamp(record.timestamp, dayCache: &dayCache)
             else { return }
 
             let model = currentModel ?? record.model ?? "gpt-5"
@@ -1934,7 +2022,7 @@ enum CostUsageScanner {
 
             if deltaInput == 0, deltaCached == 0, deltaOutput == 0 { return }
             let cachedClamp = min(deltaCached, deltaInput)
-            let normModel = CostUsagePricing.normalizeCodexModel(model)
+            let normModel = normalizedCodexModel(model)
             add(
                 dayKey: dayKey,
                 model: normModel,

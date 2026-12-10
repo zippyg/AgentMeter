@@ -354,25 +354,29 @@ public enum ClaudeSwapUsage {
         return windows
     }
 
+    private static let accountKeysCache = StatCachedFile<[Int: [String]]>()
+
     /// Usage-attribution keys per claude-swap slot: "slot:N" plus the fingerprint of the slot's
     /// account id, read from claude-swap's own account list. Only each account's `uuid` is read.
     public static func accountKeys(
         home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [Int: [String]]
     {
         let url = home.appendingPathComponent(".claude-swap-backup/sequence.json")
-        guard let data = try? Data(contentsOf: url), data.count <= 1024 * 1024,
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let accounts = root["accounts"] as? [String: Any] else { return [:] }
-        var keys: [Int: [String]] = [:]
-        for (raw, value) in accounts {
-            guard let number = Int(raw), number > 0 else { continue }
-            var entry = ["slot:\(number)"]
-            if let uuid = (value as? [String: Any])?["uuid"] as? String, !uuid.isEmpty {
-                entry.append(CostUsageScanner.claudeAccountKey(uuid: uuid))
+        return self.accountKeysCache.load(url: url) { data in
+            guard data.count <= 1024 * 1024,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let accounts = root["accounts"] as? [String: Any] else { return [:] }
+            var keys: [Int: [String]] = [:]
+            for (raw, value) in accounts {
+                guard let number = Int(raw), number > 0 else { continue }
+                var entry = ["slot:\(number)"]
+                if let uuid = (value as? [String: Any])?["uuid"] as? String, !uuid.isEmpty {
+                    entry.append(CostUsageScanner.claudeAccountKey(uuid: uuid))
+                }
+                keys[number] = entry
             }
-            keys[number] = entry
-        }
-        return keys
+            return keys
+        } ?? [:]
     }
 
     /// Why a card shows an old reading, in words: its age and the fetch failure, never raw error text.

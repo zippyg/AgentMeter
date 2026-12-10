@@ -49,9 +49,11 @@ extension StatusItemController {
         panel.onClose = { [weak self, weak panel] dismissingClick in
             guard let self, let panel, self.usagePoolPanel === panel else { return }
             self.usagePoolPanel = nil
+            self.usagePoolPresentation.releasePanelDetails()
             self.updateTokenCostVisibility()
             self.store.setClaudeSwapPopoverVisible(false)
             self.usagePoolDismissingClick = dismissingClick
+            self.scheduleMenuBarCountdownRefreshIfNeeded()
         }
         let available = UsagePoolPanel.anchor(button.bounds, in: button)
             .map { UsagePoolPanel.availableHeight(under: $0.anchor, in: $0.visible) } ?? 680
@@ -85,6 +87,7 @@ extension StatusItemController {
         panel.show(relativeTo: button.bounds, of: button, makeKey: !forQA)
         self.updateTokenCostVisibility(opened: panel.isShown)
         self.store.setClaudeSwapPopoverVisible(true)
+        self.scheduleMenuBarCountdownRefreshIfNeeded()
         if !forQA {
             panel.makeFirstResponder(host)
         } else {

@@ -2,7 +2,7 @@ import CodexBarCore
 import Foundation
 import SwiftUI
 
-struct UsagePoolCreditCap: Decodable {
+struct UsagePoolCreditCap: Decodable, Equatable, Sendable {
     let floor: Double
     let cap: Double
 
@@ -11,13 +11,16 @@ struct UsagePoolCreditCap: Decodable {
         case cap = "credit_cap"
     }
 
+    private static let cache = StatCachedFile<Self>()
+
     static func load(from url: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".claude/codex-overflow.json")) -> Self?
     {
-        guard let data = try? Data(contentsOf: url),
-              let config = try? JSONDecoder().decode(Self.self, from: data),
-              config.floor.isFinite, config.floor >= 0, config.cap.isFinite, config.cap > 0 else { return nil }
-        return config
+        self.cache.load(url: url) { data in
+            guard let config = try? JSONDecoder().decode(Self.self, from: data),
+                  config.floor.isFinite, config.floor >= 0, config.cap.isFinite, config.cap > 0 else { return nil }
+            return config
+        }
     }
 
     func left(balance: Double) -> Double { min(self.cap, max(0, balance - self.floor)) }

@@ -1273,6 +1273,35 @@ struct CostUsageScannerTests {
         #expect(report.data[0].outputTokens == 15)
         #expect(report.data[0].totalTokens == 45)
     }
+
+    @Test
+    func `codex fast walker continues past decimal token counts`() throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+
+        let day = try env.makeLocalNoon(year: 2026, month: 11, day: 11)
+        let iso = env.isoString(for: day)
+        let contents = """
+        {"type":"turn_context","payload":{"model":"gpt-5"}}
+        {"type":"event_msg","timestamp":"\(iso)","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100.0,"cached_input_tokens":30,"output_tokens":20}}}}
+        """ + "\n"
+        _ = try env.writeCodexSessionFile(day: day, filename: "decimal-tokens.jsonl", contents: contents)
+
+        var options = CostUsageScanner.Options(codexSessionsRoot: env.codexSessionsRoot, cacheRoot: env.cacheRoot)
+        options.refreshMinIntervalSeconds = 0
+        let report = CostUsageScanner.loadDailyReport(
+            provider: .codex,
+            since: day,
+            until: day,
+            now: day,
+            options: options)
+
+        #expect(report.data.count == 1)
+        #expect(report.data[0].inputTokens == 100)
+        #expect(report.data[0].cacheReadTokens == 30)
+        #expect(report.data[0].outputTokens == 20)
+        #expect(report.data[0].totalTokens == 120)
+    }
 }
 
 struct CostUsageTestEnvironment {

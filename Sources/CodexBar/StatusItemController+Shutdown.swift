@@ -17,6 +17,8 @@ extension StatusItemController {
         }
 
         self.cancelShutdownTasks()
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         self.clearShutdownMenuState()
         self.removeShutdownStatusItems()
         self.creditsPurchaseWindow?.close()
@@ -44,7 +46,8 @@ extension StatusItemController {
         self.screenChangeVisibilityTask = nil
         self.menuBarVisibilityWatchdogTask?.cancel()
         self.menuBarVisibilityWatchdogTask = nil
-        self.lastMenuBarVisibilityWatchdogSignature = nil
+        self.lastMenuBarVisibilityWatchdogSnapshots = nil
+        self.menuBarVisibilityWatchdogTickCount = 0
         self.hasAttemptedWatchdogStatusItemRecovery = false
         self.lastMenuBarStatusItemRecoveryAt = nil
         self.pendingScreenChangePreviousCount = nil

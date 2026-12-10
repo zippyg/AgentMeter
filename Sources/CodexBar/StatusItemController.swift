@@ -309,7 +309,8 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
     var pendingScreenChangePreviousCount: Int?
     var screenChangeVisibilityTask: Task<Void, Never>?
     var menuBarVisibilityWatchdogTask: Task<Void, Never>?
-    var lastMenuBarVisibilityWatchdogSignature: String?
+    var lastMenuBarVisibilityWatchdogSnapshots: [StatusItemVisibilitySnapshot]?
+    var menuBarVisibilityWatchdogTickCount = 0
     var hasAttemptedWatchdogStatusItemRecovery = false
     var lastMenuBarStatusItemRecoveryAt: Date?
     let loginLogger = CodexBarLog.logger(LogCategories.login)
@@ -533,6 +534,39 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
             selector: #selector(self.handleScreenParametersDidChange(_:)),
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(self.handleSystemTimeOrWakeDidChange(_:)),
+            name: .NSSystemClockDidChange,
+            object: nil)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(self.handleSystemTimeOrWakeDidChange(_:)),
+            name: .NSSystemTimeZoneDidChange,
+            object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(self.handleSystemTimeOrWakeDidChange(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil)
+    }
+
+    /// Clock and time-zone notifications are not guaranteed to arrive on the main thread, so this
+    /// entry point is nonisolated and hops to the main actor itself instead of trapping.
+    @objc nonisolated private func handleSystemTimeOrWakeDidChange(_ notification: Notification) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { self.applySystemTimeOrWakeChange() }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.applySystemTimeOrWakeChange() }
+            }
+        }
+    }
+
+    private func applySystemTimeOrWakeChange() {
+        guard !self.hasPreparedForAppShutdown else { return }
+        self.refreshUsagePoolPresentation()
+        self.updateIcons()
     }
 
     convenience init(
@@ -643,8 +677,9 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
                     return
                 }
                 self.usagePoolChangeTask = Task { @MainActor [weak self] in
-                    // Use a fixed window so continuing writes cannot postpone alerts or seat updates.
-                    try? await Task.sleep(for: .milliseconds(250), tolerance: .zero)
+                    // Use a fixed window so continuing writes cannot postpone alerts or seat updates,
+                    // with modest tolerance so macOS can coalesce timer wakeups.
+                    try? await Task.sleep(for: .milliseconds(250), tolerance: .milliseconds(50))
                     guard let self, !Task.isCancelled else { return }
                     self.consumePendingUsagePoolChange(cancel: false)
                     self.refreshUsagePoolPresentation()
@@ -1099,6 +1134,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
         self.menuBarVisibilityWatchdogTask?.cancel()
         self.pendingScreenChangePreviousCount = nil
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 }
 

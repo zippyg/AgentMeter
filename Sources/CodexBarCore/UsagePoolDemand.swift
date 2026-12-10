@@ -25,7 +25,7 @@ extension UsagePoolForecast {
         return 100 * (ratios.count.isMultiple(of: 2) ? (ratios[mid - 1] + ratios[mid]) / 2 : ratios[mid])
     }
 
-    public struct Pace: Sendable {
+    public struct Pace: Sendable, Equatable {
         /// Capacity units/hour, Sunday first. Local day aggregates cannot establish an hourly shape.
         public let weekdayRates: [Double]
         public let assumption: String

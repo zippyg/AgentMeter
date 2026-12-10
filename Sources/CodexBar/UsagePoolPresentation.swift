@@ -55,13 +55,97 @@ final class UsagePoolPresentation {
     var hideNames = false
     var model = UsagePoolViewModel(now: Date(), claude: nil, codex: nil)
     var analyticsWindow: AllAccountsDashboardModel.Window = .thirtyDays {
-        didSet { self.rebuildAnalytics() }
+        didSet {
+            guard self.analyticsWindow != oldValue else { return }
+            self.invalidateAnalyticsCache()
+        }
     }
-    private var sources: [SharedCostUsage.Source] = []
-    private var accountKeyGroups: [[String]] = []
+    @ObservationIgnored private var sources: [SharedCostUsage.Source] = []
+    @ObservationIgnored private var accountKeyGroups: [[String]] = []
     var cachedCostDates: [UsageProvider: Date] = [:]
-    private(set) var analytics: AllAccountsDashboardModel?
-    private(set) var providerCosts: [UsageProvider: AllAccountsDashboardModel] = [:]
+    private var panelDetailsRevision: Int = 0
+    @ObservationIgnored private var _cachedAnalytics: AllAccountsDashboardModel?
+    @ObservationIgnored private var _analyticsBuilt = false
+    @ObservationIgnored private var _cachedProviderCosts: [UsageProvider: AllAccountsDashboardModel] = [:]
+    @ObservationIgnored private var _builtProviderCostKeys: Set<UsageProvider> = []
+    @ObservationIgnored private var _claudeForecastCache: (key: ClaudeForecastCacheKey, result: UsagePoolForecast.Result?)?
+    @ObservationIgnored private var _codexForecastCache: [String: (key: CodexForecastCacheKey, result: UsagePoolForecast.Result?)] = [:]
+
+    private struct ClaudeForecastCacheKey: Equatable {
+        let accounts: [UsagePoolForecast.Account]
+        let scenarios: [String: UsagePoolForecast.Scenario]
+        let pace: UsagePoolForecast.Pace?
+        let now: Date
+    }
+
+    private struct CodexForecastCacheKey: Equatable {
+        let account: UsagePoolForecast.Account
+        let scenarios: [String: UsagePoolForecast.Scenario]
+        let pace: UsagePoolForecast.Pace?
+        let credits: CodexResetCredits?
+        let now: Date
+    }
+
+    var analytics: AllAccountsDashboardModel? {
+        _ = self.panelDetailsRevision
+        guard self.includesPanelDetails else { return nil }
+        if !self._analyticsBuilt {
+            self._cachedAnalytics = self.buildAnalytics()
+            self._analyticsBuilt = true
+        }
+        return self._cachedAnalytics
+    }
+
+    var providerCosts: [UsageProvider: AllAccountsDashboardModel] {
+        _ = self.panelDetailsRevision
+        guard self.includesPanelDetails else { return [:] }
+        for provider in [UsageProvider.claude, .codex, .gx] {
+            _ = self.providerCost(for: provider)
+        }
+        return self._cachedProviderCosts
+    }
+
+    func providerCost(for provider: UsageProvider) -> AllAccountsDashboardModel? {
+        _ = self.panelDetailsRevision
+        guard self.includesPanelDetails else { return nil }
+        if self._builtProviderCostKeys.contains(provider) {
+            return self._cachedProviderCosts[provider]
+        }
+        let scope: AllAccountsDashboardModel.Scope? = switch provider {
+        case .claude: .claude
+        case .codex: .codex
+        case .gx: .gemini
+        default: nil
+        }
+        guard let scope else { return nil }
+        let model = AllAccountsDashboardModel.make(sources: self.sources, scope: scope, now: self.model.now)
+        self._builtProviderCostKeys.insert(provider)
+        if let model {
+            self._cachedProviderCosts[provider] = model
+        }
+        return model
+    }
+
+    func releasePanelDetails() {
+        self.includesPanelDetails = false
+        self.sources.removeAll(keepingCapacity: false)
+        self._cachedAnalytics = nil
+        self._analyticsBuilt = false
+        self._cachedProviderCosts.removeAll(keepingCapacity: false)
+        self._builtProviderCostKeys.removeAll(keepingCapacity: false)
+        if !self.scanStatus.isEmpty { self.scanStatus = [] }
+        if !self.cachedCostDates.isEmpty { self.cachedCostDates = [:] }
+        if self.geminiBilling != nil { self.geminiBilling = nil }
+        if self.liveAgentCount != nil { self.liveAgentCount = nil }
+        self.panelDetailsRevision &+= 1
+    }
+
+    private func invalidateAnalyticsCache() {
+        self._cachedAnalytics = nil
+        self._analyticsBuilt = false
+        self.panelDetailsRevision &+= 1
+    }
+
     private(set) var providerPlans: [UsageProvider: String] = [:]
     private(set) var codexCredits: CreditsSnapshot?
     private(set) var geminiEnabled = false
@@ -226,13 +310,13 @@ final class UsagePoolPresentation {
         return .init(name: self.name(work, index: index), window: exhausted?.0, reset: workReset)
     }
 
-    struct ClaudeMode: Decodable {
-        struct WorkSeat: Decodable {
-            enum Role: String, Decodable {
+    struct ClaudeMode: Decodable, Equatable, Sendable {
+        struct WorkSeat: Decodable, Equatable, Sendable {
+            enum Role: String, Decodable, Equatable, Sendable {
                 case active, next, spent, lost, unreadable
             }
 
-            struct Resets: Decodable {
+            struct Resets: Decodable, Equatable, Sendable {
                 let fiveHour: TimeInterval?
                 let sevenDay: TimeInterval?
             }
@@ -260,13 +344,13 @@ final class UsagePoolPresentation {
             var unavailable: Bool { self.role == .lost || self.role == .unreadable }
         }
 
-        struct Notice: Decodable {
+        struct Notice: Decodable, Equatable, Sendable {
             let kind: String
             let account: Int
             let suggestedAccount: Int?
         }
 
-        struct Switch: Decodable {
+        struct Switch: Decodable, Equatable, Sendable {
             let at: TimeInterval
             let decision: String
             let from: Int
@@ -277,7 +361,7 @@ final class UsagePoolPresentation {
             let personalWeekly: Double?
         }
 
-        struct Failure: Decodable {
+        struct Failure: Decodable, Equatable, Sendable {
             let at: TimeInterval
             let decision: String
             let from: Int
@@ -304,12 +388,15 @@ final class UsagePoolPresentation {
             (0..<900).contains(now.timeIntervalSince1970 - self.updatedAt)
         }
 
+        private static let cache = StatCachedFile<Self>()
+
         static func load(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Self? {
             let path = home.appendingPathComponent(".claude-swap-backup/umbrella-mode.json")
-            guard let data = try? Data(contentsOf: path) else { return nil }
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            return try? decoder.decode(Self.self, from: data)
+            return self.cache.load(url: path) { data in
+                let decoder = JSONDecoder()
+                decoder.keyDecodingStrategy = .convertFromSnakeCase
+                return try? decoder.decode(Self.self, from: data)
+            }
         }
     }
 
@@ -360,9 +447,11 @@ final class UsagePoolPresentation {
     func updateGemini(
         enabled: Bool, budget: ProviderCostSnapshot?, environment: [String: String], includeBilling: Bool = true)
     {
-        self.geminiEnabled = enabled
-        self.geminiBudget = enabled && GXSpendLedger.isAvailable(environment: environment) ? budget : nil
-        self.geminiBilling = enabled && includeBilling ? GXBilling.load(environment: environment) : nil
+        if self.geminiEnabled != enabled { self.geminiEnabled = enabled }
+        let newBudget = enabled && GXSpendLedger.isAvailable(environment: environment) ? budget : nil
+        if self.geminiBudget != newBudget { self.geminiBudget = newBudget }
+        let newBilling = enabled && includeBilling ? GXBilling.load(environment: environment) : nil
+        if self.geminiBilling != newBilling { self.geminiBilling = newBilling }
         if includeBilling {
             let home = environment["HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
                 ?? FileManager.default.homeDirectoryForCurrentUser
@@ -380,32 +469,36 @@ final class UsagePoolPresentation {
         codexAccounts: [CodexAccountUsageSnapshot] = [], includePanelDetails: Bool = true)
     {
         self.includesPanelDetails = includePanelDetails
-        self.creditCap = self.creditCapConfiguration()
-        self.accounts = accounts
-        self.currentClaudeMode = self.claudeMode()
+        let newCreditCap = self.creditCapConfiguration()
+        if self.creditCap != newCreditCap { self.creditCap = newCreditCap }
+        if self.accounts != accounts { self.accounts = accounts }
+        let newMode = self.claudeMode()
+        if self.currentClaudeMode != newMode { self.currentClaudeMode = newMode }
         self.codexSnapshot = codex
         self.codexInputs = codexAccounts
-        self.codexCredits = codexCredits
-        self.creditsPurchaseURL = StatusItemController.sanitizedCreditsPurchaseURL(creditsPurchaseURL)
+        if self.codexCredits != codexCredits { self.codexCredits = codexCredits }
+        let newPurchaseURL = StatusItemController.sanitizedCreditsPurchaseURL(creditsPurchaseURL)
             .flatMap(URL.init(string:))
-        self.providerPlans = [:]
+        if self.creditsPurchaseURL != newPurchaseURL { self.creditsPurchaseURL = newPurchaseURL }
+        var newPlans: [UsageProvider: String] = [:]
         for (provider, snapshot) in [(UsageProvider.claude, claudeSnapshot), (.codex, codex)] {
             if let plan = snapshot?.loginMethod(for: provider), !plan.isEmpty {
-                self.providerPlans[provider] = provider == .codex
+                newPlans[provider] = provider == .codex
                     ? CodexPlanFormatting.displayName(plan) ?? UsageFormatter.cleanPlanName(plan)
                     : UsageFormatter.cleanPlanName(plan)
             }
         }
-        self.accountLabels = labels
+        if self.providerPlans != newPlans { self.providerPlans = newPlans }
+        var newLabels = labels
         for account in accounts {
             let slot = "slot:" + account.id.replacingOccurrences(of: "claude:cswap:", with: "")
             let keys = accountKeyGroups.first { $0.contains(slot) } ?? [slot]
-            for key in keys where self.accountLabels[key] == nil {
-                self.accountLabels[key] = account.displayName
+            for key in keys where newLabels[key] == nil {
+                newLabels[key] = account.displayName
             }
         }
+        if self.accountLabels != newLabels { self.accountLabels = newLabels }
         self.fixturePaces = paces
-        self.sources = sources
         self.accountKeyGroups = accountKeyGroups
         self.recompute(now: now)
         if self.showsClaudeSeatRoles {
@@ -420,17 +513,27 @@ final class UsagePoolPresentation {
                 self.claudeCardSeats = seats
                 self.claudeCardOrder = []
             }
-            self.claudeCardOrder = self.claudeCardOrder.filter(ordered.contains)
-            self.claudeCardOrder += ordered.filter { !self.claudeCardOrder.contains($0) }
+            let updatedOrder = self.claudeCardOrder.filter(ordered.contains)
+                + ordered.filter { !self.claudeCardOrder.contains($0) }
+            if self.claudeCardOrder != updatedOrder { self.claudeCardOrder = updatedOrder }
         }
-        guard includePanelDetails else { return }
-        self.rebuildAnalytics()
-        if self.tab == .spend { self.refreshScanStatus(now: now) }
-        self.providerCosts = [:]
-        for (provider, scope) in [
-            (UsageProvider.claude, AllAccountsDashboardModel.Scope.claude), (.codex, .codex), (.gx, .gemini),
-        ] {
-            self.providerCosts[provider] = AllAccountsDashboardModel.make(sources: sources, scope: scope, now: now)
+        if includePanelDetails {
+            self.sources = sources
+            self._cachedAnalytics = nil
+            self._analyticsBuilt = false
+            self._cachedProviderCosts.removeAll(keepingCapacity: true)
+            self._builtProviderCostKeys.removeAll(keepingCapacity: true)
+            self.panelDetailsRevision &+= 1
+            if self.tab == .spend { self.refreshScanStatus(now: now) }
+        } else {
+            if !self.sources.isEmpty { self.sources.removeAll(keepingCapacity: false) }
+            if self._cachedAnalytics != nil || self._analyticsBuilt || !self._cachedProviderCosts.isEmpty {
+                self._cachedAnalytics = nil
+                self._analyticsBuilt = false
+                self._cachedProviderCosts.removeAll(keepingCapacity: false)
+                self._builtProviderCostKeys.removeAll(keepingCapacity: false)
+                self.panelDetailsRevision &+= 1
+            }
         }
     }
 
@@ -445,14 +548,14 @@ final class UsagePoolPresentation {
                          cap: self.creditCapForAccount(account), now: self.model.now)
     }
 
-    private func rebuildAnalytics() {
+    private func buildAnalytics() -> AllAccountsDashboardModel? {
         var privateLabels: [String: String] = [:]
         for (index, account) in self.accounts.enumerated() {
             let slot = "slot:" + account.id.replacingOccurrences(of: "claude:cswap:", with: "")
             let keys = self.accountKeyGroups.first { $0.contains(slot) } ?? [slot]
             for key in keys { privateLabels[key] = "Login \(index + 1)" }
         }
-        self.analytics = AllAccountsDashboardModel.make(
+        return AllAccountsDashboardModel.make(
             sources: self.sources, accountLabels: self.accountLabels, accountKeyGroups: self.accountKeyGroups,
             privateAccountLabels: privateLabels, window: self.analyticsWindow, now: self.model.now)
     }
@@ -463,31 +566,64 @@ final class UsagePoolPresentation {
     }
 
     private func recompute(now: Date) {
-        self.errors = []
+        var newErrors: [String] = []
         func forecast(
             _ provider: UsagePoolForecast.Provider, accounts: [UsagePoolForecast.Account], credits: CodexResetCredits? = nil)
             -> UsagePoolForecast.Result?
         {
             guard !accounts.isEmpty else { return nil }
-            do {
-                return try UsagePoolForecast.forecast(
-                    provider: provider, accounts: accounts, now: now, pace: self.fixturePaces[provider],
-                    scenarios: self.scenarios, credits: credits)
-            } catch {
-                if accounts.allSatisfy({ $0.refusedSince != nil }) {
-                    self.errors.append("\(provider == .claude ? "Claude" : "Codex") unreadable · pace uses last readings")
-                } else {
-                    self.errors.append("\(provider == .claude ? "Claude" : "Codex"): a readable weekly clock is needed for a forecast.")
+            if provider == .claude {
+                let key = ClaudeForecastCacheKey(
+                    accounts: accounts, scenarios: self.scenarios, pace: self.fixturePaces[.claude], now: now)
+                if let cached = self._claudeForecastCache, cached.key == key {
+                    return cached.result
                 }
-                return nil
+                do {
+                    let result = try UsagePoolForecast.forecast(
+                        provider: provider, accounts: accounts, now: now, pace: self.fixturePaces[provider],
+                        scenarios: self.scenarios, credits: credits)
+                    self._claudeForecastCache = (key, result)
+                    return result
+                } catch {
+                    if accounts.allSatisfy({ $0.refusedSince != nil }) {
+                        newErrors.append("Claude unreadable · pace uses last readings")
+                    } else {
+                        newErrors.append("Claude: a readable weekly clock is needed for a forecast.")
+                    }
+                    self._claudeForecastCache = nil
+                    return nil
+                }
+            } else {
+                let account = accounts[0]
+                let key = CodexForecastCacheKey(
+                    account: account, scenarios: self.scenarios, pace: self.fixturePaces[.codex],
+                    credits: credits, now: now)
+                if let cached = self._codexForecastCache[account.id], cached.key == key {
+                    return cached.result
+                }
+                do {
+                    let result = try UsagePoolForecast.forecast(
+                        provider: provider, accounts: accounts, now: now, pace: self.fixturePaces[provider],
+                        scenarios: self.scenarios, credits: credits)
+                    self._codexForecastCache[account.id] = (key, result)
+                    return result
+                } catch {
+                    if accounts.allSatisfy({ $0.refusedSince != nil }) {
+                        newErrors.append("Codex unreadable · pace uses last readings")
+                    } else {
+                        newErrors.append("Codex: a readable weekly clock is needed for a forecast.")
+                    }
+                    self._codexForecastCache.removeValue(forKey: account.id)
+                    return nil
+                }
             }
         }
         if !self.accounts.isEmpty, self.accounts.allSatisfy({ UsagePoolFleet.isStale($0, now: now) }) {
-            self.errors.append("Claude: no fresh reading, so pace and runway wait for one")
+            newErrors.append("Claude: no fresh reading, so pace and runway wait for one")
         }
-        self.codexAccounts = []
-        self.codexModels = [:]
-        self.codexAccountCredits = [:]
+        var newCodexAccounts: [UsagePoolForecast.Account] = []
+        var newCodexModels: [String: UsagePoolViewModel] = [:]
+        var newCodexAccountCredits: [String: CreditsSnapshot] = [:]
         let inputs: [(id: String, name: String?, snapshot: UsageSnapshot?, active: Bool, error: String?, credits: CreditsSnapshot?)]
         if self.codexInputs.isEmpty {
             inputs = self.codexSnapshot.map { [("codex", nil, $0, true, nil, self.codexCredits)] } ?? []
@@ -503,7 +639,7 @@ final class UsagePoolPresentation {
         for input in inputs {
             let plan = CodexPlanFormatting.displayName(input.snapshot?.loginMethod(for: .codex))
             let tier = plan ?? "Login"
-            let occurrence = self.codexAccounts.filter {
+            let occurrence = newCodexAccounts.filter {
                 $0.displayName == tier || $0.displayName.hasPrefix(tier + " ")
             }.count + 1
             let name = tier + (occurrence > 1 ? " \(occurrence)" : "")
@@ -513,20 +649,25 @@ final class UsagePoolPresentation {
                 weekly: windows.first { $0.windowMinutes == 10080 },
                 session: windows.first { $0.windowMinutes == 300 }, measuredAt: input.snapshot?.updatedAt,
                 refusedSince: input.error == nil ? nil : now, isActive: input.active)
-            self.codexAccounts.append(account)
-            self.codexAccountCredits[input.id] = input.credits
-            let credits = input.snapshot?.codexResetCredits
-            self.codexModels[input.id] = UsagePoolViewModel(
-                now: now, claude: nil, codex: forecast(.codex, accounts: [account], credits: credits), resetCredits: credits)
+            newCodexAccounts.append(account)
+            if let credits = input.credits { newCodexAccountCredits[input.id] = credits }
+            let resetCredits = input.snapshot?.codexResetCredits
+            newCodexModels[input.id] = UsagePoolViewModel(
+                now: now, claude: nil, codex: forecast(.codex, accounts: [account], credits: resetCredits), resetCredits: resetCredits)
         }
-        let selected = self.codexAccount.flatMap { self.codexModels[$0.id] }
+        if self.codexAccounts != newCodexAccounts { self.codexAccounts = newCodexAccounts }
+        self.codexModels = newCodexModels
+        if self.codexAccountCredits != newCodexAccountCredits { self.codexAccountCredits = newCodexAccountCredits }
+        let selected = self.codexAccount.flatMap { newCodexModels[$0.id] }
+        // Stale logins are never projected: the Claude runway and events use fresh readings only.
+        let claudeForecast = forecast(.claude, accounts: self.accounts.filter { !UsagePoolFleet.isStale($0, now: now) })
+        if self.errors != newErrors { self.errors = newErrors }
         self.model = UsagePoolViewModel(
-            // Stale logins are never projected: the Claude runway and events use fresh readings only.
-            now: now, claude: forecast(.claude, accounts: self.accounts.filter { !UsagePoolFleet.isStale($0, now: now) }),
+            now: now, claude: claudeForecast,
             codex: selected?.codex, resetCredits: selected?.resetCredits,
             claudeAccounts: self.accounts, codexAccounts: self.codexAccounts,
             codexWeeklyHistory: Dictionary(uniqueKeysWithValues: self.codexInputs.map { ($0.id, $0.weeklyHistory) }),
-            codexResults: self.codexAccounts.compactMap { self.codexModels[$0.id]?.codex },
+            codexResults: self.codexAccounts.compactMap { newCodexModels[$0.id]?.codex },
             agyUsage: self.geminiEnabled ? self.agyUsage : nil)
     }
 
@@ -615,6 +756,9 @@ struct LossyList<Element: Decodable>: Decodable {
 
     private struct Skip: Decodable {}
 }
+
+extension LossyList: Equatable where Element: Equatable {}
+extension LossyList: Sendable where Element: Sendable {}
 
 extension KeyedDecodingContainer {
     func decode<Element>(_ type: LossyList<Element>.Type, forKey key: Key) throws -> LossyList<Element> {

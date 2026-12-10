@@ -1,7 +1,7 @@
 import Foundation
 
 /// Read-only banked resets, separate from purchased usage credits.
-public struct CodexResetCredits: Codable, Sendable {
+public struct CodexResetCredits: Codable, Sendable, Equatable {
     public let availableCount: Int?
     public let credits: [Credit]?
 
@@ -29,7 +29,7 @@ public struct CodexResetCredits: Codable, Sendable {
         }
     }
 
-    public struct Credit: Codable, Sendable {
+    public struct Credit: Codable, Sendable, Equatable {
         public let id: String?
         public let resetType: String?
         public let status: String?
@@ -62,6 +62,7 @@ public struct CodexResetCredits: Codable, Sendable {
             }
             guard let value = try? container.decode(String.self, forKey: key) else { return nil }
             if let seconds = Double(value), seconds.isFinite { return Date(timeIntervalSince1970: seconds) }
+            if let parsed = FastISO8601Timestamp.parseDate(value) { return parsed }
             let formatter = ISO8601DateFormatter()
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             return formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value)

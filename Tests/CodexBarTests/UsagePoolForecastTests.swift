@@ -684,4 +684,27 @@ struct UsagePoolForecastTests {
         #expect(result.comingUp.first?.at == self.now.addingTimeInterval(3600))
         #expect(result.wasteByAccount["codex"] == 100)
     }
+
+    @Test func fiveSeatClaudeSwitchTimingMatchesMainPruningBudget() throws {
+        func offsetWindow(_ used: Double, hours: Double) -> RateWindow {
+            RateWindow(
+                usedPercent: used,
+                windowMinutes: 10080,
+                resetsAt: self.now.addingTimeInterval(hours * 3600),
+                resetDescription: nil)
+        }
+        let accounts: [UsagePoolForecast.Account] = [
+            .init(id: "seat-1", displayName: "Seat 1", weekly: offsetWindow(34, hours: 151), measuredAt: self.now, isActive: true),
+            .init(id: "seat-2", displayName: "Seat 2", weekly: offsetWindow(39, hours: 52), measuredAt: self.now),
+            .init(id: "seat-3", displayName: "Seat 3", weekly: offsetWindow(87, hours: 108), measuredAt: self.now),
+            .init(id: "seat-4", displayName: "Seat 4", weekly: offsetWindow(49, hours: 31), measuredAt: self.now),
+            .init(id: "seat-5", displayName: "Seat 5", weekly: offsetWindow(32, hours: 115), measuredAt: self.now),
+        ]
+        let pace = try UsagePoolForecast.Pace(unitsPerDay: 48, assumption: "2 points/hour")
+        let result = try UsagePoolForecast.forecast(provider: .claude, accounts: accounts, now: self.now, pace: pace)
+        let firstSwitch = try #require(result.comingUp.first { $0.kind == .switchAccount })
+        #expect(firstSwitch.accountID == "seat-4")
+        let delayHours = firstSwitch.at.timeIntervalSince(self.now) / 3600
+        #expect(abs(delayHours - 5.5) < 0.01)
+    }
 }

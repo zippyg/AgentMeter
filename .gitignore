@@ -75,6 +75,7 @@ Icon.icon/
 # Ship only AgentMeter docs, not the inherited CodexBar docs site (CNAME, index.html, provider pages)
 docs/*
 !docs/FORKING.md
+!docs/perf-idle-inventory.md
 !docs/usage-export.md
 !docs/images/
 

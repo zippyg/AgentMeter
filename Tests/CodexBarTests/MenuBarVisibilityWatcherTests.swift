@@ -771,4 +771,24 @@ struct MenuBarVisibilityWatcherTests {
         #expect(!MenuBarVisibilityWatcher.hasAnyBlockedVisibleSnapshot([healthy]))
         #expect(!MenuBarVisibilityWatcher.hasAnyDisplacedVisibleSnapshot([healthy]))
     }
+
+    @Test
+    func `watchdog preserves 10s WindowServer detection latency when AppKit snapshot stays healthy`() {
+        let healthy = [StatusItemVisibilitySnapshot(
+            isVisible: true,
+            hasButton: true,
+            hasWindow: true,
+            hasScreen: true,
+            buttonWidth: 24,
+            windowHeight: 24)]
+
+        #expect(MenuBarVisibilityWatcher.watchdogInterval == .seconds(10))
+        #expect(MenuBarVisibilityWatcher.watchdogWindowProbeStride == 1)
+        #expect(MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
+            snapshots: healthy, previousSnapshots: nil, tickCount: 1))
+        #expect(MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
+            snapshots: healthy, previousSnapshots: healthy, tickCount: 2))
+        #expect(MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
+            snapshots: healthy, previousSnapshots: healthy, tickCount: 3))
+    }
 }

@@ -765,7 +765,7 @@ struct UsagePoolPopoverView: View {
     /// Thirty days of API-equivalent cost as a small daily bar chart, today highlighted.
     private func costLine(_ provider: UsageProvider) -> some View {
         let tint = UsageMenuCardView.Model.progressColor(for: provider)
-        let cost = self.state.providerCosts[provider]
+        let cost = self.state.providerCost(for: provider)
         let daily = cost?.days.map { (id: $0.id, cost: $0.costs.reduce(0, +)) } ?? []
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {

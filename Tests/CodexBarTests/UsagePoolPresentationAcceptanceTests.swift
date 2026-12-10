@@ -324,4 +324,19 @@ struct UsagePoolPresentationAcceptanceTests {
         #expect(UsagePoolPaceGauge.color(.ahead) == .orange)
         #expect(UsagePoolPaceGauge.color(.behind) == .blue)
     }
+
+    @Test func claudeForecastWarningIsRetainedInPresentationErrors() {
+        let now = UsagePoolPopoverTests.date("2026-12-01T12:42:00Z")
+        // Fresh Claude account with no weekly window causes UsagePoolForecast.forecast to throw.
+        let account = UsagePoolForecast.Account(
+            id: "claude:cswap:1",
+            displayName: "Work-1",
+            weekly: nil,
+            session: UsagePoolPopoverTests.window(25, "2026-12-01T15:00:00Z", minutes: 300),
+            measuredAt: now,
+            isActive: true)
+        let presentation = UsagePoolPresentation()
+        presentation.update(accounts: [account], codex: nil, sources: [], now: now)
+        #expect(presentation.errors.contains("Claude: a readable weekly clock is needed for a forecast."))
+    }
 }
