@@ -190,12 +190,14 @@ struct LiveAgentCount: Equatable, Sendable {
             executablePath: self.executablePath)
     }
 
-    /// Reads the current user's process table directly via Darwin `sysctl(KERN_PROC_UID)` and
-    /// `sysctl(KERN_PROCARGS2)`, avoiding spawning `/bin/ps` subprocesses.
-    /// Processes whose `p_comm` cannot match any agent, wrapper, or T3/Codex runtime skip
-    /// `KERN_PROCARGS2` while keeping their `pid`/`parent` link for ancestry traversal.
-    static func readHostProcessesInProcess(t3PID: Int? = nil) -> [(pid: Int, parent: Int, command: String)]? {
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(getuid())]
+    /// Darwin sysctl selector matching `ps -U` (real UID).
+    static let hostProcessSysctlSelector: Int32 = KERN_PROC_RUID
+
+    /// Reads the current user's process table directly via Darwin `sysctl(KERN_PROC_RUID)` and
+    /// `sysctl(KERN_PROCARGS2)`, avoiding spawning `/bin/ps` subprocesses while preserving full
+    /// command lines for every process (including non-standard shell wrappers like `dash`).
+    static func readHostProcessesInProcess(t3PID _: Int? = nil) -> [(pid: Int, parent: Int, command: String)]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, Self.hostProcessSysctlSelector, Int32(getuid())]
         var byteSize: size_t = 0
         guard sysctl(&mib, UInt32(mib.count), nil, &byteSize, nil, 0) == 0, byteSize > 0 else {
             return nil
@@ -229,34 +231,11 @@ struct LiveAgentCount: Equatable, Sendable {
             let pid = proc.kp_proc.p_pid
             guard pid > 0 else { continue }
             let parent = Int(proc.kp_eproc.e_ppid)
-            let comm = self.processCommName(proc.kp_proc)
-            let needsFullArgs = (t3PID == Int(pid)) || self.shouldInspectProcessArgs(comm: comm)
-            let command: String = if needsFullArgs {
-                self.commandLine(pid: pid, buffer: &argsBuffer) ?? comm
-            } else {
-                comm
-            }
+            let command = self.commandLine(pid: pid, buffer: &argsBuffer) ?? self.processCommName(proc.kp_proc)
             guard !command.isEmpty else { continue }
             result.append((pid: Int(pid), parent: parent, command: command))
         }
         return result
-    }
-
-    private static func shouldInspectProcessArgs(comm: String) -> Bool {
-        // Darwin `p_comm` is truncated at 15 chars (`MAXCOMLEN - 1`); inspect any potentially truncated name.
-        guard comm.utf8.count < 15, !comm.isEmpty else { return true }
-        // Claude versioned binaries are named like "2.1.45".
-        if let first = comm.utf8.first, first >= 0x30, first <= 0x39 { return true }
-        let lower = comm.lowercased()
-        switch lower {
-        case "claude", "codex", "gemini", "node", "bash", "zsh", "sh", "env", "gx", "cx", "lane-pool",
-             "electron", "t3 code", "t3code":
-            return true
-        default:
-            return lower.hasPrefix("python") || lower.hasPrefix("codex")
-                || lower.hasPrefix("claude") || lower.hasPrefix("gemini")
-                || lower.hasPrefix("t3")
-        }
     }
 
     private static func commandLine(pid: pid_t, buffer: inout [UInt8]) -> String? {

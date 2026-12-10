@@ -420,6 +420,49 @@ extension LiveAgentCountTests {
     }
 
     @Test
+    func inProcessHostProcessScanPreservesDashWrapperArgumentsForSubagentAncestry() throws {
+        let base: URL = if let tmp = ProcessInfo.processInfo.environment["TMPDIR"], !tmp.isEmpty {
+            URL(fileURLWithPath: tmp, isDirectory: true)
+        } else {
+            FileManager.default.temporaryDirectory
+        }
+        let dir = base.appendingPathComponent("live-agents-dash-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let wrapper = dir.appendingPathComponent("cx")
+        try "sleep 10\n".write(to: wrapper, atomically: true, encoding: .utf8)
+
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/dash")
+        child.arguments = [wrapper.path, "ro"]
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+        defer {
+            if child.isRunning { child.terminate() }
+            child.waitUntilExit()
+        }
+
+        let childPID = Int(child.processIdentifier)
+        #expect(LiveAgentCount.hostProcessSysctlSelector == KERN_PROC_RUID)
+        let processes = try #require(LiveAgentCount.readHostProcessesInProcess())
+        let found = try #require(processes.first { $0.pid == childPID })
+        #expect(found.command.contains("cx ro"))
+
+        let synthetic = """
+        \(found.pid) \(found.parent) \(found.command)
+        999991 \(found.pid) codex exec --json
+        """
+        let count = LiveAgentCount.read(
+            processes: synthetic,
+            t3PID: nil,
+            database: URL(fileURLWithPath: "/nonexistent"),
+            executablePath: { $0 == 999991 ? "/opt/homebrew/bin/codex" : nil })
+        #expect(count.codex == .init(sessions: 0, subagents: 1))
+    }
+
+    @Test
     func consolidatedClaudeSwapWatcherReportsChangedFileNames() async throws {
         let base: URL = if let tmp = ProcessInfo.processInfo.environment["TMPDIR"], !tmp.isEmpty {
             URL(fileURLWithPath: tmp, isDirectory: true)
