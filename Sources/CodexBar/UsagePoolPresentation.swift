@@ -427,7 +427,9 @@ final class UsagePoolPresentation {
         self.rebuildAnalytics()
         if self.tab == .spend { self.refreshScanStatus(now: now) }
         self.providerCosts = [:]
-        for (provider, scope) in [(UsageProvider.claude, AllAccountsDashboardModel.Scope.claude), (.codex, .codex)] {
+        for (provider, scope) in [
+            (UsageProvider.claude, AllAccountsDashboardModel.Scope.claude), (.codex, .codex), (.gx, .gemini),
+        ] {
             self.providerCosts[provider] = AllAccountsDashboardModel.make(sources: sources, scope: scope, now: now)
         }
     }
@@ -524,7 +526,8 @@ final class UsagePoolPresentation {
             codex: selected?.codex, resetCredits: selected?.resetCredits,
             claudeAccounts: self.accounts, codexAccounts: self.codexAccounts,
             codexWeeklyHistory: Dictionary(uniqueKeysWithValues: self.codexInputs.map { ($0.id, $0.weeklyHistory) }),
-            codexResults: self.codexAccounts.compactMap { self.codexModels[$0.id]?.codex })
+            codexResults: self.codexAccounts.compactMap { self.codexModels[$0.id]?.codex },
+            agyUsage: self.geminiEnabled ? self.agyUsage : nil)
     }
 
     func handleKey(

@@ -6,6 +6,15 @@ public struct SharedCostUsage: Codable, Sendable {
     public static let schemaVersion = 1
     public static let directory = URL(fileURLWithPath: "/Users/Shared/AgentMeter", isDirectory: true)
     public static let maxAge: TimeInterval = 2 * 24 * 60 * 60
+    public static let providers: Set<UsageProvider> = [.claude, .codex, .gx]
+
+    public static func engineName(for provider: UsageProvider) -> String {
+        provider == .gx ? "gemini" : provider.rawValue
+    }
+
+    public static func includesEngine(_ engine: String) -> Bool {
+        self.providers.contains { self.engineName(for: $0) == engine }
+    }
 
     public struct Model: Codable, Sendable {
         public let name: String
@@ -64,11 +73,13 @@ public struct SharedCostUsage: Codable, Sendable {
         public let engine: String
         public let generatedAt: Date
         public let daily: [Day]
+        public let gemini: GXAnalytics.History?
 
-        public init(provider: UsageProvider, snapshot: CostUsageTokenSnapshot) {
-            self.engine = provider == .gx ? "gemini" : provider.rawValue
+        public init(provider: UsageProvider, snapshot: CostUsageTokenSnapshot, gemini: GXAnalytics.History? = nil) {
+            self.engine = SharedCostUsage.engineName(for: provider)
             self.generatedAt = snapshot.updatedAt
             self.daily = snapshot.daily.map(Day.init)
+            self.gemini = gemini
         }
 
         public var report: CostUsageDailyReport {
@@ -97,7 +108,7 @@ public struct SharedCostUsage: Codable, Sendable {
         self.schemaVersion = Self.schemaVersion
         self.generatedAt = generatedAt
         self.user = user
-        self.engines = engines.filter { ["claude", "codex"].contains($0.engine) }
+        self.engines = engines.filter { Self.includesEngine($0.engine) }
     }
 
     public static func defaultURL(user: String = NSUserName(), directory: URL = Self.directory) -> URL {
@@ -167,7 +178,7 @@ public struct SharedCostUsage: Codable, Sendable {
                   url.lastPathComponent == Self.defaultURL(user: aggregate.user).lastPathComponent,
                   Self.ownerMatches(user: aggregate.user, at: url)
             else { return [] }
-            return aggregate.engines.filter { ["claude", "codex"].contains($0.engine) }.map { engine in
+            return aggregate.engines.filter { Self.includesEngine($0.engine) }.map { engine in
                 Source(
                     user: aggregate.user, usage: engine,
                     stale: now.timeIntervalSince(aggregate.generatedAt) > Self.maxAge
@@ -192,7 +203,8 @@ public actor SharedCostUsageExchange {
 
     public func publish(
         provider: UsageProvider,
-        snapshot: CostUsageTokenSnapshot,
+        snapshot: CostUsageTokenSnapshot?,
+        gemini: GXAnalytics.History? = nil,
         user: String = NSUserName(),
         directory: URL = SharedCostUsage.directory,
         now: Date = Date(),
@@ -200,11 +212,10 @@ public actor SharedCostUsageExchange {
     {
         let url = SharedCostUsage.defaultURL(user: user, directory: directory)
         var engines = (try? SharedCostUsage.read(at: url))?.engines ?? []
-        engines.removeAll { engine in
-            engine.engine == provider.rawValue || !enabledProviders.contains { $0.rawValue == engine.engine }
-        }
-        if enabledProviders.contains(provider) {
-            engines.append(.init(provider: provider, snapshot: snapshot))
+        let enabledEngines = Set(enabledProviders.map(SharedCostUsage.engineName(for:)))
+        engines.removeAll { $0.engine == SharedCostUsage.engineName(for: provider) || !enabledEngines.contains($0.engine) }
+        if let snapshot, enabledProviders.contains(provider) {
+            engines.append(.init(provider: provider, snapshot: snapshot, gemini: gemini))
         }
         try SharedCostUsage(user: user, engines: engines, generatedAt: now).write(to: url)
         return SharedCostUsage.importedSources(directory: directory, ownUser: user, now: now)

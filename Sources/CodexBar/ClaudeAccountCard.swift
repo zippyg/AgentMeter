@@ -41,7 +41,7 @@ struct ClaudeAccountCard: View {
                     Text("Week · No reading").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 if let projection = self.projection {
-                    Text(projection).font(.system(size: 11)).foregroundStyle(self.amber)
+                    Text(projection).font(.system(size: 11)).foregroundStyle(Self.amber(in: self.colorScheme))
                         .lineLimit(1).minimumScaleFactor(0.85)
                 } else if let text = self.row.projectionText {
                     Text(text).font(.system(size: 11)).foregroundStyle(.secondary)
@@ -190,7 +190,7 @@ struct ClaudeAccountCard: View {
                 Text(title).fontWeight(.medium)
                 Spacer()
                 Text("\(Int(percent.rounded()))% used")
-                self.paceChip(pace)
+                Self.paceChip(pace, colorScheme: self.colorScheme)
             }
             .font(.system(size: 12))
             UsageProgressBar(percent: percent,
@@ -212,9 +212,9 @@ struct ClaudeAccountCard: View {
             .compactMap(\.self).joined(separator: ", "))
     }
 
-    private func paceChip(_ pace: Int?) -> some View {
+    static func paceChip(_ pace: Int?, colorScheme: ColorScheme) -> some View {
         let style: AnyShapeStyle = if let pace, pace != 0 {
-            AnyShapeStyle(pace > 0 ? self.amber : self.green)
+            AnyShapeStyle(pace > 0 ? Self.amber(in: colorScheme) : Self.green(in: colorScheme))
         } else {
             AnyShapeStyle(.secondary)
         }
@@ -237,7 +237,7 @@ struct ClaudeAccountCard: View {
         let pace = window.pacePoints
         let paceHelp = pace.map(Self.paceHelp)
         let paceStyle = if let pace, pace != 0 {
-            AnyShapeStyle(pace > 0 ? self.amber : self.green)
+            AnyShapeStyle(pace > 0 ? Self.amber(in: self.colorScheme) : Self.green(in: self.colorScheme))
         } else {
             AnyShapeStyle(.secondary)
         }
@@ -305,12 +305,12 @@ struct ClaudeAccountCard: View {
         self.colorScheme == .dark ? self.tint : Color(red: 0.57, green: 0.26, blue: 0.17)
     }
 
-    private var amber: Color {
-        self.colorScheme == .dark ? .orange : Color(red: 0.57, green: 0.33, blue: 0.06)
+    private static func amber(in colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? .orange : Color(red: 0.57, green: 0.33, blue: 0.06)
     }
 
-    private var green: Color {
-        self.colorScheme == .dark ? .green : Color(red: 0.16, green: 0.43, blue: 0.25)
+    private static func green(in colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? .green : Color(red: 0.16, green: 0.43, blue: 0.25)
     }
 }
 
@@ -321,8 +321,8 @@ extension ClaudeAccountCard {
 
     private func color(_ tone: Tone) -> Color {
         switch tone {
-        case .green: self.green
-        case .amber: self.amber
+        case .green: Self.green(in: self.colorScheme)
+        case .amber: Self.amber(in: self.colorScheme)
         case .grey: .secondary
         }
     }
@@ -437,7 +437,7 @@ extension ClaudeAccountCard {
         window.awaitingRead ? "≈0%" : "\(Int(window.displayedPercent.rounded()))%"
     }
 
-    private static func paceHelp(_ points: Int) -> String {
+    static func paceHelp(_ points: Int) -> String {
         guard points != 0 else { return "On an even pace to reset" }
         let direction = points > 0 ? "above" : "below"
         let unit = abs(points) == 1 ? "percentage point" : "percentage points"

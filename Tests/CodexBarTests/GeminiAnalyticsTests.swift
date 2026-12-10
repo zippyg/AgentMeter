@@ -21,7 +21,8 @@ struct GeminiAnalyticsTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let ledger = directory.appendingPathComponent("fixture.jsonl")
-        let environment = ["AGENTMETER_GX_LEDGER": ledger.path]
+        let laneLedger = directory.appendingPathComponent("gx-rw.jsonl")
+        let environment = ["AGENTMETER_GX_LEDGER": ledger.path, "AGENTMETER_GX_RW_LEDGER": laneLedger.path]
         let exportURL = directory.appendingPathComponent(AgentMeterUsageExport.filename)
         func readExport() async throws -> AgentMeterUsageExport {
             await withCheckedContinuation { continuation in
@@ -58,6 +59,13 @@ struct GeminiAnalyticsTests {
         {broken json}
         """
         try Data(data.utf8).write(to: ledger)
+        let laneData = try """
+        {"start":"\(stamp(-1))","end":"\(stamp(0))","exit":0,"label":"fixture"}
+        {"start":"\(stamp(0))","end":"\(stamp(0))","exit":3,"label":"fixture"}
+        {"end":null,"exit":1}
+        {broken json}
+        """
+        try Data(laneData.utf8).write(to: laneLedger)
         let peers: [(UsageProvider, Int, Int, Int)] = [(.claude, 20, 10, 35), (.codex, 30, 10, 35)]
         for (provider, input, cached, tokens) in peers {
             store.overviewTokenSnapshots[provider] = .init(
@@ -66,7 +74,7 @@ struct GeminiAnalyticsTests {
                               totalTokens: tokens, costUSD: 1, modelsUsed: nil, modelBreakdowns: nil)], updatedAt: now)
         }
         let previous = store.makeUsageExport(now: now)
-        await store.refreshGeminiUsage(now: now, exportURL: exportURL)
+        await store.refreshGeminiUsage(now: now, exportURL: exportURL, sharedDirectory: directory)
 
         let sources = store.allAccountsUsageSources(now: now)
         for (window, tokens, cost) in [
@@ -110,13 +118,87 @@ struct GeminiAnalyticsTests {
         #expect(decoded.gemini?.tokens == 325 && decoded.gemini?.costUSD == 2.5)
         #expect(decoded.gemini?.dailyTokens.last == 225)
         #expect(decoded.all?.tokens == 395)
+        #expect(decoded.all?.byEngine?.map(\.label) == ["Claude", "Codex", "Gemini"])
+        #expect(decoded.gemini?.dailyGemini?.daily.last?.api.count == 3)
+        #expect(decoded.gemini?.dailyGemini?.daily.last?.laneSuccessRate == 0.5)
+        #expect(decoded.gemini?.dailyGemini?.skippedLaneLines == 2)
+        let sharedURL = SharedCostUsage.defaultURL(directory: directory)
+        #expect(try SharedCostUsage.read(at: sharedURL).engines.first?.gemini?.daily.last?.completedLanes == 2)
         #expect(decoded.claude == previous.claude && decoded.codex == previous.codex)
 
         try settings.setProviderEnabled(provider: .gx, metadata: #require(providers[.gx]), enabled: false)
         #expect(store.makeUsageExport(now: now) == previous)
         #expect(store.allAccountsUsageSources(now: now).map(\.usage.engine) == ["claude", "codex"])
-        await store.refreshGeminiUsage(now: now, exportURL: exportURL)
+        await store.refreshGeminiUsage(now: now, exportURL: exportURL, sharedDirectory: directory)
         #expect(store.overviewTokenSnapshots[.gx] == nil)
         #expect(try await readExport() == previous)
+        #expect(try SharedCostUsage.read(at: sharedURL).engines.isEmpty)
     }
+
+    @Test func localLedgersSplitModesAndKeepUnmeteredCalls() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let spend = directory.appendingPathComponent("gx-spend.jsonl")
+        let lanes = directory.appendingPathComponent("gx-rw.jsonl")
+        let now = try #require(ISO8601DateFormatter().date(from: "2026-12-10T12:30:00Z"))
+        let data = """
+        {"timestamp":"2026-12-10T12:00:00Z","engine":"agy","model":"gemini-pro","input_tokens":null,"cached_tokens":null,"output_tokens":null,"estimated_usd":0,"exit_code":0}
+        {"timestamp":"2026-12-10T12:01:00Z","engine":"agy","model":"gemini-pro","input_tokens":10,"cached_tokens":3,"output_tokens":2,"estimated_usd":0,"exit_code":0}
+        {"timestamp":"2026-12-10T12:02:00Z","engine":"api","model":"gemini-pro","input_tokens":9,"cached_tokens":4,"output_tokens":2,"estimated_usd":1.25,"overflow":true,"exit_code":0}
+        {"timestamp":"2026-12-10T12:03:00Z","engine":"api","input_tokens":null,"cached_tokens":null,"output_tokens":null,"estimated_usd":0.25,"overflow":false,"exit_code":1}
+        {"timestamp":"2026-12-10T12:04:00Z","label":"t3-neon","model":"gemini-flash","input_tokens":null,"cached_tokens":0,"output_tokens":4,"estimated_usd":null}
+        {"timestamp":"bad","engine":"agy"}
+        {"timestamp":"2026-12-10T12:05:00Z","engine":"api","input_tokens":-10,"estimated_usd":99}
+        """
+        try Data(data.utf8).write(to: spend)
+        try Data("""
+        {"start":"2026-12-09T12:00:00Z","end":"2026-12-10T12:00:00.01+00:00","exit":0}
+        {"start":"2026-12-10T12:00:00Z","end":"2026-12-10T12:01:00Z","exit":4}
+        {"end":"bad","exit":0}
+        {invalid}
+        """.utf8).write(to: lanes)
+        let result = try GXSpendLedger.analytics(ledgerURL: spend, laneURL: lanes, now: now)
+        let day = try #require(result.history.daily.first)
+        #expect(result.history.daily.count == 1)
+        #expect(day.ultra == .init(count: 2, tokens: 15))
+        #expect(day.api == .init(count: 3, tokens: 19, costUSD: 1.5, unpriced: 1))
+        #expect(day.overflow == .init(count: 1, tokens: 15, costUSD: 1.25))
+        #expect(day.completedLanes == 2 && day.laneSuccessRate == 0.5)
+        #expect(result.history.skippedSpendLines == 2 && result.history.skippedLaneLines == 2)
+        #expect(result.tokens.daily.reduce(0) { $0 + ($1.requestCount ?? 0) } == 5)
+        #expect(result.tokens.daily.flatMap { $0.accountBreakdowns ?? [] }.contains { $0.modelName == "t3" })
+
+        let dashboard = try #require(AllAccountsDashboardModel.make(sources: [
+            .init(user: "Fixture", usage: .init(provider: .gx, snapshot: result.tokens, gemini: result.history), stale: false),
+        ], now: now))
+        let plotted = try #require(dashboard.days.last)
+        #expect(dashboard.chartSeries.map { $0.value(on: plotted, metric: .calls) } == [2, 2, 1])
+        #expect(dashboard.chartSeries.map { $0.value(on: plotted, metric: .tokens) } == [15, 4, 15])
+        #expect(dashboard.chartSeries.map { $0.value(on: plotted, metric: .cost) } == [0, 0.25, 1.25])
+
+        // The second write invalidates the cached spend ledger. The lane history still works after its removal.
+        try Data((data + "\n" + #"{"timestamp":"2026-12-10T12:06:00Z","engine":"agy","estimated_usd":0}"#).utf8)
+            .write(to: spend)
+        let updated = try GXSpendLedger.analytics(ledgerURL: spend, laneURL: lanes, now: now)
+        #expect(updated.history.daily.first?.ultra.count == 3)
+        try FileManager.default.removeItem(at: spend)
+        let laneOnly = try GXSpendLedger.analytics(ledgerURL: spend, laneURL: lanes, now: now)
+        #expect(!laneOnly.history.spendLedgerAvailable)
+        #expect(laneOnly.history.daily.first?.completedLanes == 2)
+    }
+
+    @Test func weeklyUltraPaceUsesFreshQuotaReading() throws {
+        let usage = AgyUsage.decode(Data("""
+        {"state":"ok","read_at":"2026-12-10T12:00:00Z","windows":{"weekly":{"used":0.75,"resets_at":"2026-12-14T00:00:00Z"}}}
+        """.utf8))
+        let now = try #require(usage.readAt)
+        let fresh = UsagePoolViewModel(now: now, claude: nil, codex: nil, agyUsage: usage)
+        #expect(fresh.geminiPosition?.delta == 0.25)
+        let position = try #require(fresh.geminiPosition)
+        #expect(fresh.overallPaceTitle == UsagePoolViewModel.paceTitle(position))
+        let stale = UsagePoolViewModel(now: now.addingTimeInterval(1801), claude: nil, codex: nil, agyUsage: usage)
+        #expect(stale.geminiPosition == nil)
+    }
+
 }

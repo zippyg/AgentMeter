@@ -99,18 +99,21 @@ public enum GXSpendLedger {
     public static let defaultMonthlyCapUSD: Double = 400
 
     public static func ledgerURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
-        if let path = environment["AGENTMETER_GX_LEDGER"], !path.isEmpty {
+        self.ledgerURL("gx-spend.jsonl", override: "AGENTMETER_GX_LEDGER", environment: environment)
+    }
+
+    public static func laneLedgerURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        self.ledgerURL("gx-rw.jsonl", override: "AGENTMETER_GX_RW_LEDGER", environment: environment)
+    }
+
+    private static func ledgerURL(_ filename: String, override: String, environment: [String: String]) -> URL {
+        if let path = environment[override], !path.isEmpty {
             return URL(fileURLWithPath: path)
         }
-        let home: URL = if let raw = environment["HOME"], !raw.isEmpty {
-            URL(fileURLWithPath: raw, isDirectory: true)
-        } else {
-            FileManager.default.homeDirectoryForCurrentUser
-        }
-        return home
-            .appendingPathComponent(".claude", isDirectory: true)
-            .appendingPathComponent("agent-logs", isDirectory: true)
-            .appendingPathComponent("gx-spend.jsonl", isDirectory: false)
+        let home = environment["HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser
+        return home.appendingPathComponent(".claude/agent-logs", isDirectory: true)
+            .appendingPathComponent(filename, isDirectory: false)
     }
 
     public static func isAvailable(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
@@ -132,26 +135,16 @@ public enum GXSpendLedger {
         monthlyCapUSD: Double,
         now: Date = Date()) throws -> GXUsageSnapshot
     {
-        try self.summarize(data: self.read(ledgerURL), monthlyCapUSD: monthlyCapUSD, now: now)
-    }
-
-    private static func read(_ ledgerURL: URL) throws -> Data {
-        guard FileManager.default.fileExists(atPath: ledgerURL.path) else {
-            throw GXUsageError.ledgerMissing(ledgerURL.path)
-        }
-        // The ledger only grows; refuse a pathological file rather than stall the refresh.
-        let size = (try? FileManager.default.attributesOfItem(atPath: ledgerURL.path)[.size] as? Int) ?? 0
-        if size > Self.maxLedgerBytes {
-            throw GXUsageError.readFailed("ledger is larger than \(Self.maxLedgerBytes / 1_000_000) MB")
-        }
-        do {
-            return try Data(contentsOf: ledgerURL)
-        } catch {
-            throw GXUsageError.readFailed(error.localizedDescription)
-        }
+        let parsed = try self.spendCache.load(ledgerURL)
+        return self.summarize(parsed: parsed, monthlyCapUSD: monthlyCapUSD, now: now)
     }
 
     public static func summarize(data: Data, monthlyCapUSD: Double, now: Date = Date()) -> GXUsageSnapshot {
+        self.summarize(parsed: self.parse(data, as: LedgerRow.self, timestamp: \.timestamp),
+                       monthlyCapUSD: monthlyCapUSD, now: now)
+    }
+
+    private static func summarize(parsed: Parsed<LedgerRow>, monthlyCapUSD: Double, now: Date) -> GXUsageSnapshot {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "UTC")!
         let nowParts = calendar.dateComponents([.year, .month, .day], from: now)
@@ -162,9 +155,9 @@ public enum GXSpendLedger {
         var todayUSD = 0.0
         var todayCalls = 0
         var todayUnpriced = 0
-        let skipped = self.scan(data) { row, stamp in
+        for (row, stamp) in parsed.rows where !row.isUltra {
             let parts = calendar.dateComponents([.year, .month, .day], from: stamp)
-            guard parts.year == nowParts.year, parts.month == nowParts.month else { return }
+            guard parts.year == nowParts.year, parts.month == nowParts.month else { continue }
 
             let value = row.estimatedUSD ?? 0
             let unpriced = row.isUnpriced ? 1 : 0
@@ -190,31 +183,56 @@ public enum GXSpendLedger {
             todayCalls: todayCalls,
             todayUnpricedCalls: todayUnpriced,
             monthlyCapUSD: monthlyCapUSD,
-            skippedLines: skipped,
+            skippedLines: parsed.skipped,
             resetsAt: resetsAt,
             updatedAt: now)
     }
 
     public static func analyticsSnapshot(ledgerURL: URL, now: Date = Date()) throws -> CostUsageTokenSnapshot {
-        let data = try self.read(ledgerURL)
+        try self.analytics(ledgerURL: ledgerURL, now: now).tokens
+    }
+
+    public static func analytics(
+        ledgerURL: URL, laneURL: URL? = nil, now: Date = Date(), historyDays: Int? = nil) throws -> GXAnalytics
+    {
+        let lanes = laneURL.flatMap { try? self.laneCache.load($0) }
+        let spend = if laneURL == nil {
+            try self.spendCache.load(ledgerURL)
+        } else {
+            try? self.spendCache.load(ledgerURL)
+        }
         let calendar = Calendar.current
-        let recent = calendar.date(byAdding: .day, value: -29, to: now) ?? now
+        let days = min(365, max(1, historyDays ?? 30))
+        let recent = calendar.date(byAdding: .day, value: 1 - days, to: now) ?? now
         let monthStart = calendar.dateInterval(of: .month, for: now)?.start ?? now
-        let start = CostUsageScanner.CostUsageDayRange.dayKey(from: min(recent, monthStart))
+        let start = CostUsageScanner.CostUsageDayRange.dayKey(from: historyDays == nil ? min(recent, monthStart) : recent)
         let today = CostUsageScanner.CostUsageDayRange.dayKey(from: now)
         var daily: [AnalyticsKey: AnalyticsTotals] = [:]
+        var stats: [String: GXAnalytics.Day] = [:]
         var allTokens = 0
-        self.scan(data) { row, stamp in
+        for (row, stamp) in spend?.rows ?? [] {
             let day = CostUsageScanner.CostUsageDayRange.dayKey(from: stamp)
-            guard (start...today).contains(day), let model = row.model, !model.isEmpty,
-                  let input = row.inputTokens, let cached = row.cachedTokens, let output = row.outputTokens,
-                  input <= Int.max - allTokens, cached <= Int.max - allTokens - input,
-                  output <= Int.max - allTokens - input - cached
-            else { return }
-            allTokens += input + cached + output
-            let key = AnalyticsKey(day: day, model: model, unpriced: row.isUnpriced)
+            guard (start...today).contains(day) else { continue }
+            let input = row.inputTokens ?? 0
+            let cached = row.cachedTokens ?? 0
+            let output = row.outputTokens ?? 0
+            guard input <= Int.max - allTokens, cached <= Int.max - allTokens - input,
+                  output <= Int.max - allTokens - input - cached else { continue }
+            let tokens = input + cached + output
+            allTokens += tokens
+            let cost = row.isUltra ? 0 : row.estimatedUSD ?? 0
+            let usage = GXAnalytics.Calls(count: 1, tokens: tokens, costUSD: cost,
+                                          unpriced: row.isUnpriced ? 1 : 0)
+            stats[day, default: .init(date: day)].record(usage, ultra: row.isUltra, overflow: row.isOverflow)
+            let key = AnalyticsKey(day: day, model: row.model ?? "Unattributed model", unpriced: row.isUnpriced)
             daily[key, default: AnalyticsTotals()].add(
-                input: input, cached: cached, output: output, cost: row.estimatedUSD ?? 0, source: row.source)
+                input: input, cached: cached, output: output, cost: cost, source: row.source)
+        }
+        for (row, stamp) in lanes?.rows ?? [] {
+            let day = CostUsageScanner.CostUsageDayRange.dayKey(from: stamp)
+            guard (start...today).contains(day) else { continue }
+            stats[day, default: .init(date: day)].completedLanes += 1
+            if row.exit == 0 { stats[day, default: .init(date: day)].successfulLanes += 1 }
         }
         let entries = daily.keys.sorted {
             ($0.day, $0.model, $0.unpriced ? 1 : 0) < ($1.day, $1.model, $1.unpriced ? 1 : 0)
@@ -241,9 +259,23 @@ public enum GXSpendLedger {
                         ])
                 })
         }
-        return CostUsageTokenSnapshot(
-            sessionTokens: nil, sessionCostUSD: nil, last30DaysTokens: nil, last30DaysCostUSD: nil,
-            daily: entries, updatedAt: now)
+        let sortedDays = stats.values.sorted { $0.date < $1.date }
+        let todayStats = stats[today]
+        let selectedStart = CostUsageScanner.CostUsageDayRange.dayKey(from: recent)
+        let totals = sortedDays.filter { $0.date >= selectedStart }.reduce(into: GXAnalytics.Day(date: "")) { $0.add($1) }
+        return GXAnalytics(
+            tokens: CostUsageTokenSnapshot(
+                sessionTokens: spend.map { _ in (todayStats?.ultra.tokens ?? 0) + (todayStats?.api.tokens ?? 0) },
+                sessionCostUSD: spend.map { _ in todayStats?.api.costUSD ?? 0 },
+                sessionRequests: spend.map { _ in (todayStats?.ultra.count ?? 0) + (todayStats?.api.count ?? 0) },
+                last30DaysTokens: spend.map { _ in totals.ultra.tokens + totals.api.tokens },
+                last30DaysCostUSD: spend.map { _ in totals.api.costUSD },
+                last30DaysRequests: spend.map { _ in totals.ultra.count + totals.api.count },
+                historyDays: days, daily: entries, updatedAt: now),
+            history: .init(
+                daily: sortedDays,
+                spendLedgerAvailable: spend != nil, laneLedgerAvailable: lanes != nil,
+                skippedSpendLines: spend?.skipped ?? 0, skippedLaneLines: lanes?.skipped ?? 0))
     }
 
     private struct AnalyticsKey: Hashable {
@@ -272,22 +304,82 @@ public enum GXSpendLedger {
         }
     }
 
-    @discardableResult
-    private static func scan(_ data: Data, visit: (LedgerRow, Date) -> Void) -> Int {
+    private struct Parsed<Row: Sendable>: Sendable {
+        let rows: [(Row, Date)]
+        let skipped: Int
+    }
+
+    private static func parse<Row: Decodable & Sendable>(
+        _ data: Data, as _: Row.Type, timestamp: KeyPath<Row, String>) -> Parsed<Row>
+    {
         let formatter = Self.makeTimestampFormatter()
         let decoder = JSONDecoder()
+        var rows: [(Row, Date)] = []
         var skipped = 0
         for line in data.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: true) {
             if line.allSatisfy({ $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }) { continue }
-            guard let row = try? decoder.decode(LedgerRow.self, from: Data(line)),
-                  let stamp = self.parseTimestamp(row.timestamp, formatter: formatter)
+            guard let row = try? decoder.decode(Row.self, from: Data(line)),
+                  let stamp = self.parseTimestamp(row[keyPath: timestamp], formatter: formatter)
             else {
                 skipped += 1
                 continue
             }
-            visit(row, stamp)
+            rows.append((row, stamp))
         }
-        return skipped
+        return Parsed(rows: rows, skipped: skipped)
+    }
+
+    private static let spendCache = LedgerCache<LedgerRow>(timestamp: \.timestamp)
+    private static let laneCache = LedgerCache<LaneRow>(timestamp: \.end)
+
+    /// The budget and analytics share one decoded spend ledger. Day ranges are applied after loading.
+    private final class LedgerCache<Row: Decodable & Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private let timestamp: KeyPath<Row, String>
+        private var cached: (url: URL, modified: Date, size: Int, inode: UInt64, parsed: Parsed<Row>)?
+
+        init(timestamp: KeyPath<Row, String>) {
+            self.timestamp = timestamp
+        }
+
+        func load(_ url: URL) throws -> Parsed<Row> {
+            try self.lock.withLock {
+                let attributes: [FileAttributeKey: Any]
+                do {
+                    attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+                } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                    if self.cached?.url == url { self.cached = nil }
+                    throw GXUsageError.ledgerMissing(url.path)
+                } catch {
+                    throw GXUsageError.readFailed(error.localizedDescription)
+                }
+                let size = attributes[.size] as? Int ?? 0
+                guard size <= GXSpendLedger.maxLedgerBytes else {
+                    throw GXUsageError.readFailed("ledger is larger than \(GXSpendLedger.maxLedgerBytes / 1_000_000) MB")
+                }
+                let modified = attributes[.modificationDate] as? Date
+                let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+                if let cached = self.cached, cached.url == url, cached.modified == modified,
+                   cached.size == size, cached.inode == inode
+                {
+                    return cached.parsed
+                }
+                let data: Data
+                do {
+                    data = try Data(contentsOf: url)
+                } catch {
+                    throw GXUsageError.readFailed(error.localizedDescription)
+                }
+                let parsed = GXSpendLedger.parse(data, as: Row.self, timestamp: self.timestamp)
+                if let modified { self.cached = (url, modified, size, inode, parsed) }
+                return parsed
+            }
+        }
+    }
+
+    private struct LaneRow: Decodable, Sendable {
+        let end: String
+        let exit: Int
     }
 
     /// Accepts Python isoformat output: any number of fractional digits and a Z or +HH:MM offset.
@@ -326,7 +418,7 @@ public enum GXSpendLedger {
         return formatter
     }
 
-    private struct LedgerRow: Decodable {
+    private struct LedgerRow: Decodable, Sendable {
         let timestamp: String
         let estimatedUSD: Double?
         let hasUnpricedModels: Bool
@@ -335,11 +427,13 @@ public enum GXSpendLedger {
         let cachedTokens: Int?
         let outputTokens: Int?
         let source: String
+        let isUltra: Bool
+        let isOverflow: Bool
 
-        var isUnpriced: Bool { self.estimatedUSD == nil || self.hasUnpricedModels }
+        var isUnpriced: Bool { !self.isUltra && (self.estimatedUSD == nil || self.hasUnpricedModels) }
 
         private enum CodingKeys: String, CodingKey {
-            case timestamp, model, source
+            case timestamp, model, source, label, engine, overflow
             case inputTokens = "input_tokens"
             case cachedTokens = "cached_tokens"
             case outputTokens = "output_tokens"
@@ -353,22 +447,25 @@ public enum GXSpendLedger {
             // A non-numeric estimate is an unpriced call, not a bad line (same as gx.py).
             let estimate = try? container.decodeIfPresent(Double.self, forKey: .estimatedUSD)
             self.estimatedUSD = estimate.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
-            self.model = try? container.decodeIfPresent(String.self, forKey: .model)
-            func tokens(_ key: CodingKeys) -> Int? {
-                // Failed calls can record null counters. A missing or malformed counter is not a measurement.
-                guard container.contains(key) else { return nil }
-                do {
-                    let value = try container.decodeIfPresent(Int.self, forKey: key) ?? 0
-                    return value >= 0 ? value : nil
-                } catch {
-                    return nil
+            self.model = try container.decodeIfPresent(String.self, forKey: .model).flatMap { $0.isEmpty ? nil : $0 }
+            func tokens(_ key: CodingKeys) throws -> Int? {
+                let value = try container.decodeIfPresent(Int.self, forKey: key)
+                if let value, value < 0 {
+                    throw DecodingError.dataCorruptedError(forKey: key, in: container, debugDescription: "Negative token count")
                 }
+                return value
             }
-            self.inputTokens = tokens(.inputTokens)
-            self.cachedTokens = tokens(.cachedTokens)
-            self.outputTokens = tokens(.outputTokens)
-            let source = try? container.decodeIfPresent(String.self, forKey: .source)
-            self.source = source == "t3" ? "t3" : "gx"
+            self.inputTokens = try tokens(.inputTokens)
+            self.cachedTokens = try tokens(.cachedTokens)
+            self.outputTokens = try tokens(.outputTokens)
+            let source = try container.decodeIfPresent(String.self, forKey: .source)
+            let label = try container.decodeIfPresent(String.self, forKey: .label)
+            self.source = source == "t3" || label == "t3-neon" ? "t3" : "gx"
+            let engine = try container.decodeIfPresent(String.self, forKey: .engine)
+            // An engine this build does not know is counted as the API key, as gx spend does, so its
+            // dollars are never dropped.
+            self.isUltra = engine == "agy"
+            self.isOverflow = try container.decodeIfPresent(Bool.self, forKey: .overflow) == true && !self.isUltra
             if let models = try? container.decodeIfPresent([String].self, forKey: .unpricedModels) {
                 self.hasUnpricedModels = !models.isEmpty
             } else if let model = try? container.decodeIfPresent(String.self, forKey: .unpricedModels) {

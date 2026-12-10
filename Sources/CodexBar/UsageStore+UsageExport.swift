@@ -38,6 +38,8 @@ struct AgentMeterUsageExport: Codable, Equatable {
         let tokenTypes: [Row]
         /// Oldest first, one value per day, summed across users.
         let dailyTokens: [Int]
+        let byEngine: [Row]?
+        let dailyGemini: GXAnalytics.History?
 
         init(_ model: AllAccountsDashboardModel) {
             func rows(_ rows: [AllAccountsDashboardModel.Row]) -> [Row] {
@@ -52,6 +54,8 @@ struct AgentMeterUsageExport: Codable, Equatable {
             self.topModels = rows(model.models)
             self.tokenTypes = rows(model.tokenTypes)
             self.dailyTokens = model.days.map { $0.values.reduce(0, +) }
+            self.byEngine = rows(model.engines)
+            self.dailyGemini = model.geminiHistory
         }
     }
 
@@ -102,7 +106,7 @@ extension UsageStore {
               (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
               attributes[.type] as? FileAttributeType == .typeRegular,
               let aggregate = try? SharedCostUsage.read(at: url), aggregate.user == user else { return [] }
-        return aggregate.engines.filter { ["claude", "codex"].contains($0.engine) }.map {
+        return aggregate.engines.filter { SharedCostUsage.includesEngine($0.engine) }.map {
             .init(user: user, usage: $0, stale: now.timeIntervalSince(aggregate.generatedAt) > SharedCostUsage.maxAge
                 || now.timeIntervalSince($0.generatedAt) > SharedCostUsage.maxAge)
         }
@@ -110,47 +114,73 @@ extension UsageStore {
 
     var geminiEnabled: Bool { self.enabledProvidersForDisplay().contains(.gx) }
 
-    func refreshGeminiUsage(now: Date, exportURL: URL = AgentMeterUsageExport.defaultURL()) async {
-        let previous = self.overviewTokenSnapshots[.gx]
-        let snapshot: CostUsageTokenSnapshot?
-        if self.geminiEnabled {
+    var enabledSharedCostProviders: Set<UsageProvider> {
+        Set(SharedCostUsage.providers.filter { $0 == .gx ? self.geminiEnabled : self.isEnabled($0) })
+    }
+
+    func refreshGeminiUsage(
+        now: Date, exportURL: URL = AgentMeterUsageExport.defaultURL(),
+        sharedDirectory: URL = SharedCostUsage.directory) async
+    {
+        let enabled = self.geminiEnabled
+        let analytics: GXAnalytics?
+        if enabled {
             let url = GXSpendLedger.ledgerURL(environment: self.environmentBase)
-            snapshot = await Task.detached(priority: .utility) {
-                try? GXSpendLedger.analyticsSnapshot(ledgerURL: url, now: now)
+            let laneURL = GXSpendLedger.laneLedgerURL(environment: self.environmentBase)
+            analytics = await Task.detached(priority: .utility) {
+                try? GXSpendLedger.analytics(ledgerURL: url, laneURL: laneURL, now: now)
             }.value
         } else {
-            snapshot = nil
+            analytics = nil
         }
-        guard self.sessionIsActive, !Task.isCancelled else { return }
-        let current = self.geminiEnabled ? snapshot : nil
-        guard previous?.daily != current?.daily ||
-            previous.map({ AllAccountsDashboardModel.dayKey(from: $0.updatedAt) }) !=
-                current.map({ AllAccountsDashboardModel.dayKey(from: $0.updatedAt) })
+        guard self.sessionIsActive, !Task.isCancelled, enabled == self.geminiEnabled,
+              now >= (self.geminiAnalyticsRefreshedAt ?? .distantPast) else { return }
+        self.geminiAnalyticsRefreshedAt = now
+        let history = analytics.flatMap { analytics in
+            analytics.history.spendLedgerAvailable || analytics.history.laneLedgerAvailable ? analytics.history : nil
+        }
+        let snapshot = history == nil ? nil : analytics?.tokens
+        let previous = self.overviewTokenSnapshots[.gx]
+        let changed = self.geminiHistory != history || previous?.daily != snapshot?.daily
+            || previous.map { AllAccountsDashboardModel.dayKey(from: $0.updatedAt) }
+                != snapshot.map { AllAccountsDashboardModel.dayKey(from: $0.updatedAt) }
+        if changed {
+            self.geminiHistory = history
+            self.overviewTokenSnapshots[.gx] = snapshot
+            self.persistUsageExport(to: exportURL, now: now)
+        }
+        let hadCachedGemini = self.cachedOwnCostSources.contains { $0.usage.engine == "gemini" }
+        guard self.settings.costUsageEnabled,
+              changed || (history == nil && hadCachedGemini) || self.sharedCostExportFailures.contains(.gx)
         else { return }
-        self.overviewTokenSnapshots[.gx] = current
-        self.persistUsageExport(to: exportURL, now: now)
+        do {
+            _ = try await SharedCostUsageExchange.shared.publish(
+                provider: .gx, snapshot: snapshot, gemini: history,
+                directory: sharedDirectory, now: now, enabledProviders: self.enabledSharedCostProviders)
+            self.cachedOwnCostSources.removeAll { $0.usage.engine == "gemini" }
+            self.sharedCostExportFailures.remove(.gx)
+        } catch {
+            self.sharedCostExportFailures.insert(.gx)
+        }
     }
 
     /// This user's own snapshots plus every other user's shared daily counters.
     func allAccountsUsageSources(now: Date) -> [SharedCostUsage.Source] {
-        [UsageProvider.claude, .codex].compactMap { provider -> SharedCostUsage.Source? in
-            guard self.isEnabled(provider) else { return nil }
+        let enabled = self.enabledSharedCostProviders
+        let engines = Set(enabled.map(SharedCostUsage.engineName(for:)))
+        return enabled.sorted { $0.rawValue < $1.rawValue }.compactMap { provider -> SharedCostUsage.Source? in
             guard let snapshot = self.overviewTokenSnapshots[provider] else {
-                return self.cachedOwnCostSources.first { $0.usage.engine == provider.rawValue }.map {
+                if provider == .gx, self.geminiAnalyticsRefreshedAt != nil { return nil }
+                return self.cachedOwnCostSources.first { $0.usage.engine == SharedCostUsage.engineName(for: provider) }.map {
                     .init(user: $0.user, usage: $0.usage,
                           stale: $0.stale || now.timeIntervalSince($0.usage.generatedAt) > SharedCostUsage.maxAge)
                 }
             }
             return .init(
                 user: NSUserName(),
-                usage: .init(provider: provider, snapshot: snapshot),
-                stale: now.timeIntervalSince(snapshot.updatedAt) > SharedCostUsage.maxAge)
-        } + self.importedCostSources + self.geminiUsageSources
-    }
-
-    private var geminiUsageSources: [SharedCostUsage.Source] {
-        guard self.geminiEnabled, let snapshot = self.overviewTokenSnapshots[.gx] else { return [] }
-        return [.init(user: NSUserName(), usage: .init(provider: .gx, snapshot: snapshot), stale: false)]
+                usage: .init(provider: provider, snapshot: snapshot, gemini: provider == .gx ? self.geminiHistory : nil),
+                stale: provider != .gx && now.timeIntervalSince(snapshot.updatedAt) > SharedCostUsage.maxAge)
+        } + self.importedCostSources.filter { $0.usage.engine != "gemini" || engines.contains("gemini") }
     }
 
     /// Attribution key -> subscription name ("work-1", "Personal"), from the claude-swap cards.

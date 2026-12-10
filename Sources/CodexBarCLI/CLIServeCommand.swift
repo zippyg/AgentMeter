@@ -737,7 +737,7 @@ extension CodexBarCLI {
 
         let providers = Self.costProviders(from: selection)
         guard !providers.isEmpty else {
-            return Self.serveError(status: .badRequest, message: "cost is only supported for Claude and Codex")
+            return Self.serveError(status: .badRequest, message: "cost is supported for Claude, Codex and Gemini (gx)")
         }
 
         let fetcher = CostUsageFetcher()

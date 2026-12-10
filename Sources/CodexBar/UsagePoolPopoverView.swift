@@ -135,7 +135,9 @@ struct UsagePoolPopoverView: View {
         }
         self.overviewCard(.claude)
         self.overviewCard(.codex)
-        if let usage = self.state.agyUsage { self.geminiQuotaCard(usage) }
+        if self.state.geminiEnabled || self.state.agyUsage != nil {
+            self.geminiQuotaCard(self.state.agyUsage)
+        }
     }
 
     @ViewBuilder private var claude: some View {
@@ -266,17 +268,26 @@ struct UsagePoolPopoverView: View {
     }
 
     private var overallPaceGauge: some View {
-        let rows = [UsageProvider.claude, .codex].compactMap { provider -> UsagePoolPaceGauge.Row? in
-            let available = provider == .claude ? !self.state.accounts.isEmpty : self.state.codexAccount != nil
+        let providers = [UsageProvider.claude, .codex, .gx]
+        let rows = providers.compactMap { provider -> UsagePoolPaceGauge.Row? in
+            let available = switch provider {
+            case .claude: !self.state.accounts.isEmpty
+            case .gx: self.state.geminiEnabled
+            default: self.state.codexAccount != nil
+            }
             guard available else { return nil }
             let position = self.providerPosition(provider)
             let state = position.map(UsagePoolViewModel.paceState) ?? .unavailable
-            let text = state == .unavailable
-                ? UsagePoolViewModel.paceUnavailableTitle(self.paceAccount(provider), now: self.model.now)
-                : UsagePoolViewModel.paceShort(position!)
+            let text = if let position, state != .unavailable {
+                UsagePoolViewModel.paceShort(position)
+            } else if provider == .gx {
+                "No weekly reading"
+            } else {
+                UsagePoolViewModel.paceUnavailableTitle(self.paceAccount(provider), now: self.model.now)
+            }
             return .init(provider: provider, text: text, state: state)
         }
-        let markers = [UsageProvider.claude, .codex].compactMap { provider in
+        let markers = providers.compactMap { provider in
             self.providerPosition(provider)?.delta.map { UsagePoolPaceGauge.Marker(provider: provider, delta: $0) }
         }
         return UsagePoolPaceGauge(
@@ -287,7 +298,11 @@ struct UsagePoolPopoverView: View {
     }
 
     private func providerPosition(_ provider: UsageProvider) -> UsagePoolForecast.PacePosition? {
-        provider == .claude ? self.model.claudePosition : self.model.codexPosition
+        switch provider {
+        case .claude: self.model.claudePosition
+        case .gx: self.model.geminiPosition
+        default: self.model.codexPosition
+        }
     }
 
     private func paceAccount(_ provider: UsageProvider) -> UsagePoolForecast.Account? {
@@ -327,29 +342,7 @@ struct UsagePoolPopoverView: View {
         let login = self.state.overviewLogin(provider)
         let overflow = isClaude ? self.state.overviewClaudeOverflow : nil
         return VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 0) {
-                self.brand(provider)
-                if let login {
-                    let badgeColor = overflow == nil ? tint : Color.orange
-                    let badgeText = self.overviewBadgeText(provider, overflow: overflow != nil)
-                    HStack(spacing: 6) {
-                        Circle().fill(overflow == nil ? Color.green : .orange).frame(width: 7, height: 7)
-                            .accessibilityHidden(true)
-                        Text(login.name).font(.system(size: 13, weight: .semibold))
-                            .lineLimit(1).truncationMode(.middle)
-                        Text(overflow == nil ? "Active" : "Overflow")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(badgeText)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(badgeColor.opacity(0.16), in: Capsule())
-                            .fixedSize()
-                    }
-                    .accessibilityElement(children: .combine)
-                } else {
-                    Text("No active login").font(.system(size: 12)).foregroundStyle(self.secondaryText)
-                }
-            }
-            .frame(minHeight: 22)
+            self.overviewHeader(provider, name: login?.name, status: overflow == nil ? .active : .overflow)
             if isClaude, let next = self.state.overviewNextClaudeSeat {
                 Text(next).font(.system(size: 12)).foregroundStyle(self.secondaryText)
                     .lineLimit(1).minimumScaleFactor(0.85)
@@ -392,6 +385,38 @@ struct UsagePoolPopoverView: View {
         }.poolCard()
     }
 
+    private func overviewHeader(
+        _ provider: UsageProvider, name: String?, status: UsagePoolViewModel.QuotaStatus
+    ) -> some View {
+        let accent = UsageMenuCardView.Model.progressColor(for: provider)
+        let overflow = status == .overflow
+        let highlighted = status == .active || overflow
+        let badgeColor = overflow ? Color.orange : highlighted ? accent : .gray
+        return HStack(spacing: 0) {
+            self.brand(provider, tint: status == .stale ? .gray : nil)
+            if let name {
+                HStack(spacing: 6) {
+                    Circle().fill(overflow ? Color.orange : highlighted ? .green : .gray)
+                        .frame(width: 7, height: 7).accessibilityHidden(true)
+                    Text(name).font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1).truncationMode(.middle)
+                    Text(status.rawValue)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(highlighted
+                            ? AnyShapeStyle(self.overviewBadgeText(provider, overflow: overflow))
+                            : AnyShapeStyle(self.secondaryText))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(badgeColor.opacity(0.16), in: Capsule())
+                        .fixedSize()
+                }
+                .accessibilityElement(children: .combine)
+            } else {
+                Text("No active login").font(.system(size: 12)).foregroundStyle(self.secondaryText)
+            }
+        }
+        .frame(minHeight: 22)
+    }
+
     private func overviewBadgeText(_ provider: UsageProvider, overflow: Bool) -> Color {
         let dark = self.colorScheme == .dark
         if overflow {
@@ -403,22 +428,37 @@ struct UsagePoolPopoverView: View {
         return Color(red: color.red * shade + lift, green: color.green * shade + lift, blue: color.blue * shade + lift)
     }
 
-    private func overviewWindow(_ title: String, duration: String, window: RateWindow, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+    private func overviewWindow(
+        _ title: String, duration: String, window: RateWindow, tint: Color,
+        geminiStatus: UsagePoolViewModel.QuotaStatus? = nil
+    ) -> some View {
+        let steady = geminiStatus == .stale ? nil : UsagePoolViewModel.steadyPercent(window, now: self.model.now)
+        return VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(title).fontWeight(.medium)
                 Spacer()
+                if geminiStatus != nil, let steady {
+                    let pace = Int((window.usedPercent - steady).rounded())
+                    ClaudeAccountCard.paceChip(pace, colorScheme: self.colorScheme)
+                        .accessibilityLabel(ClaudeAccountCard.paceHelp(pace))
+                }
                 Text("\(Int(window.usedPercent.rounded()))% used").font(.system(size: 12))
             }
             .frame(minHeight: 19)
             UsageProgressBar(percent: window.usedPercent, tint: tint, accessibilityLabel: title,
-                             pacePercent: UsagePoolViewModel.steadyPercent(window, now: self.model.now))
+                             pacePercent: steady)
                 .accessibilityHidden(true)
             HStack {
                 Text(duration)
                 Spacer()
                 if let reset = window.resetsAt {
-                    Text(reset > self.model.now ? "Resets \(self.overviewReset(reset, short: window.windowMinutes == 300))" : "Awaiting read")
+                    if reset > self.model.now {
+                        let short = window.windowMinutes == 300
+                        let text = self.overviewReset(reset, short: short, london: geminiStatus != nil)
+                        Text("Resets \(text)")
+                    } else {
+                        Text("Awaiting read")
+                    }
                 } else if window.windowMinutes == 300 {
                     Text("Not started · starts on first use")
                 }
@@ -429,60 +469,29 @@ struct UsagePoolPopoverView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func overviewReset(_ date: Date, short: Bool) -> String {
-        let now = self.model.now
-        let reference = short ? date : now
-        return "\(UsagePoolViewModel.dateText(date, now: reference)) · \(self.countdown(to: date))"
+    private func overviewReset(_ date: Date, short: Bool, london: Bool = false) -> String {
+        UsagePoolViewModel.overviewReset(date, short: short, now: self.model.now, london: london)
     }
 
-    private func geminiQuotaCard(_ usage: AgyUsage) -> some View {
-        let isStale = usage.isStale(at: self.model.now)
-        let tint = isStale ? .gray : UsageMenuCardView.Model.progressColor(for: .gx)
+    func geminiQuotaCard(_ usage: AgyUsage?) -> some View {
+        let status = UsagePoolViewModel.geminiQuotaStatus(usage, now: self.model.now)
+        let accent = UsageMenuCardView.Model.progressColor(for: .gx)
+        let tint = status == .stale ? accent.opacity(0.55) : accent
         return VStack(alignment: .leading, spacing: 9) {
-            self.brand(.gx, tint: tint)
-                .frame(minHeight: 22)
-            if let windows = usage.windows {
-                if let fiveHour = windows.fiveHour {
-                    self.geminiQuotaMeter("5-hour", window: fiveHour, tint: tint, isStale: isStale)
-                }
-                if let weekly = windows.weekly {
-                    self.geminiQuotaMeter("Weekly", window: weekly, tint: tint, isStale: isStale)
-                }
-            } else {
-                Text(usage.state == .notSignedIn ? "agy: sign in" : "Gemini usage unavailable")
-                    .font(.system(size: 12)).foregroundStyle(self.secondaryText)
+            self.overviewHeader(.gx, name: "Ultra", status: status)
+            if let session = usage?.windows?.fiveHour {
+                self.overviewWindow("Session", duration: "5 hour", window: .init(
+                    usedPercent: session.used * 100, windowMinutes: 300, resetsAt: session.resetsAt, resetDescription: nil),
+                    tint: tint, geminiStatus: status)
             }
-            if let readAt = usage.readAt {
-                let age = UsagePoolFleet.age(min(readAt, self.model.now), now: self.model.now)
-                Text(isStale ? "Read \(age) ago · Stale" : "Read \(age) ago")
-                    .font(.system(size: 11)).foregroundStyle(self.secondaryText)
+            if let weekly = usage?.windows?.weekly {
+                self.overviewWindow("Weekly", duration: "7 day", window: .init(
+                    usedPercent: weekly.used * 100, windowMinutes: 10080, resetsAt: weekly.resetsAt, resetDescription: nil),
+                    tint: tint, geminiStatus: status)
             }
         }
-        .foregroundStyle(isStale ? .secondary : .primary)
+        .foregroundStyle(status == .stale ? .secondary : .primary)
         .poolCard()
-    }
-
-    private static let londonCalendar: Calendar = {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Europe/London")!
-        return calendar
-    }()
-
-    private func geminiQuotaMeter(_ title: String, window: AgyUsage.Window, tint: Color, isStale: Bool) -> some View {
-        // Compare on the percent the label shows, so "95% used" is always red.
-        let shown = (window.used * 100).rounded()
-        let barTint: Color = if isStale {
-            tint
-        } else if shown >= 95 {
-            .red
-        } else if shown >= 80 {
-            .orange
-        } else {
-            tint
-        }
-        let reset = UsagePoolViewModel.dateText(window.resetsAt, now: self.model.now, calendar: Self.londonCalendar)
-        return self.geminiMeter(title, percent: window.used * 100, tint: barTint, amount: "Resets \(reset)")
-            .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder private var codex: some View {
@@ -529,10 +538,11 @@ struct UsagePoolPopoverView: View {
         }
     }
 
-    @ViewBuilder private var gemini: some View {
+    @ViewBuilder var gemini: some View {
         let tint = UsageMenuCardView.Model.progressColor(for: .gx)
+        self.geminiQuotaCard(self.state.agyUsage)
+        self.loginSectionTitle("API key (overflow)")
         VStack(alignment: .leading, spacing: 9) {
-            self.brand(.gx, showsPlan: false)
             if let budget = self.state.geminiBudget {
                 if let reading = self.state.geminiUsageReading,
                    let text = reading.text(for: budget.updatedAt, now: self.model.now)
@@ -542,7 +552,7 @@ struct UsagePoolPopoverView: View {
                 }
                 let percent = budget.limit > 0 ? min(100, budget.used / budget.limit * 100) : 100
                 let remaining = Self.geminiUSD(max(0, budget.limit - budget.used))
-                self.geminiMeter("Monthly budget", percent: percent, tint: tint,
+                self.geminiAPIMeter("Monthly budget", percent: percent, tint: tint,
                                  amount: "\(Self.geminiUSD(budget.used)) of \(Self.geminiUSD(budget.limit)) · \(remaining) left")
                 if let reset = budget.resetsAt {
                     Text("Resets \(Self.geminiDate(reset, format: "d MMM yyyy"))")
@@ -551,11 +561,13 @@ struct UsagePoolPopoverView: View {
             } else {
                 Text("No local gx spend ledger reading.").foregroundStyle(self.secondaryText)
             }
+            Divider()
+            self.costLine(.gx)
         }.poolCard()
 
         VStack(alignment: .leading, spacing: 9) {
             if let billing = self.state.geminiBilling {
-                self.geminiMeter("Credit", percent: billing.creditUsedPercent, tint: tint, amount:
+                self.geminiAPIMeter("Credit", percent: billing.creditUsedPercent, tint: tint, amount:
                     "\(Self.geminiUSD(billing.creditRemainingUSD)) left of \(Self.geminiUSD(billing.creditTotalUSD))")
                 Text("Expires \(Self.geminiDate(billing.creditExpires, format: "d MMM yyyy"))"
                     + " · as of \(Self.geminiDate(billing.asOf, format: "d MMM HH:mm", timeZone: .current))")
@@ -570,7 +582,7 @@ struct UsagePoolPopoverView: View {
         }.poolCard()
     }
 
-    private func geminiMeter(_ title: String, percent: Double, tint: Color, amount: String) -> some View {
+    private func geminiAPIMeter(_ title: String, percent: Double, tint: Color, amount: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(title).fontWeight(.medium)
@@ -753,7 +765,7 @@ struct UsagePoolPopoverView: View {
         let daily = cost?.days.map { (id: $0.id, cost: $0.costs.reduce(0, +)) } ?? []
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
-                Text("API-equivalent").font(.subheadline).fontWeight(.medium)
+                Text(provider == .gx ? "API spend" : "API-equivalent").font(.subheadline).fontWeight(.medium)
                 Spacer()
                 if let cost {
                     Text("30 days: \(UsageFormatter.tokenCountString(cost.tokens)) tokens · \(UsageFormatter.usdString(cost.cost))")
@@ -773,7 +785,7 @@ struct UsagePoolPopoverView: View {
                 .chartXAxis(.hidden).chartYAxis(.hidden).chartLegend(.hidden)
                 .chartXScale(domain: cost.chartDomain)
                 .frame(height: 34)
-                .accessibilityLabel("Daily API-equivalent cost, last 30 days")
+                .accessibilityLabel("Daily \(provider == .gx ? "Gemini API" : "API-equivalent") cost, last 30 days")
                 HStack {
                     Text(cost.days.first.map { UsagePoolViewModel.axisDateText($0.id) } ?? "")
                     Spacer()
@@ -817,9 +829,6 @@ struct UsagePoolPopoverView: View {
     }
 
     private func time(_ date: Date) -> String { UsagePoolViewModel.dateText(date, now: self.model.now) }
-    private func countdown(to date: Date) -> String {
-        UsagePoolViewModel.countdown(to: date, now: self.model.now)
-    }
     private func empty(_ provider: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text("\(provider) unavailable").fontWeight(.medium)

@@ -50,6 +50,7 @@ struct UsagePoolViewModel {
     var codexAccounts: [UsagePoolForecast.Account] = []
     var codexWeeklyHistory: [String: [PlanUtilizationHistoryEntry]] = [:]
     var codexResults: [UsagePoolForecast.Result] = []
+    var agyUsage: AgyUsage?
     var availableResets: [CodexResetCredits.Credit] {
         (self.resetCredits?.credits ?? []).filter {
             $0.status == "available" && ($0.expiresAt == nil || $0.expiresAt! > self.now)
@@ -151,6 +152,17 @@ struct UsagePoolViewModel {
             accounts: accounts.filter { !UsagePoolFleet.isStale($0, now: self.now) }, now: self.now)
     }
 
+    var geminiPosition: UsagePoolForecast.PacePosition? {
+        guard let usage = self.agyUsage, !usage.isStale(at: self.now),
+              let weekly = usage.windows?.weekly, weekly.resetsAt > self.now else { return nil }
+        let window = RateWindow(usedPercent: weekly.used * 100, windowMinutes: 10080, resetsAt: weekly.resetsAt,
+                                resetDescription: nil)
+        let account = UsagePoolForecast.Account(
+            id: "gemini-ultra", displayName: "Gemini Ultra", weekly: window, measuredAt: usage.readAt,
+            calibratedCapacity: 100)
+        return UsagePoolForecast.poolPacePosition(accounts: [account], now: self.now)
+    }
+
     func codexIsIdle(_ account: UsagePoolForecast.Account) -> Bool {
         guard let weekly = account.weekly, let measured = account.measuredAt,
               !UsagePoolFleet.isStale(account, now: self.now) else { return false }
@@ -229,16 +241,20 @@ struct UsagePoolViewModel {
         Set(position?.contributions.map(\.accountID) ?? []).count
     }
     var providerPaces: [(name: String, position: UsagePoolForecast.PacePosition)] {
-        [("Claude", self.claudePosition), ("Codex", self.codexPosition)].compactMap { name, position in
-            position.map { (name, $0) }
-        }
+        [("Claude", self.claudePosition), ("Codex", self.codexPosition), ("Gemini", self.geminiPosition)]
+            .compactMap { name, position in position.map { (name, $0) } }
+    }
+    /// The headline pace: Claude and Codex, plus Gemini only when it is ahead of pace. An idle Ultra
+    /// week sits far under pace and would otherwise turn the headline "slow" or "Mixed" for no reason.
+    var headlinePaces: [(name: String, position: UsagePoolForecast.PacePosition)] {
+        self.providerPaces.filter { $0.name != "Gemini" || ($0.position.delta ?? 0) > 0 }
     }
     var pace: UsagePoolForecast.PacePosition {
-        self.providerPaces.filter { $0.position.delta != nil }.max { abs($0.position.delta ?? 0) < abs($1.position.delta ?? 0) }?.position
+        self.headlinePaces.filter { $0.position.delta != nil }.max { abs($0.position.delta ?? 0) < abs($1.position.delta ?? 0) }?.position
             ?? UsagePoolForecast.pacePosition(results: [], now: self.now)
     }
     var mixedPace: Bool {
-        let deltas = self.providerPaces.compactMap { $0.position.delta }
+        let deltas = self.headlinePaces.compactMap { $0.position.delta }
         return deltas.contains { $0 > 0.10 + 0.000000001 } && deltas.contains { $0 < -0.10 - 0.000000001 }
     }
     var overallPaceTitle: String {
@@ -426,6 +442,34 @@ struct UsagePoolViewModel {
         return "Last read \(age) ago"
     }
 
+    enum QuotaStatus: String {
+        case active = "Active"
+        case overflow = "Overflow"
+        case stale = "Stale"
+        case signIn = "Sign in"
+        case unavailable = "Unavailable"
+    }
+
+    static func geminiQuotaStatus(_ usage: AgyUsage?, now: Date) -> QuotaStatus {
+        switch usage?.state {
+        case .ok: usage?.isStale(at: now) == true ? .stale : .active
+        case .notSignedIn: .signIn
+        case .unparsed, .failed, nil: .unavailable
+        }
+    }
+
+    private static let londonCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/London")!
+        return calendar
+    }()
+
+    static func overviewReset(_ date: Date, short: Bool, now: Date, london: Bool = false) -> String {
+        let calendar = london ? Self.londonCalendar : .current
+        let absolute = Self.dateText(date, now: short ? date : now, calendar: calendar, showsWeekday: london && !short)
+        return "\(absolute) · \(Self.countdown(to: date, now: now))"
+    }
+
     private static let formatterLock = NSLock()
     private static let dateFormatters: [String: DateFormatter] = {
         Dictionary(uniqueKeysWithValues: ["HH:mm", "EEE HH:mm", "d MMM, HH:mm", "yyyy-MM-dd", "d MMM", "EEE d MMM"].map { format in
@@ -436,10 +480,16 @@ struct UsagePoolViewModel {
         })
     }()
 
-    static func dateText(_ date: Date, now: Date, calendar: Calendar = .current) -> String {
+    static func dateText(
+        _ date: Date, now: Date, calendar: Calendar = .current, showsWeekday: Bool = false
+    ) -> String {
         let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now),
                                            to: calendar.startOfDay(for: date)).day ?? 0
-        let format = days == 0 ? "HH:mm" : (1...6).contains(days) ? "EEE HH:mm" : "d MMM, HH:mm"
+        let format = if showsWeekday || (1...6).contains(days) {
+            "EEE HH:mm"
+        } else {
+            days == 0 ? "HH:mm" : "d MMM, HH:mm"
+        }
         // Keep timezone updates and formatting together when concurrent callers share the cache.
         return Self.formatterLock.withLock {
             let formatter = Self.dateFormatters[format]!
