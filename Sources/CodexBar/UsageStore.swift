@@ -809,7 +809,8 @@ final class UsageStore {
         guard let wait = self.settings.refreshFrequency.seconds else { return }
 
         // Background poller so the menu stays responsive; canceled when settings change or store deallocates.
-        let tolerance = min(30.0, max(1.0, wait * 0.1))
+        // Small slack lets macOS coalesce wakeups without visibly delaying refreshes.
+        let tolerance = min(1.0, wait * 0.1)
         self.timerTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(wait), tolerance: .seconds(tolerance)) } catch { return }
@@ -847,7 +848,7 @@ final class UsageStore {
         if self.tokenTimerTask != nil, self.tokenTimerInterval == wait { return }
         self.tokenTimerTask?.cancel()
         self.tokenTimerInterval = wait
-        let tolerance = min(60.0, max(1.0, wait * 0.1))
+        let tolerance = min(1.0, wait * 0.1)
         self.tokenTimerTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(wait), tolerance: .seconds(tolerance)) } catch { return }

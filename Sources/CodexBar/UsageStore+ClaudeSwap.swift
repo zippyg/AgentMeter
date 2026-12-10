@@ -68,7 +68,7 @@ extension UsageStore {
         guard self.claudeSwapWatchRefreshTask == nil else { return }
         let clock = ContinuousClock()
         let interval: Duration = self.claudeSwapPopoverVisible ? .seconds(1) : .seconds(10)
-        let tolerance: Duration = self.claudeSwapPopoverVisible ? .milliseconds(100) : .seconds(2)
+        let tolerance: Duration = self.claudeSwapPopoverVisible ? .milliseconds(100) : .seconds(1)
         let deadline = self.claudeSwapWatchLastRefresh?.advanced(by: interval) ?? clock.now
         self.claudeSwapWatchRefreshTaskID &+= 1
         let taskID = self.claudeSwapWatchRefreshTaskID
