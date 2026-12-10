@@ -50,6 +50,7 @@ struct UsagePoolViewModel {
     var codexAccounts: [UsagePoolForecast.Account] = []
     var codexWeeklyHistory: [String: [PlanUtilizationHistoryEntry]] = [:]
     var codexResults: [UsagePoolForecast.Result] = []
+    var agyUsage: AgyUsage?
     var availableResets: [CodexResetCredits.Credit] {
         (self.resetCredits?.credits ?? []).filter {
             $0.status == "available" && ($0.expiresAt == nil || $0.expiresAt! > self.now)
@@ -151,6 +152,17 @@ struct UsagePoolViewModel {
             accounts: accounts.filter { !UsagePoolFleet.isStale($0, now: self.now) }, now: self.now)
     }
 
+    var geminiPosition: UsagePoolForecast.PacePosition? {
+        guard let usage = self.agyUsage, !usage.isStale(at: self.now),
+              let weekly = usage.windows?.weekly, weekly.resetsAt > self.now else { return nil }
+        let window = RateWindow(usedPercent: weekly.used * 100, windowMinutes: 10080, resetsAt: weekly.resetsAt,
+                                resetDescription: nil)
+        let account = UsagePoolForecast.Account(
+            id: "gemini-ultra", displayName: "Gemini Ultra", weekly: window, measuredAt: usage.readAt,
+            calibratedCapacity: 100)
+        return UsagePoolForecast.poolPacePosition(accounts: [account], now: self.now)
+    }
+
     func codexIsIdle(_ account: UsagePoolForecast.Account) -> Bool {
         guard let weekly = account.weekly, let measured = account.measuredAt,
               !UsagePoolFleet.isStale(account, now: self.now) else { return false }
@@ -229,9 +241,8 @@ struct UsagePoolViewModel {
         Set(position?.contributions.map(\.accountID) ?? []).count
     }
     var providerPaces: [(name: String, position: UsagePoolForecast.PacePosition)] {
-        [("Claude", self.claudePosition), ("Codex", self.codexPosition)].compactMap { name, position in
-            position.map { (name, $0) }
-        }
+        [("Claude", self.claudePosition), ("Codex", self.codexPosition), ("Gemini", self.geminiPosition)]
+            .compactMap { name, position in position.map { (name, $0) } }
     }
     var pace: UsagePoolForecast.PacePosition {
         self.providerPaces.filter { $0.position.delta != nil }.max { abs($0.position.delta ?? 0) < abs($1.position.delta ?? 0) }?.position

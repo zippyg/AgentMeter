@@ -3,7 +3,7 @@ import Commander
 import Foundation
 
 extension CodexBarCLI {
-    private static let costSupportedProviders: Set<UsageProvider> = [.claude, .codex]
+    private static let costSupportedProviders = SharedCostUsage.providers
 
     static func runCost(_ values: ParsedValues) async {
         let output = CLIOutputPreferences.from(values: values)
@@ -27,7 +27,7 @@ extension CodexBarCLI {
         guard !providers.isEmpty else {
             Self.exit(
                 code: .failure,
-                message: "Error: cost is only supported for Claude and Codex.",
+                message: "Error: cost is supported for Claude, Codex and Gemini (gx).",
                 output: output,
                 kind: .args)
         }
@@ -89,6 +89,11 @@ extension CodexBarCLI {
                     provider: provider, forceRefresh: true, historyDays: 30, refreshPricing: false)
                 engines.append(.init(provider: provider, snapshot: snapshot))
             }
+            let gemini = try GXSpendLedger.analytics(
+                ledgerURL: GXSpendLedger.ledgerURL(), laneURL: GXSpendLedger.laneLedgerURL(), historyDays: 30)
+            if gemini.history.spendLedgerAvailable || gemini.history.laneLedgerAvailable {
+                engines.append(.init(provider: .gx, snapshot: gemini.tokens, gemini: gemini.history))
+            }
             let url = values.options["exportPath"]?.last.map { URL(fileURLWithPath: $0) }
                 ?? SharedCostUsage.defaultURL()
             try SharedCostUsage(engines: engines).write(to: url)
@@ -106,7 +111,8 @@ extension CodexBarCLI {
         useColor: Bool) -> String
     {
         let name = ProviderDescriptorRegistry.descriptor(for: provider).metadata.displayName
-        let header = Self.costHeaderLine("\(name) Cost (API-rate estimate)", useColor: useColor)
+        let basis = provider == .gx ? "ledger estimate" : "API-rate estimate"
+        let header = Self.costHeaderLine("\(name) Cost (\(basis))", useColor: useColor)
 
         let todayCost = snapshot.sessionCostUSD
             .map { UsageFormatter.currencyString($0, currencyCode: snapshot.currencyCode) } ?? "—"
@@ -148,6 +154,7 @@ extension CodexBarCLI {
                 cacheReadTokens: entry.cacheReadTokens,
                 cacheCreationTokens: entry.cacheCreationTokens,
                 totalTokens: entry.totalTokens,
+                requestCount: entry.requestCount,
                 costUSD: entry.costUSD,
                 modelsUsed: entry.modelsUsed,
                 modelBreakdowns: entry.modelBreakdowns?.map { breakdown in
@@ -165,9 +172,11 @@ extension CodexBarCLI {
             currencyCode: snapshot?.currencyCode,
             sessionTokens: snapshot?.sessionTokens,
             sessionCostUSD: snapshot?.sessionCostUSD,
+            sessionRequests: snapshot?.sessionRequests,
             historyDays: snapshot?.historyDays,
             last30DaysTokens: snapshot?.last30DaysTokens,
             last30DaysCostUSD: snapshot?.last30DaysCostUSD,
+            last30DaysRequests: snapshot?.last30DaysRequests,
             daily: daily,
             totals: snapshot.flatMap(Self.costTotals(from:)),
             error: error.map { Self.makeErrorPayload($0) })
@@ -294,9 +303,11 @@ struct CostPayload: Encodable {
     let currencyCode: String?
     let sessionTokens: Int?
     let sessionCostUSD: Double?
+    let sessionRequests: Int?
     let historyDays: Int?
     let last30DaysTokens: Int?
     let last30DaysCostUSD: Double?
+    let last30DaysRequests: Int?
     let daily: [CostDailyEntryPayload]
     let totals: CostTotalsPayload?
     let error: ProviderErrorPayload?
@@ -308,9 +319,11 @@ struct CostPayload: Encodable {
         currencyCode: String? = nil,
         sessionTokens: Int?,
         sessionCostUSD: Double?,
+        sessionRequests: Int? = nil,
         historyDays: Int?,
         last30DaysTokens: Int?,
         last30DaysCostUSD: Double?,
+        last30DaysRequests: Int? = nil,
         daily: [CostDailyEntryPayload],
         totals: CostTotalsPayload?,
         error: ProviderErrorPayload?)
@@ -321,9 +334,11 @@ struct CostPayload: Encodable {
         self.currencyCode = currencyCode
         self.sessionTokens = sessionTokens
         self.sessionCostUSD = sessionCostUSD
+        self.sessionRequests = sessionRequests
         self.historyDays = historyDays
         self.last30DaysTokens = last30DaysTokens
         self.last30DaysCostUSD = last30DaysCostUSD
+        self.last30DaysRequests = last30DaysRequests
         self.daily = daily
         self.totals = totals
         self.error = error
@@ -337,6 +352,7 @@ struct CostDailyEntryPayload: Encodable {
     let cacheReadTokens: Int?
     let cacheCreationTokens: Int?
     let totalTokens: Int?
+    var requestCount: Int? = nil
     let costUSD: Double?
     let modelsUsed: [String]?
     let modelBreakdowns: [CostModelBreakdownPayload]?
@@ -348,6 +364,7 @@ struct CostDailyEntryPayload: Encodable {
         case cacheReadTokens
         case cacheCreationTokens
         case totalTokens
+        case requestCount
         case costUSD = "totalCost"
         case modelsUsed
         case modelBreakdowns

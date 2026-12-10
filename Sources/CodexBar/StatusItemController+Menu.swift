@@ -780,12 +780,14 @@ extension StatusItemController {
                 menu.addItem(.separator())
             }
             // Account limit cards lead; the token and cost analytics sit below them.
-            if (context.currentProvider == .claude && self.store.claudeSwapAccounts != nil)
-                || context.currentProvider == .codex
-            {
-                self.addAllAccountsUsageCard(
-                    to: menu, scope: context.currentProvider == .claude ? .claude : .codex,
-                    width: context.menuWidth)
+            let scope: AllAccountsDashboardModel.Scope? = switch context.currentProvider {
+            case .claude where self.store.claudeSwapAccounts != nil: .claude
+            case .codex: .codex
+            case .gx: .gemini
+            default: nil
+            }
+            if let scope {
+                self.addAllAccountsUsageCard(to: menu, scope: scope, width: context.menuWidth)
             }
         }
     }

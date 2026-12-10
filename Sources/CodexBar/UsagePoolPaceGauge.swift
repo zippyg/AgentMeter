@@ -15,6 +15,14 @@ struct UsagePoolPaceGauge: View {
         let provider: UsageProvider
         let text: String
         let state: UsagePoolViewModel.PaceState
+
+        var name: String {
+            switch self.provider {
+            case .claude: "Claude"
+            case .gx: "Gemini"
+            default: "Codex"
+            }
+        }
     }
 
     struct Login: Identifiable {
@@ -65,7 +73,7 @@ struct UsagePoolPaceGauge: View {
                         HStack(spacing: 5) {
                             Circle().fill(UsageMenuCardView.Model.progressColor(for: row.provider))
                                 .frame(width: 7, height: 7)
-                            Text(row.provider == .claude ? "Claude" : "Codex").foregroundStyle(.primary)
+                            Text(row.name).foregroundStyle(.primary)
                             Text(row.text).foregroundStyle(row.state == .unavailable
                                 ? AnyShapeStyle(.secondary) : AnyShapeStyle(Self.color(row.state)))
                         }
@@ -108,7 +116,7 @@ struct UsagePoolPaceGauge: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(self.title)
         .accessibilityValue(([self.status] + self.rows.map {
-            "\($0.provider == .claude ? "Claude" : "Codex") \($0.text)"
+            "\($0.name) \($0.text)"
         } + [self.detail].compactMap { $0 }.filter { !$0.isEmpty } + self.logins.map {
             "\($0.name) \(Self.signed($0.points))\($0.estimated ? ", estimated" : "")"
         } + [self.legendTrailingAccessibility].compactMap { $0 }).joined(separator: ", "))

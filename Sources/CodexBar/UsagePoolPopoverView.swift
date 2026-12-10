@@ -268,17 +268,26 @@ struct UsagePoolPopoverView: View {
     }
 
     private var overallPaceGauge: some View {
-        let rows = [UsageProvider.claude, .codex].compactMap { provider -> UsagePoolPaceGauge.Row? in
-            let available = provider == .claude ? !self.state.accounts.isEmpty : self.state.codexAccount != nil
+        let providers = [UsageProvider.claude, .codex, .gx]
+        let rows = providers.compactMap { provider -> UsagePoolPaceGauge.Row? in
+            let available = switch provider {
+            case .claude: !self.state.accounts.isEmpty
+            case .gx: self.state.geminiEnabled
+            default: self.state.codexAccount != nil
+            }
             guard available else { return nil }
             let position = self.providerPosition(provider)
             let state = position.map(UsagePoolViewModel.paceState) ?? .unavailable
-            let text = state == .unavailable
-                ? UsagePoolViewModel.paceUnavailableTitle(self.paceAccount(provider), now: self.model.now)
-                : UsagePoolViewModel.paceShort(position!)
+            let text = if let position, state != .unavailable {
+                UsagePoolViewModel.paceShort(position)
+            } else if provider == .gx {
+                "No weekly reading"
+            } else {
+                UsagePoolViewModel.paceUnavailableTitle(self.paceAccount(provider), now: self.model.now)
+            }
             return .init(provider: provider, text: text, state: state)
         }
-        let markers = [UsageProvider.claude, .codex].compactMap { provider in
+        let markers = providers.compactMap { provider in
             self.providerPosition(provider)?.delta.map { UsagePoolPaceGauge.Marker(provider: provider, delta: $0) }
         }
         return UsagePoolPaceGauge(
@@ -289,7 +298,11 @@ struct UsagePoolPopoverView: View {
     }
 
     private func providerPosition(_ provider: UsageProvider) -> UsagePoolForecast.PacePosition? {
-        provider == .claude ? self.model.claudePosition : self.model.codexPosition
+        switch provider {
+        case .claude: self.model.claudePosition
+        case .gx: self.model.geminiPosition
+        default: self.model.codexPosition
+        }
     }
 
     private func paceAccount(_ provider: UsageProvider) -> UsagePoolForecast.Account? {
@@ -528,7 +541,7 @@ struct UsagePoolPopoverView: View {
     @ViewBuilder var gemini: some View {
         let tint = UsageMenuCardView.Model.progressColor(for: .gx)
         self.geminiQuotaCard(self.state.agyUsage)
-        self.loginSectionTitle("API key (overflow)")
+        self.loginSectionTitle("API key")
         VStack(alignment: .leading, spacing: 9) {
             if let budget = self.state.geminiBudget {
                 if let reading = self.state.geminiUsageReading,
@@ -548,6 +561,8 @@ struct UsagePoolPopoverView: View {
             } else {
                 Text("No local gx spend ledger reading.").foregroundStyle(self.secondaryText)
             }
+            Divider()
+            self.costLine(.gx)
         }.poolCard()
 
         VStack(alignment: .leading, spacing: 9) {
@@ -750,7 +765,7 @@ struct UsagePoolPopoverView: View {
         let daily = cost?.days.map { (id: $0.id, cost: $0.costs.reduce(0, +)) } ?? []
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
-                Text("API-equivalent").font(.subheadline).fontWeight(.medium)
+                Text(provider == .gx ? "API spend" : "API-equivalent").font(.subheadline).fontWeight(.medium)
                 Spacer()
                 if let cost {
                     Text("30 days: \(UsageFormatter.tokenCountString(cost.tokens)) tokens · \(UsageFormatter.usdString(cost.cost))")
@@ -770,7 +785,7 @@ struct UsagePoolPopoverView: View {
                 .chartXAxis(.hidden).chartYAxis(.hidden).chartLegend(.hidden)
                 .chartXScale(domain: cost.chartDomain)
                 .frame(height: 34)
-                .accessibilityLabel("Daily API-equivalent cost, last 30 days")
+                .accessibilityLabel("Daily \(provider == .gx ? "Gemini API" : "API-equivalent") cost, last 30 days")
                 HStack {
                     Text(cost.days.first.map { UsagePoolViewModel.axisDateText($0.id) } ?? "")
                     Spacer()

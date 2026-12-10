@@ -110,6 +110,10 @@ public struct CostUsageFetcher: Sendable {
             .Options? = nil,
         codexHomePaths: [String] = []) async throws -> CostUsageTokenSnapshot
     {
+        if provider == .gx {
+            return try GXSpendLedger.analytics(
+                ledgerURL: GXSpendLedger.ledgerURL(environment: environment), now: now, historyDays: historyDays).tokens
+        }
         guard provider == .codex || provider == .claude || provider == .vertexai || provider == .bedrock else {
             throw CostUsageError.unsupportedProvider(provider)
         }

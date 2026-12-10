@@ -82,6 +82,39 @@ struct AllAccountsDashboardModel: Equatable {
         let id: String
         let values: [Int]
         var costs: [Double] = []
+        var calls: [Int?] = []
+        var gemini: [GXAnalytics.Day?] = []
+    }
+
+    enum ChartMetric: String, CaseIterable, Identifiable {
+        case tokens = "Tokens", calls = "Calls", cost = "Cost"
+        var id: Self { self }
+    }
+
+    struct ChartSeries: Identifiable {
+        enum GeminiMode { case ultra, api, overflow }
+        var id: String { self.row.id }
+        let row: Row
+        let index: Int
+        var mode: GeminiMode? = nil
+
+        func value(on day: Day, metric: ChartMetric) -> Double? {
+            if let mode, let stats = day.gemini[safe: self.index] ?? nil {
+                let total = mode == .ultra ? stats.ultra : stats.api
+                let overflow = mode == .api ? stats.overflow : .init()
+                let value = mode == .overflow ? stats.overflow : total
+                switch metric {
+                case .tokens: return Double(value.tokens - overflow.tokens)
+                case .calls: return Double(value.count - overflow.count)
+                case .cost: return max(0, value.costUSD - overflow.costUSD)
+                }
+            }
+            switch metric {
+            case .tokens: return Double(day.values[safe: self.index] ?? 0)
+            case .calls: return (day.calls[safe: self.index] ?? nil).map(Double.init)
+            case .cost: return day.costs[safe: self.index] ?? 0
+            }
+        }
     }
 
     let scope: Scope
@@ -99,6 +132,26 @@ struct AllAccountsDashboardModel: Equatable {
     var providers: [ProviderDetail] = []
     /// Models with tokens but no rate, so their cost counts as zero. Never silently missing.
     var unpriced: [Row] = []
+    var geminiHistory: GXAnalytics.History?
+
+    var chartSeries: [ChartSeries] {
+        self.sources.enumerated().flatMap { index, row -> [ChartSeries] in
+            guard !row.id.hasPrefix("failed-") else { return [] }
+            guard self.days.contains(where: { ($0.gemini[safe: index] ?? nil) != nil }) else {
+                return [ChartSeries(row: row, index: index)]
+            }
+            return [(ChartSeries.GeminiMode.ultra, "Ultra", 0), (.api, "API", 1), (.overflow, "API overflow", 2)]
+                .filter { mode, _, _ in
+                    mode != .overflow || self.days.contains { ($0.gemini[safe: index] ?? nil)?.overflow.count ?? 0 > 0 }
+                }
+                .map { mode, name, shade in
+                    let split = Row(id: "\(row.id)-\(shade)", label: "\(row.label) \(name)", tokens: 0, cost: 0,
+                                    engine: row.engine, shade: shade, privateLabel: row.privateLabel.map { "\($0) \(name)" })
+                    return ChartSeries(row: split, index: index, mode: mode)
+                }
+        }
+    }
+
 
     /// Share of prompt tokens served from cache: cache read over uncached input, cache read and cache write.
     var cacheHitRate: Double? {
@@ -164,7 +217,7 @@ struct AllAccountsDashboardModel: Equatable {
         let rows = zip(sources, sourceReports).map { source, report -> Row in
             let totals = report.summary
             let failed = source.user == NSUserName()
-                && exportFailures.contains { $0.rawValue == source.usage.engine }
+                && exportFailures.contains { SharedCostUsage.engineName(for: $0) == source.usage.engine }
             let status = [source.stale ? "stale, excluded" : nil, failed ? "export failed" : nil]
                 .compactMap { $0 }.joined(separator: " · ")
             return Row(
@@ -178,11 +231,19 @@ struct AllAccountsDashboardModel: Equatable {
         let dayCount = Calendar.current.dateComponents(
             [.day], from: Calendar.current.startOfDay(for: window.start(now: now)),
             to: Calendar.current.startOfDay(for: now)).day ?? 0
+        let histories = sources.map { $0.stale ? nil : $0.usage.gemini }
+        let geminiBySource = histories.map { history in
+            Dictionary(history?.daily.map { ($0.date, $0) } ?? [], uniquingKeysWith: { first, _ in first })
+        }
         let days = (0...max(0, dayCount)).map { offset -> Day in
             let date = Calendar.current.date(byAdding: .day, value: offset, to: window.start(now: now)) ?? now
             let key = Self.dayKey(from: date)
             let entries = sourceReports.map { report in report.data.first { $0.date == key } }
-            return Day(id: key, values: entries.map { $0?.totalTokens ?? 0 }, costs: entries.map { $0?.costUSD ?? 0 })
+            let gemini = histories.indices.map { index in
+                histories[index]?.spendLedgerAvailable == true ? geminiBySource[index][key] ?? .init(date: key) : nil
+            }
+            return Day(id: key, values: entries.map { $0?.totalTokens ?? 0 }, costs: entries.map { $0?.costUSD ?? 0 },
+                       calls: entries.map { $0?.requestCount }, gemini: gemini)
         }
         // Codex includes cached tokens in input. Claude and Gemini report uncached input.
         var tokenTotals = (input: 0, read: 0, write: 0, output: 0)
@@ -256,13 +317,13 @@ struct AllAccountsDashboardModel: Equatable {
                 id: row.id, label: label, tokens: row.tokens, cost: row.cost, engine: row.engine, privateLabel: row.privateLabel)
         }
         var sourceRows = rows
-        for provider in exportFailures.sorted(by: { $0.rawValue < $1.rawValue })
-            where scope.engines.contains(provider.rawValue)
-                && !sources.contains(where: { $0.user == NSUserName() && $0.usage.engine == provider.rawValue })
+        for engine in exportFailures.map(SharedCostUsage.engineName(for:)).sorted()
+            where scope.engines.contains(engine)
+                && !sources.contains(where: { $0.user == NSUserName() && $0.usage.engine == engine })
         {
             sourceRows.append(Row(
-                id: "failed-\(provider.rawValue)", label: "\(NSUserName()) \(Self.engineLabel(provider.rawValue))",
-                tokens: 0, cost: 0, engine: provider.rawValue, shade: 1, status: "export failed"))
+                id: "failed-" + engine, label: "\(NSUserName()) \(Self.engineLabel(engine))",
+                tokens: 0, cost: 0, engine: engine, shade: 1, status: "export failed"))
         }
         let engines: [Row] = Scope.allCases.dropFirst().map(\.rawValue).filter { engine in
             scope.engines.contains(engine) && (engine != "gemini" || sources.contains { $0.usage.engine == engine })
@@ -273,6 +334,17 @@ struct AllAccountsDashboardModel: Equatable {
             return Row(id: engine, label: Self.engineLabel(engine),
                        tokens: totals?.totalTokens ?? 0, cost: totals?.totalCostUSD ?? 0, engine: engine)
         }
+        let availableHistories = histories.compactMap { $0 }
+        let geminiHistory: GXAnalytics.History? = availableHistories.isEmpty ? nil : .init(
+            daily: days.map { day in
+                geminiBySource.reduce(into: GXAnalytics.Day(date: day.id)) { sum, source in
+                    if let stats = source[day.id] { sum.add(stats) }
+                }
+            },
+            spendLedgerAvailable: availableHistories.contains(where: \.spendLedgerAvailable),
+            laneLedgerAvailable: availableHistories.contains(where: \.laneLedgerAvailable),
+            skippedSpendLines: availableHistories.reduce(0) { $0 + $1.skippedSpendLines },
+            skippedLaneLines: availableHistories.reduce(0) { $0 + $1.skippedLaneLines })
         return Self(
             scope: scope, tokens: summary?.totalTokens ?? 0, cost: summary?.totalCostUSD ?? 0,
             todayTokens: current?.totalTokens ?? 0, todayCost: current?.costUSD ?? 0,
@@ -295,7 +367,8 @@ struct AllAccountsDashboardModel: Equatable {
                 accountKeyGroups: accountKeyGroups, privateAccountLabels: privateAccountLabels,
                 registeredAccounts: registeredAccounts),
             unpriced: unpricedTotals.map { Row(id: "unpriced-" + $0.key, label: $0.key, tokens: $0.value, cost: 0) }
-                .sorted { $0.tokens == $1.tokens ? $0.id < $1.id : $0.tokens > $1.tokens })
+                .sorted { $0.tokens == $1.tokens ? $0.id < $1.id : $0.tokens > $1.tokens },
+            geminiHistory: geminiHistory)
     }
 
     /// Gemini's account rows are the callers that spent the API key, not logins.
@@ -426,6 +499,7 @@ struct AllAccountsUsageCard: View {
     @State private var collapsedGroups: Set<String> = []
     @State private var hoveredDay: String?
     @State private var pinnedDay: String?
+    @State private var metric: AllAccountsDashboardModel.ChartMetric = .tokens
     @State private var focusedSource: String?
 
     private var secondaryText: Color { Color(white: self.colorScheme == .dark ? 0.72 : 0.28) }
@@ -561,25 +635,35 @@ struct AllAccountsUsageCard: View {
 
     private var activeDay: String? { self.hoveredDay ?? self.pinnedDay }
 
-    private var chartSeries: [Int] {
-        self.model.sources.indices.filter { index in
-            let row = self.model.sources[index]
-            return !row.id.hasPrefix("failed-") && (self.focusedSource == nil || self.focusedSource == row.id)
+    private var chartSeries: [AllAccountsDashboardModel.ChartSeries] {
+        let series = self.model.chartSeries
+        guard let focused = series.first(where: { $0.id == self.focusedSource }) else { return series }
+        return [focused]
+    }
+
+    private func format(_ value: Double?, metric: AllAccountsDashboardModel.ChartMetric) -> String {
+        guard let value else { return "–" }
+        switch metric {
+        case .tokens: return UsageFormatter.tokenCountString(Int(min(value, Double(Int.max).nextDown)))
+        case .calls: return Int(min(value, Double(Int.max).nextDown)).formatted()
+        case .cost: return UsageFormatter.usdString(value)
         }
     }
 
-    /// Today by default; the hovered or clicked day otherwise. Fixed rows keep the chart from jumping.
-    /// The selected range by default; a hovered or pinned day replaces it, and says so.
-    /// Fixed rows keep the chart from jumping as the pointer moves.
     private var dayReadout: some View {
         let day = self.activeDay.flatMap { id in self.model.days.first { $0.id == id } }
-        let series = self.chartSeries
-        let tokens = day.map { day in series.reduce(0) { $0 + (day.values[safe: $1] ?? 0) } }
-        let cost = day.map { day in series.reduce(0.0) { $0 + (day.costs[safe: $1] ?? 0) } }
+        let days = day.map { [$0] } ?? self.model.days
+        let series = self.model.chartSeries
         return VStack(alignment: .leading, spacing: 4) {
+            Picker("Chart measure", selection: self.$metric) {
+                ForEach(AllAccountsDashboardModel.ChartMetric.allCases) { metric in
+                    Text(metric.rawValue).tag(metric)
+                }
+            }
+            .pickerStyle(.segmented).labelsHidden().controlSize(.small)
             HStack(spacing: 6) {
                 if let day {
-                    Text("Selected: \(UsagePoolViewModel.weekdayDateText(day.id))").fontWeight(.semibold)
+                    Text(UsagePoolViewModel.weekdayDateText(day.id)).fontWeight(.semibold)
                     if self.pinnedDay != nil {
                         Button { self.pinnedDay = nil; self.hoveredDay = nil } label: {
                             Label("Clear", systemImage: "xmark.circle.fill").labelStyle(.titleAndIcon)
@@ -587,41 +671,74 @@ struct AllAccountsUsageCard: View {
                         .buttonStyle(.plain).font(.caption).foregroundStyle(self.secondaryText)
                         .help("Back to \(self.model.window.rangeTitle)")
                     }
-                    Spacer(minLength: 4)
-                    Text("\(UsageFormatter.tokenCountString(tokens ?? 0)) tokens")
-                    Text(UsageFormatter.usdString(cost ?? 0)).foregroundStyle(self.secondaryText)
                 } else {
-                    Text("\(self.model.window.rangeTitle) by source").fontWeight(.semibold)
-                    Spacer(minLength: 4)
+                    Text(self.model.window.rangeTitle).fontWeight(.semibold)
                 }
+                Spacer(minLength: 4)
+                Text(self.metric.rawValue).foregroundStyle(self.secondaryText)
+                if self.metric != .cost { Text("Cost").frame(minWidth: 56, alignment: .trailing) }
             }
             .font(.subheadline)
-            // Each series row doubles as the legend: click to show only that series, again for all.
-            ForEach(self.model.sources.indices.filter { !self.model.sources[$0].id.hasPrefix("failed-") }, id: \.self) { index in
-                self.seriesRow(index, day: day)
+            ForEach(series) { series in
+                self.seriesRow(series, days: days)
+            }
+            if self.metric == .calls, series.contains(where: { series in
+                !days.contains { series.value(on: $0, metric: .calls) != nil }
+            }) {
+                Text("Call counts are unavailable for some sources.").font(.caption).foregroundStyle(self.secondaryText)
+            }
+            if let history = self.model.geminiHistory {
+                self.geminiLaneReadout(history, selectedDay: day?.id)
             }
         }
         .monospacedDigit()
     }
 
-    private func seriesRow(_ index: Int, day: AllAccountsDashboardModel.Day?) -> some View {
-        let row = self.model.sources[index]
+    private func geminiLaneReadout(_ history: GXAnalytics.History, selectedDay: String?) -> some View {
+        let lanes = history.daily.filter { selectedDay == nil || $0.date == selectedDay }
+            .reduce(into: GXAnalytics.Day(date: "")) { $0.add($1) }
+        let result = lanes.laneSuccessRate.map { " · " + $0.formatted(.percent.precision(.fractionLength(0))) + " successful" } ?? ""
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(history.laneLedgerAvailable ? "Gemini write lanes: \(lanes.completedLanes)\(result)" : "No local Gemini write lane history")
+            if !history.spendLedgerAvailable {
+                Text("No local Gemini spend history")
+            }
+            if lanes.api.unpriced > 0 {
+                Text("\(lanes.api.unpriced) Gemini API calls with incomplete cost estimates").foregroundStyle(.orange)
+            }
+            if history.skippedSpendLines + history.skippedLaneLines > 0 {
+                Text("Gemini ledger lines skipped: \(history.skippedSpendLines + history.skippedLaneLines)")
+                    .foregroundStyle(.orange)
+            }
+        }
+        .font(.caption).foregroundStyle(self.secondaryText)
+    }
+
+    private func seriesRow(
+        _ series: AllAccountsDashboardModel.ChartSeries, days: [AllAccountsDashboardModel.Day]) -> some View
+    {
+        let row = series.row
         let selected = self.focusedSource == row.id
         let dimmed = self.focusedSource != nil && !selected
+        let values = days.compactMap { series.value(on: $0, metric: self.metric) }
+        let cost = days.compactMap { series.value(on: $0, metric: .cost) }.reduce(0, +)
         return Button {
             self.focusedSource = selected ? nil : row.id
         } label: {
             HStack(spacing: 6) {
                 Circle().fill(self.color(row)).frame(width: 7, height: 7)
-                Text(self.displayLabel(row)).foregroundStyle(self.secondaryText).lineLimit(1)
+                Text(self.displayLabel(row)).foregroundStyle(series.mode == .overflow ? Color.orange : self.secondaryText)
+                    .lineLimit(1)
                 if selected {
                     Image(systemName: "line.3.horizontal.decrease.circle.fill").foregroundStyle(self.color(row))
                         .accessibilityHidden(true)
                 }
                 Spacer(minLength: 4)
-                Text(UsageFormatter.tokenCountString(day.map { $0.values[safe: index] ?? 0 } ?? row.tokens))
-                Text(UsageFormatter.usdString(day.map { $0.costs[safe: index] ?? 0 } ?? row.cost))
-                    .foregroundStyle(self.secondaryText).frame(minWidth: 56, alignment: .trailing)
+                Text(self.format(values.isEmpty ? nil : values.reduce(0, +), metric: self.metric))
+                if self.metric != .cost {
+                    Text(self.format(cost, metric: .cost)).foregroundStyle(self.secondaryText)
+                        .frame(minWidth: 56, alignment: .trailing)
+                }
             }
             .font(.caption)
             .padding(.horizontal, 6).padding(.vertical, 2)
@@ -637,32 +754,35 @@ struct AllAccountsUsageCard: View {
     }
 
     private var interactiveChart: some View {
-        Chart {
+        let series = self.chartSeries
+        let tallestDay = self.model.days.map { day in
+            series.reduce(0) { $0 + ($1.value(on: day, metric: self.metric) ?? 0) }
+        }.max() ?? 0
+        return Chart {
             if let activeDay {
                 RectangleMark(x: .value("Day", activeDay), width: .ratio(1))
                     .foregroundStyle(Color.primary.opacity(0.08))
             }
             ForEach(self.model.days) { day in
-                ForEach(self.chartSeries, id: \.self) { index in
-                    let row = self.model.sources[index]
-                    BarMark(x: .value("Day", day.id), y: .value("Tokens", day.values[safe: index] ?? 0), width: .ratio(0.72))
-                        .foregroundStyle(self.color(row))
-                        .opacity(self.activeDay == nil || self.activeDay == day.id ? 1 : 0.45)
-                        .accessibilityLabel("\(UsagePoolViewModel.weekdayDateText(day.id)), \(self.displayLabel(row))")
-                        .accessibilityValue(
-                            "\(UsageFormatter.tokenCountString(day.values[safe: index] ?? 0)) tokens, "
-                                + UsageFormatter.usdString(day.costs[safe: index] ?? 0))
+                ForEach(series) { series in
+                    if let value = series.value(on: day, metric: self.metric) {
+                        BarMark(x: .value("Day", day.id), y: .value(self.metric.rawValue, value), width: .ratio(0.72))
+                            .foregroundStyle(self.color(series.row))
+                            .opacity(self.activeDay == nil || self.activeDay == day.id ? 1 : 0.45)
+                            .accessibilityLabel("\(UsagePoolViewModel.weekdayDateText(day.id)), \(self.displayLabel(series.row))")
+                            .accessibilityValue(self.format(value, metric: self.metric))
+                    }
                 }
             }
         }
         .chartXAxis(.hidden)
         .chartXScale(domain: self.model.chartDomain)
-        .chartYScale(domain: 0...max(1, self.tallestDay))
+        .chartYScale(domain: 0...max(1, tallestDay))
         .chartYAxis {
             AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { value in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5)).foregroundStyle(Color.primary.opacity(0.12))
                 AxisValueLabel {
-                    if let tokens = value.as(Int.self) { Text(UsageFormatter.tokenCountString(tokens)) }
+                    if let amount = value.as(Double.self) { Text(self.format(amount, metric: self.metric)) }
                 }
                 .font(.system(size: 10)).foregroundStyle(self.secondaryText)
             }
@@ -685,8 +805,8 @@ struct AllAccountsUsageCard: View {
         }
         .frame(height: 118)
         .overlay(alignment: .topLeading) {
-            if self.model.tokens == 0 {
-                Text("No tokens in this period").font(.caption).foregroundStyle(self.secondaryText)
+            if tallestDay == 0 {
+                Text("No \(self.metric.rawValue.lowercased()) in this period").font(.caption).foregroundStyle(self.secondaryText)
             }
         }
         .overlay(alignment: .bottom) {
@@ -703,12 +823,10 @@ struct AllAccountsUsageCard: View {
             self.pinnedDay = nil
             self.hoveredDay = nil
         }
-        .help("Hover for a day's tokens and cost. Click a bar to pin it.")
-    }
-
-    /// Fits the scale to the tallest visible stack so the bars use the chart's height.
-    private var tallestDay: Int {
-        self.model.days.map { day in self.chartSeries.reduce(0) { $0 + (day.values[safe: $1] ?? 0) } }.max() ?? 0
+        .onChange(of: self.model.chartSeries.map(\.id)) { _, ids in
+            if let focusedSource, !ids.contains(focusedSource) { self.focusedSource = nil }
+        }
+        .help("Hover for daily usage. Click a bar to pin it.")
     }
 
     private func day(at location: CGPoint, proxy: ChartProxy, geometry: GeometryProxy) -> String? {
@@ -820,6 +938,7 @@ struct AllAccountsUsageCard: View {
     func color(_ row: AllAccountsDashboardModel.Row) -> Color {
         let provider: UsageProvider = row.engine == "gemini" ? .gx : UsageProvider(rawValue: row.engine) ?? .codex
         let base = UsageMenuCardView.Model.progressColor(for: provider)
+        if provider == .gx, row.shade == 2 { return .orange }
         if row.engine == "claude", row.shade != 0 {
             return self.colorScheme == .dark
                 ? Color(red: 1, green: 0.75, blue: 0.48) : Color(red: 0.55, green: 0.25, blue: 0.08)

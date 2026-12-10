@@ -22,6 +22,7 @@ extension UsageStore {
         _ = self.kiloScopeSnapshots
         _ = self.tokenSnapshots
         _ = self.overviewTokenSnapshots
+        _ = self.geminiHistory
         _ = self.importedCostSources
         _ = self.cachedOwnCostSources
         _ = self.tokenErrors
@@ -52,6 +53,7 @@ extension UsageStore {
         _ = self.claudeSwapModeRevision
         _ = self.codexAccountSnapshots
         _ = self.overviewTokenSnapshots
+        _ = self.geminiHistory
         _ = self.importedCostSources
         _ = self.cachedOwnCostSources
         _ = self.credits
@@ -191,6 +193,8 @@ final class UsageStore {
     var kiloScopeSnapshots: [KiloScopeSnapshot] = []
     var tokenSnapshots: [UsageProvider: CostUsageTokenSnapshot] = [:]
     var sharedCostExportFailures: Set<UsageProvider> = []
+    var geminiHistory: GXAnalytics.History?
+    @ObservationIgnored var geminiAnalyticsRefreshedAt: Date?
     var overviewTokenSnapshots: [UsageProvider: CostUsageTokenSnapshot] = [:]
     var importedCostSources: [SharedCostUsage.Source] = []
     var cachedOwnCostSources: [SharedCostUsage.Source] = []
@@ -673,7 +677,9 @@ final class UsageStore {
         let refreshProviders = self.enabledProvidersForBackgroundWork()
         let availableRefreshProviders = Set(self.enabledProviders())
         let statusProviders = refreshProviders.filter(availableRefreshProviders.contains)
-        let refreshGemini = enabledProviderSet.contains(.gx) || self.overviewTokenSnapshots[.gx] != nil
+        let refreshGemini = enabledProviderSet.contains(.gx) || self.geminiHistory != nil
+            || self.cachedOwnCostSources.contains { $0.usage.engine == "gemini" }
+            || self.sharedCostExportFailures.contains(.gx)
         let refreshStartedAt = Date()
 
         await ProviderRefreshContext.$current.withValue(refreshPhase) {
@@ -1813,7 +1819,7 @@ extension UsageStore {
             self.importedCostSources = try await SharedCostUsageExchange.shared.publish(
                 provider: provider, snapshot: snapshot,
                 directory: exportDirectory ?? SharedCostUsage.directory,
-                enabledProviders: Set([UsageProvider.claude, .codex].filter { self.isEnabled($0) }))
+                enabledProviders: self.enabledSharedCostProviders)
             self.sharedCostExportFailures.remove(provider)
             self.persistUsageExport(to: exportDirectory?.appendingPathComponent(AgentMeterUsageExport.filename)
                 ?? AgentMeterUsageExport.defaultURL())
