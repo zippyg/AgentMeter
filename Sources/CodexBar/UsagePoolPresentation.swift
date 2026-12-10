@@ -68,6 +68,8 @@ final class UsagePoolPresentation {
     private(set) var geminiBudget: ProviderCostSnapshot?
     var geminiUsageReading: UsageRefreshReading?
     private(set) var geminiBilling: GXBilling?
+    private(set) var agyUsage: AgyUsage?
+    @ObservationIgnored private var agyUsageCache = AgyUsage.Cache()
     private(set) var creditsPurchaseURL: URL?
     var creditsUsageText: String? {
         guard let events = self.codexCredits?.events, !events.isEmpty else { return nil }
@@ -361,6 +363,12 @@ final class UsagePoolPresentation {
         self.geminiEnabled = enabled
         self.geminiBudget = enabled && GXSpendLedger.isAvailable(environment: environment) ? budget : nil
         self.geminiBilling = enabled && includeBilling ? GXBilling.load(environment: environment) : nil
+        if includeBilling {
+            let home = environment["HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+                ?? FileManager.default.homeDirectoryForCurrentUser
+            let reading = self.agyUsageCache.load(from: home.appendingPathComponent(".claude/agent-logs/agy-usage.json"))
+            if reading != self.agyUsage { self.agyUsage = reading }
+        }
         if !enabled, self.tab == .gemini { self.tab = .overview }
     }
 
