@@ -244,12 +244,17 @@ struct UsagePoolViewModel {
         [("Claude", self.claudePosition), ("Codex", self.codexPosition), ("Gemini", self.geminiPosition)]
             .compactMap { name, position in position.map { (name, $0) } }
     }
+    /// The headline pace: Claude and Codex, plus Gemini only when it is ahead of pace. An idle Ultra
+    /// week sits far under pace and would otherwise turn the headline "slow" or "Mixed" for no reason.
+    var headlinePaces: [(name: String, position: UsagePoolForecast.PacePosition)] {
+        self.providerPaces.filter { $0.name != "Gemini" || ($0.position.delta ?? 0) > 0 }
+    }
     var pace: UsagePoolForecast.PacePosition {
-        self.providerPaces.filter { $0.position.delta != nil }.max { abs($0.position.delta ?? 0) < abs($1.position.delta ?? 0) }?.position
+        self.headlinePaces.filter { $0.position.delta != nil }.max { abs($0.position.delta ?? 0) < abs($1.position.delta ?? 0) }?.position
             ?? UsagePoolForecast.pacePosition(results: [], now: self.now)
     }
     var mixedPace: Bool {
-        let deltas = self.providerPaces.compactMap { $0.position.delta }
+        let deltas = self.headlinePaces.compactMap { $0.position.delta }
         return deltas.contains { $0 > 0.10 + 0.000000001 } && deltas.contains { $0 < -0.10 - 0.000000001 }
     }
     var overallPaceTitle: String {

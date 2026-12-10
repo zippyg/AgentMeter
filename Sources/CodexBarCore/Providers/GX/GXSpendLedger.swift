@@ -462,9 +462,8 @@ public enum GXSpendLedger {
             let label = try container.decodeIfPresent(String.self, forKey: .label)
             self.source = source == "t3" || label == "t3-neon" ? "t3" : "gx"
             let engine = try container.decodeIfPresent(String.self, forKey: .engine)
-            guard engine == nil || engine == "agy" || engine == "api" else {
-                throw DecodingError.dataCorruptedError(forKey: .engine, in: container, debugDescription: "Unknown GX engine")
-            }
+            // An engine this build does not know is counted as the API key, as gx spend does, so its
+            // dollars are never dropped.
             self.isUltra = engine == "agy"
             self.isOverflow = try container.decodeIfPresent(Bool.self, forKey: .overflow) == true && !self.isUltra
             if let models = try? container.decodeIfPresent([String].self, forKey: .unpricedModels) {
