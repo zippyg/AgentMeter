@@ -47,7 +47,7 @@ final class MainThreadHangWatchdog: @unchecked Sendable {
     }()
 
     private let logger = CodexBarLog.logger(LogCategories.app)
-    private let pingInterval: TimeInterval
+    let pingInterval: TimeInterval
     private let hangThreshold: TimeInterval
     private let sampleThreshold: TimeInterval
     private let sampleCooldown: TimeInterval
@@ -66,8 +66,20 @@ final class MainThreadHangWatchdog: @unchecked Sendable {
         case attempted(String?)
     }
 
+    static func defaultPingInterval(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard) -> TimeInterval
+    {
+        if environment["CODEXBAR_MAIN_THREAD_HANG_WATCHDOG"] == "1"
+            || defaults.bool(forKey: "debugMainThreadHangWatchdog")
+        {
+            return 0.025
+        }
+        return 0.5
+    }
+
     init(
-        pingInterval: TimeInterval = 0.5,
+        pingInterval: TimeInterval = MainThreadHangWatchdog.defaultPingInterval(),
         hangThreshold: TimeInterval = 0.15,
         sampleThreshold: TimeInterval = 2.0,
         sampleCooldown: TimeInterval = 300,

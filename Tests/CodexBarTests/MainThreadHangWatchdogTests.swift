@@ -126,6 +126,29 @@ struct MainThreadHangWatchdogTests {
 
         #expect(attempts.get() == 2)
     }
+
+    @Test
+    func `opt-in hang watchdog restores 25ms ping interval`() {
+        let key = "CODEXBAR_MAIN_THREAD_HANG_WATCHDOG"
+        let prior = getenv(key).map { String(cString: $0) }
+        defer {
+            if let prior {
+                setenv(key, prior, 1)
+            } else {
+                unsetenv(key)
+            }
+        }
+        setenv(key, "1", 1)
+        let optedIn = MainThreadHangWatchdog()
+        #expect(optedIn.pingInterval == 0.025)
+
+        let cleanSuite = "MainThreadHangWatchdogTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: cleanSuite)!
+        defer { defaults.removePersistentDomain(forName: cleanSuite) }
+        #expect(MainThreadHangWatchdog.defaultPingInterval(environment: [:], defaults: defaults) == 0.5)
+        defaults.set(true, forKey: "debugMainThreadHangWatchdog")
+        #expect(MainThreadHangWatchdog.defaultPingInterval(environment: [:], defaults: defaults) == 0.025)
+    }
 }
 #endif
 
