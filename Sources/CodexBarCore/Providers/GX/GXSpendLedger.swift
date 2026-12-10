@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 
 public enum GXUsageError: LocalizedError, Sendable, Equatable {
@@ -555,22 +557,25 @@ public enum GXSpendLedger {
 
     /// Incremental append-only cache that retains only compact daily aggregates in RAM
     /// instead of raw JSONL rows. Handles appends, partial trailing lines, truncation,
-    /// in-place rewrites, and file rotation / inode changes safely.
+    /// in-place rewrites, and file rotation / inode changes safely by verifying a full
+    /// SHA-256 checksum of the committed prefix before reusing cached aggregates.
     private final class IncrementalLedgerCache<Aggregate: LedgerAggregate>: @unchecked Sendable {
-        private static var anchorLength: Int { 64 }
         private static var readChunkSize: Int { 256 * 1024 }
 
         private struct Entry {
             let url: URL
-            let modified: Date?
+            let mtimeSec: Int
+            let mtimeNsec: Int
+            let ctimeSec: Int
+            let ctimeNsec: Int
             let fileSize: Int
             let inode: UInt64
             let timeZone: TimeZone
             /// Byte offset immediately after the last newline committed into `committed`.
             let parsedOffset: Int64
-            /// Tail bytes immediately preceding `parsedOffset` (up to 64 bytes) to detect in-place rewrites.
-            let prefixAnchorOffset: Int64
-            let prefixAnchor: Data
+            /// Incremental SHA-256 state and finalized digest of bytes `0..<parsedOffset`.
+            let prefixHasher: SHA256
+            let prefixDigest: SHA256.Digest
             let committed: Aggregate
             /// `committed` plus any trailing incomplete line after `parsedOffset`.
             let effective: Aggregate
@@ -585,29 +590,36 @@ public enum GXSpendLedger {
 
         func load(_ url: URL) throws -> Aggregate {
             try self.lock.withLock {
-                let attributes: [FileAttributeKey: Any]
-                do {
-                    attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-                } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
-                    if self.cached?.url == url { self.cached = nil }
-                    throw GXUsageError.ledgerMissing(url.path)
-                } catch {
-                    throw GXUsageError.readFailed(error.localizedDescription)
+                var st = stat()
+                if stat(url.path, &st) != 0 {
+                    let err = errno
+                    if err == ENOENT || err == ENOTDIR {
+                        if self.cached?.url == url { self.cached = nil }
+                        throw GXUsageError.ledgerMissing(url.path)
+                    }
+                    throw GXUsageError.readFailed(String(cString: strerror(err)))
                 }
 
-                let size = attributes[.size] as? Int ?? 0
-                guard size <= GXSpendLedger.maxLedgerBytes else {
+                let size64 = Int64(st.st_size)
+                guard size64 <= Int64(GXSpendLedger.maxLedgerBytes) else {
                     throw GXUsageError.readFailed("ledger is larger than \(GXSpendLedger.maxLedgerBytes / 1_000_000) MB")
                 }
-                let modified = attributes[.modificationDate] as? Date
-                let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+                let size = Int(size64)
+                let mtimeSec = st.st_mtimespec.tv_sec
+                let mtimeNsec = st.st_mtimespec.tv_nsec
+                let ctimeSec = st.st_ctimespec.tv_sec
+                let ctimeNsec = st.st_ctimespec.tv_nsec
+                let inode = st.st_ino
                 let timeZone = TimeZone.current
 
                 if let entry = self.cached,
                    entry.url == url,
                    entry.inode == inode,
                    entry.fileSize == size,
-                   entry.modified == modified,
+                   entry.mtimeSec == mtimeSec,
+                   entry.mtimeNsec == mtimeNsec,
+                   entry.ctimeSec == ctimeSec,
+                   entry.ctimeNsec == ctimeNsec,
                    entry.timeZone == timeZone
                 {
                     return entry.effective
@@ -623,20 +635,23 @@ public enum GXSpendLedger {
 
                 var committed = Aggregate()
                 var startOffset: Int64 = 0
-                var anchor = Data()
-                var anchorOffset: Int64 = 0
+                var hasher = SHA256()
 
                 if let entry = self.cached,
                    entry.url == url,
                    entry.inode == inode,
                    entry.timeZone == timeZone,
-                   Int64(size) >= entry.parsedOffset,
-                   self.prefixMatches(handle: handle, entry: entry)
+                   entry.parsedOffset > 0,
+                   size64 >= entry.parsedOffset,
+                   (size > entry.fileSize || Int64(entry.fileSize) > entry.parsedOffset),
+                   self.prefixChecksumMatches(
+                       handle: handle,
+                       offset: entry.parsedOffset,
+                       expectedDigest: entry.prefixDigest)
                 {
                     committed = entry.committed
                     startOffset = entry.parsedOffset
-                    anchor = entry.prefixAnchor
-                    anchorOffset = entry.prefixAnchorOffset
+                    hasher = entry.prefixHasher
                 }
 
                 var dayCache = LocalDayKeyCache()
@@ -644,32 +659,46 @@ public enum GXSpendLedger {
                     handle: handle,
                     startOffset: startOffset,
                     committed: &committed,
-                    priorAnchorOffset: anchorOffset,
-                    priorAnchor: anchor,
+                    priorHasher: hasher,
                     dayCache: &dayCache)
 
                 self.cached = Entry(
                     url: url,
-                    modified: modified,
+                    mtimeSec: mtimeSec,
+                    mtimeNsec: mtimeNsec,
+                    ctimeSec: ctimeSec,
+                    ctimeNsec: ctimeNsec,
                     fileSize: size,
                     inode: inode,
                     timeZone: timeZone,
                     parsedOffset: parsed.newOffset,
-                    prefixAnchorOffset: parsed.anchorOffset,
-                    prefixAnchor: parsed.anchor,
+                    prefixHasher: parsed.hasher,
+                    prefixDigest: parsed.digest,
                     committed: committed,
                     effective: parsed.effective)
                 return parsed.effective
             }
         }
 
-        private func prefixMatches(handle: FileHandle, entry: Entry) -> Bool {
-            guard entry.parsedOffset > 0 else { return true }
-            guard !entry.prefixAnchor.isEmpty else { return true }
+        private func prefixChecksumMatches(
+            handle: FileHandle,
+            offset: Int64,
+            expectedDigest: SHA256.Digest) -> Bool
+        {
+            guard offset > 0 else { return true }
             do {
-                try handle.seek(toOffset: UInt64(entry.prefixAnchorOffset))
-                guard let sample = try handle.read(upToCount: entry.prefixAnchor.count) else { return false }
-                return sample == entry.prefixAnchor
+                try handle.seek(toOffset: 0)
+                var hasher = SHA256()
+                var remaining = offset
+                while remaining > 0 {
+                    let toRead = Int(min(Int64(Self.readChunkSize), remaining))
+                    guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+                        return false
+                    }
+                    hasher.update(data: chunk)
+                    remaining -= Int64(chunk.count)
+                }
+                return hasher.finalize() == expectedDigest
             } catch {
                 return false
             }
@@ -679,9 +708,12 @@ public enum GXSpendLedger {
             handle: FileHandle,
             startOffset: Int64,
             committed: inout Aggregate,
-            priorAnchorOffset: Int64,
-            priorAnchor: Data,
-            dayCache: inout LocalDayKeyCache) throws -> (newOffset: Int64, anchorOffset: Int64, anchor: Data, effective: Aggregate)
+            priorHasher: SHA256,
+            dayCache: inout LocalDayKeyCache) throws -> (
+                newOffset: Int64,
+                hasher: SHA256,
+                digest: SHA256.Digest,
+                effective: Aggregate)
         {
             do {
                 try handle.seek(toOffset: UInt64(startOffset))
@@ -691,8 +723,7 @@ public enum GXSpendLedger {
 
             var pending = Data()
             var committedOffset = startOffset
-            var rollingAnchor = priorAnchor
-            var rollingAnchorOffset = priorAnchorOffset
+            var hasher = priorHasher
 
             while true {
                 let chunk: Data?
@@ -714,21 +745,11 @@ public enum GXSpendLedger {
                             committed.ingestLine(Data(line), dayCache: &dayCache)
                         }
                     }
-                    // Keep rolling 64-byte anchor ending at the new committedOffset.
-                    let segmentWithNL = pending[cursor...nl]
-                    if segmentWithNL.count >= Self.anchorLength {
-                        rollingAnchor = Data(segmentWithNL.suffix(Self.anchorLength))
-                    } else {
-                        rollingAnchor.append(segmentWithNL)
-                        if rollingAnchor.count > Self.anchorLength {
-                            rollingAnchor = Data(rollingAnchor.suffix(Self.anchorLength))
-                        }
-                    }
                     committedOffset += lineByteLength
-                    rollingAnchorOffset = committedOffset - Int64(rollingAnchor.count)
                     cursor = pending.index(after: nl)
                 }
                 if cursor > pending.startIndex {
+                    hasher.update(data: pending[pending.startIndex..<cursor])
                     pending = cursor == end ? Data() : Data(pending[cursor..<end])
                 }
             }
@@ -739,7 +760,8 @@ public enum GXSpendLedger {
                     effective.ingestLine(pending, dayCache: &dayCache)
                 }
             }
-            return (committedOffset, rollingAnchorOffset, rollingAnchor, effective)
+            let digestCopy = hasher
+            return (committedOffset, hasher, digestCopy.finalize(), effective)
         }
     }
 

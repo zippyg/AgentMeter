@@ -239,4 +239,59 @@ struct GXSpendLedgerTests {
         #expect(s5.monthCalls == 3)
         #expect(abs(s5.monthToDateUSD - 1.5) < 1e-9)
     }
+
+    @Test
+    func `incremental ledger detects in-place edit that preserves inode size and trailing 64 bytes`() throws {
+        let base: URL = if let tmp = ProcessInfo.processInfo.environment["TMPDIR"], !tmp.isEmpty {
+            URL(fileURLWithPath: tmp, isDirectory: true)
+        } else {
+            FileManager.default.temporaryDirectory
+        }
+        let dir = base.appendingPathComponent("gx-inplace-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let row1Old = #"{"timestamp":"2026-12-06T09:00:00Z","model":"gemini-4-neon","input_tokens":100,"output_tokens":20,"estimated_usd":1.0}"# + "\n"
+        let row1New = #"{"timestamp":"2026-12-06T09:00:00Z","model":"gemini-4-neon","input_tokens":100,"output_tokens":20,"estimated_usd":9.0}"# + "\n"
+        let row2 = #"{"timestamp":"2026-12-06T09:05:00Z","model":"gemini-4-neon","input_tokens":200,"output_tokens":40,"estimated_usd":2.0}"# + "\n"
+        let row3 = #"{"timestamp":"2026-12-06T09:10:00Z","model":"gemini-4-neon","input_tokens":300,"output_tokens":60,"estimated_usd":4.0}"# + "\n"
+        #expect(row1Old.utf8.count == row1New.utf8.count)
+        #expect(row2.utf8.count > 64)
+
+        // Case A: in-place edit keeping inode, file size, and trailing 64 bytes.
+        let urlA = dir.appendingPathComponent("spend-a.jsonl")
+        try Data((row1Old + row2).utf8).write(to: urlA)
+        let warmA1 = try GXSpendLedger.summarize(ledgerURL: urlA, monthlyCapUSD: 400, now: Self.now)
+        #expect(abs(warmA1.monthToDateUSD - 3.0) < 1e-9)
+
+        let handleA = try FileHandle(forWritingTo: urlA)
+        try handleA.seek(toOffset: 0)
+        try handleA.write(contentsOf: Data(row1New.utf8))
+        try handleA.close()
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(2)],
+            ofItemAtPath: urlA.path)
+
+        let warmA2 = try GXSpendLedger.summarize(ledgerURL: urlA, monthlyCapUSD: 400, now: Self.now)
+        #expect(abs(warmA2.monthToDateUSD - 11.0) < 1e-9)
+
+        // Case B: in-place edit of row 1 combined with an append that preserves row 2's trailing 64 bytes.
+        let urlB = dir.appendingPathComponent("spend-b.jsonl")
+        try Data((row1Old + row2).utf8).write(to: urlB)
+        let warmB1 = try GXSpendLedger.summarize(ledgerURL: urlB, monthlyCapUSD: 400, now: Self.now)
+        #expect(abs(warmB1.monthToDateUSD - 3.0) < 1e-9)
+
+        let handleB = try FileHandle(forWritingTo: urlB)
+        try handleB.seek(toOffset: 0)
+        try handleB.write(contentsOf: Data(row1New.utf8))
+        try handleB.seekToEnd()
+        try handleB.write(contentsOf: Data(row3.utf8))
+        try handleB.close()
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(4)],
+            ofItemAtPath: urlB.path)
+
+        let warmB2 = try GXSpendLedger.summarize(ledgerURL: urlB, monthlyCapUSD: 400, now: Self.now)
+        #expect(abs(warmB2.monthToDateUSD - 15.0) < 1e-9)
+    }
 }
