@@ -1334,6 +1334,19 @@ struct UsagePoolPopoverTests {
         #expect(state.claudeCardRows.map(\.name) == order)
         #expect(state.claudeSeatSummary == "On personal · work-1 back \(back)")
         #expect(state.overviewNextClaudeSeat == nil)
+
+        // Each state gets one heading, never repeated, with the active login first among the usable.
+        try refresh(activeSlot: 3)
+        let cards = state.claudeCardRows.map { row in
+            ClaudeAccountCard(row: row, tint: .orange, now: state.model.now,
+                              seat: state.claudeSeat(for: row.id), showsSeatRoles: state.showsClaudeSeatRoles)
+        }
+        // Reversed input puts Personal ahead of the active work-2, so active-first sorting is exercised.
+        let sections = UsagePoolPopoverView.loginSections(cards.reversed(), showsSeatRoles: state.showsClaudeSeatRoles)
+        #expect(sections.map { $0.first?.group } == [.usable, .usedUp, .unreadable])
+        #expect(sections.map { $0.map(\.row.name) } == [
+            ["work-2", "Personal"], ["work-1"], ["work-5", "work-4", "work-3"],
+        ])
     }
 
     @Test func oldFixtureHasNoSeatAdditions() throws {

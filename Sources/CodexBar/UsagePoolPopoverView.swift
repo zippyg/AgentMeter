@@ -180,21 +180,21 @@ struct UsagePoolPopoverView: View {
                               refreshText: self.state.claudeManualRefreshReadings[$0.id]?
                                   .text(for: $0.measuredAt, now: self.model.now))
         }
-        if showsSeatRoles {
-            // Keep the card order through a handoff, even when a card changes section.
-            let groups = cards.reduce(into: [[ClaudeAccountCard]]()) { groups, card in
-                if groups.last?.last?.group == card.group {
-                    groups[groups.count - 1].append(card)
-                } else {
-                    groups.append([card])
-                }
-            }
-            ForEach(groups, id: \.first?.row.id) { self.loginSection($0) }
-        } else {
-            self.loginSection(cards.filter { $0.group == .usable })
-            self.loginSection(cards.filter { $0.group == .usedUp })
-            self.loginSection(cards.filter { $0.group == .unreadable })
+        // Keyed by state, so a section keeps its identity when a card moves into or out of it.
+        ForEach(Self.loginSections(cards, showsSeatRoles: showsSeatRoles), id: \.first?.group) {
+            self.loginSection($0)
         }
+    }
+
+    /// One heading per state, in the order usable, used up, can't read. With seat roles the active
+    /// login leads the usable section and the rest keep their seat order.
+    static func loginSections(_ cards: [ClaudeAccountCard], showsSeatRoles: Bool) -> [[ClaudeAccountCard]] {
+        var usable = cards.filter { $0.group == .usable }
+        if showsSeatRoles {
+            usable = usable.filter(\.row.isActiveLogin) + usable.filter { !$0.row.isActiveLogin }
+        }
+        return [usable, cards.filter { $0.group == .usedUp }, cards.filter { $0.group == .unreadable }]
+            .filter { !$0.isEmpty }
     }
 
     @ViewBuilder private func loginSection(_ cards: [ClaudeAccountCard]) -> some View {
