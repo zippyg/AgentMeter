@@ -1341,18 +1341,12 @@ struct UsagePoolPopoverTests {
             ClaudeAccountCard(row: row, tint: .orange, now: state.model.now,
                               seat: state.claudeSeat(for: row.id), showsSeatRoles: state.showsClaudeSeatRoles)
         }
-        let sections = UsagePoolPopoverView.loginSections(cards, showsSeatRoles: state.showsClaudeSeatRoles)
-        let groups = sections.compactMap { $0.first?.group }
-        let stateOrder: [ClaudeAccountCard.Group] = [.usable, .usedUp, .unreadable]
-        #expect(groups == stateOrder.filter { groups.contains($0) })
-        #expect(sections.allSatisfy { section in section.allSatisfy { $0.group == section.first?.group } })
-        #expect(sections.flatMap { $0 }.count == cards.count)
-        #expect(sections.first?.first?.row.name == "work-2")
-        #expect(sections.first?.first?.row.isActiveLogin == true)
-        for section in sections {
-            let rest = section.filter { !$0.row.isActiveLogin }.map(\.row.name)
-            #expect(rest == cards.filter { card in rest.contains(card.row.name) }.map(\.row.name))
-        }
+        // Reversed input puts Personal ahead of the active work-2, so active-first sorting is exercised.
+        let sections = UsagePoolPopoverView.loginSections(cards.reversed(), showsSeatRoles: state.showsClaudeSeatRoles)
+        #expect(sections.map { $0.first?.group } == [.usable, .usedUp, .unreadable])
+        #expect(sections.map { $0.map(\.row.name) } == [
+            ["work-2", "Personal"], ["work-1"], ["work-5", "work-4", "work-3"],
+        ])
     }
 
     @Test func oldFixtureHasNoSeatAdditions() throws {
