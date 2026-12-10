@@ -328,6 +328,15 @@ extension CostUsageScanner {
     {
         var idx = start
         guard let value = self.parseJSONByteInt(in: bytes, index: &idx, limit: limit) else { return nil }
+        // Consume any trailing fractional or exponent characters of a JSON number (e.g. `100.0`)
+        // so the field walker continues at the next delimiter rather than stopping mid-token.
+        while idx < limit {
+            let b = bytes[idx]
+            if b == 0x2C || b == 0x7D || b == 0x5D || b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                break
+            }
+            idx += 1
+        }
         return (value, idx)
     }
 
