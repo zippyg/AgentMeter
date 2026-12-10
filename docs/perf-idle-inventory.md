@@ -44,17 +44,24 @@ Baseline target (measured on installed build prior to this branch):
 
 ---
 
-## 2. Baseline Micro-Benchmarks (`PerfBudgetTests`) & Build Environment Blocker
+## 2. Baseline Micro-Benchmarks (`PerfBudgetTests`, debug build)
 
-Status: **Blocked** in this lane sandbox. Building or running `swift build` / `swift test` fails before compilation begins due to the lane's macOS Seatbelt write restrictions:
+Measured via `swift test ... --filter PerfBudgetTests` on commit `0c87171` (before optimisations):
 
-1. `swift build --build-system native --disable-sandbox` warns that `~/Library/Caches/org.swift.swiftpm`, `~/Library/org.swift.swiftpm/configuration` and `~/Library/org.swift.swiftpm/security` are not writable, then attempts to download Sparkle's binary artifact via `URLSession` (`LocalDownloadTask`), which fails with `NSPOSIXErrorDomain Code=1 "Operation not permitted"`.
-2. Even when redirecting SwiftPM caches to `$TMPDIR` (`--cache-path`, `--config-path`, `--security-path`) and seeding the cached Sparkle archive from `/Users/zainshp/Library/Caches/org.swift.swiftpm/artifacts/`, both `swift build --build-system native --disable-sandbox` and `swift test --build-system native --disable-sandbox --filter UsagePoolForecastTests` fail immediately with:
-   `error: encountered an I/O error (code: 1) while reading .../CodexBarMacroSupport.build/output-file-map.json`
-3. Root cause verified with a standalone `swift -e` check: macOS Foundation's `Data.write(to:options: .atomic)` fails with `NSCocoaErrorDomain Code=513` / `NSPOSIXErrorDomain Code=1 "Operation not permitted"` both in `$TMPDIR` and in `.build/`, because Foundation creates its atomic replacement directory under `DARWIN_USER_TEMP_DIR` (`/var/folders/gt/f1mtdt0n46l2q4smnqfl0qw00000gq/T/`), which is outside this lane's write allowlist. SwiftPM's native build system relies on atomic writes to emit `output-file-map.json`.
-4. Swift 6.4's default build system (`swift build --disable-sandbox` without `--build-system native`) is already incompatible with `Package.swift` (`duplicatedTargetIdentifier(targetIdentifier: PACKAGE-RESOURCE:AgentMeter, ...)`), as noted in `Makefile`.
-
-Fix needed in the lane sandbox configuration: allow write access to `DARWIN_USER_TEMP_DIR` (`/var/folders/gt/f1mtdt0n46l2q4smnqfl0qw00000gq/T/`) and SwiftPM's cache directory (`~/Library/Caches/org.swift.swiftpm`), then re-run Steps 2 through 5.
+| Benchmark | Workload | Baseline (ms) | Notes |
+|---|---|---:|---|
+| `claude_jsonl_4000` | 4,000 lines (1.21 MB, 2,000 assistant rows) | **198.78 ms** | Double timestamp parse (`ISO8601DateFormatter` + `Calendar`/`DateComponents`) + `JSONDecoder` per row |
+| `codex_jsonl_4000` | 4,000 lines (1.00 MB rollout) | **82.63 ms** | `dayKeyFromTimestamp` allocates `Calendar` + `DateComponents` + `String(format:)` per token event |
+| `timestamp_10000` | 10,000 ISO-8601 timestamps (`dateFromTimestamp` + `dayKeyFromTimestamp`) | **759.01 ms** | ~75.9 µs per timestamp pair |
+| `gx_ledger_8000` (cold summarize) | 8,000 lines (1.65 MB `gx-spend.jsonl`) | **584.58 ms** | `JSONDecoder` + `ISO8601DateFormatter` + retains all 8,000 raw `(LedgerRow, Date)` tuples in RAM |
+| `gx_ledger_8000` (cold analytics) | 8,000 cached rows -> `GXAnalytics` | **29.88 ms** | Scans all raw rows calling `Calendar.current.dateComponents` + `String(format:)` per row |
+| `gx_ledger_8000` (warm summarize, 20x) | 20 unchanged `summarize()` calls | **55.47 ms** (2.77 ms/call) | Re-scans all 8,000 raw rows calling `Calendar.dateComponents` even when ledger is unchanged |
+| `gx_ledger_8000` (append 10 + summarize) | Append 10 lines to 8,000-line ledger | **552.33 ms** | Full re-read & re-parse from byte 0 on any size change |
+| `agy_decode_2000x` | 2,000 decodes of `agy-usage.json` | **1,308.68 ms** (0.65 ms/op) | Allocates fresh `JSONDecoder` + `ISO8601DateFormatter` per timestamp field |
+| `forecast_50x` | 50 pairs of Claude (5 accts) + Codex (3 credits) forecasts | **4,733.26 ms** (94.67 ms/pair) | Branch-and-bound DFS up to 4096 nodes across 4×7d horizons with per-step allocations & sorting |
+| `analytics_50x_4scopes` | 50 full passes × 4 scopes (6 sources × 30 days) | **538.82 ms** (10.78 ms/pass) | Re-merges `CostUsageDailyReport`, O(days²) `.first { $0.date == key }`, repeated `Calendar` + `String(format:)` |
+| `presentation_50x` (closed) | 50 `UsagePoolPresentation.update(..., includePanelDetails: false)` | **3,532.86 ms** (70.66 ms/op) | Re-runs full forecast + unconditional `@Observable` writes every idle tick |
+| `presentation_50x` (open) | 50 `UsagePoolPresentation.update(..., includePanelDetails: true)` | **5,116.46 ms** (102.33 ms/op) | Forecast + eager build of all 4 analytics scopes even when on Overview tab |
 
 ---
 
