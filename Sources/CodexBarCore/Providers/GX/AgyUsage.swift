@@ -31,16 +31,41 @@ public struct AgyUsage: Decodable, Equatable, Sendable {
     }
 
     public static func decode(_ data: Data) -> Self {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        decoder.dateDecodingStrategy = .custom { decoder in
-            let value = try decoder.singleValueContainer()
-            guard let date = GXSpendLedger.parseTimestamp(try value.decode(String.self)) else {
-                throw DecodingError.dataCorruptedError(in: value, debugDescription: "Invalid quota timestamp")
-            }
-            return date
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return .unavailable
         }
-        return (try? decoder.decode(Self.self, from: data)) ?? .unavailable
+        let readAt = (root["read_at"] as? String).flatMap { GXSpendLedger.parseTimestamp($0) }
+        let state = (root["state"] as? String).flatMap(State.init(rawValue:)) ?? .failed
+        let windows: Windows? = if state == .ok, let rawWindows = root["windows"] as? [String: Any] {
+            Self.decodeWindows(rawWindows)
+        } else {
+            nil
+        }
+        if state == .ok, let windows, readAt != nil, windows.isValid {
+            return Self(readAt: readAt, state: .ok, windows: windows)
+        }
+        return Self(readAt: readAt, state: state == .ok ? .failed : state, windows: nil)
+    }
+
+    private static func decodeWindows(_ dict: [String: Any]) -> Windows? {
+        func parseWindow(_ key: String) -> (valid: Bool, window: Window?) {
+            guard let raw = dict[key], !(raw is NSNull) else { return (true, nil) }
+            guard let obj = raw as? [String: Any],
+                  let usedNum = obj["used"] as? NSNumber,
+                  CFGetTypeID(usedNum) != CFBooleanGetTypeID(),
+                  let resetsStr = obj["resets_at"] as? String,
+                  let resetsAt = GXSpendLedger.parseTimestamp(resetsStr)
+            else { return (false, nil) }
+            let used = usedNum.doubleValue
+            guard used.isFinite else { return (false, nil) }
+            return (true, Window(used: used, resetsAt: resetsAt))
+        }
+
+        let fiveHour = parseWindow("five_hour")
+        guard fiveHour.valid else { return nil }
+        let weekly = parseWindow("weekly")
+        guard weekly.valid else { return nil }
+        return Windows(fiveHour: fiveHour.window, weekly: weekly.window)
     }
 
     private enum CodingKeys: String, CodingKey {

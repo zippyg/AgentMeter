@@ -135,19 +135,28 @@ public enum GXSpendLedger {
         monthlyCapUSD: Double,
         now: Date = Date()) throws -> GXUsageSnapshot
     {
-        let parsed = try self.spendCache.load(ledgerURL)
-        return self.summarize(parsed: parsed, monthlyCapUSD: monthlyCapUSD, now: now)
+        let aggregate = try self.spendCache.load(ledgerURL)
+        return self.summarize(aggregate: aggregate, monthlyCapUSD: monthlyCapUSD, now: now)
     }
 
     public static func summarize(data: Data, monthlyCapUSD: Double, now: Date = Date()) -> GXUsageSnapshot {
-        self.summarize(parsed: self.parse(data, as: LedgerRow.self, timestamp: \.timestamp),
-                       monthlyCapUSD: monthlyCapUSD, now: now)
+        var aggregate = SpendAggregate()
+        var dayCache = LocalDayKeyCache()
+        self.ingestSpendData(data, into: &aggregate, dayCache: &dayCache)
+        return self.summarize(aggregate: aggregate, monthlyCapUSD: monthlyCapUSD, now: now)
     }
 
-    private static func summarize(parsed: Parsed<LedgerRow>, monthlyCapUSD: Double, now: Date) -> GXUsageSnapshot {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC")!
-        let nowParts = calendar.dateComponents([.year, .month, .day], from: now)
+    private static func summarize(
+        aggregate: SpendAggregate,
+        monthlyCapUSD: Double,
+        now: Date) -> GXUsageSnapshot
+    {
+        let nowDayIndex = FastISO8601Timestamp.utcDayIndex(from: now.timeIntervalSince1970)
+        let nowCivil = FastISO8601Timestamp.civilFromDays(nowDayIndex)
+        let monthStartDay = FastISO8601Timestamp.daysFromCivil(year: nowCivil.year, month: nowCivil.month, day: 1)
+        let nextMonthYear = nowCivil.month == 12 ? nowCivil.year + 1 : nowCivil.year
+        let nextMonth = nowCivil.month == 12 ? 1 : nowCivil.month + 1
+        let nextMonthStartDay = FastISO8601Timestamp.daysFromCivil(year: nextMonthYear, month: nextMonth, day: 1)
 
         var monthUSD = 0.0
         var monthCalls = 0
@@ -155,25 +164,20 @@ public enum GXSpendLedger {
         var todayUSD = 0.0
         var todayCalls = 0
         var todayUnpriced = 0
-        for (row, stamp) in parsed.rows where !row.isUltra {
-            let parts = calendar.dateComponents([.year, .month, .day], from: stamp)
-            guard parts.year == nowParts.year, parts.month == nowParts.month else { continue }
 
-            let value = row.estimatedUSD ?? 0
-            let unpriced = row.isUnpriced ? 1 : 0
-
-            monthCalls += 1
-            monthUSD += value
-            monthUnpriced += unpriced
-            if parts.day == nowParts.day {
-                todayCalls += 1
-                todayUSD += value
-                todayUnpriced += unpriced
+        for dayIndex in monthStartDay..<nextMonthStartDay {
+            guard let summary = aggregate.utcDays[dayIndex] else { continue }
+            monthCalls += summary.calls
+            monthUSD += summary.usd
+            monthUnpriced += summary.unpriced
+            if dayIndex == nowDayIndex {
+                todayCalls = summary.calls
+                todayUSD = summary.usd
+                todayUnpriced = summary.unpriced
             }
         }
 
-        let startOfMonth = calendar.date(from: DateComponents(year: nowParts.year, month: nowParts.month, day: 1))
-        let resetsAt = startOfMonth.flatMap { calendar.date(byAdding: .month, value: 1, to: $0) }
+        let resetsAt = Date(timeIntervalSince1970: Double(nextMonthStartDay) * 86400.0)
 
         return GXUsageSnapshot(
             monthToDateUSD: monthUSD,
@@ -183,7 +187,7 @@ public enum GXSpendLedger {
             todayCalls: todayCalls,
             todayUnpricedCalls: todayUnpriced,
             monthlyCapUSD: monthlyCapUSD,
-            skippedLines: parsed.skipped,
+            skippedLines: aggregate.skipped,
             resetsAt: resetsAt,
             updatedAt: now)
     }
@@ -207,37 +211,27 @@ public enum GXSpendLedger {
         let monthStart = calendar.dateInterval(of: .month, for: now)?.start ?? now
         let start = CostUsageScanner.CostUsageDayRange.dayKey(from: historyDays == nil ? min(recent, monthStart) : recent)
         let today = CostUsageScanner.CostUsageDayRange.dayKey(from: now)
-        var daily: [AnalyticsKey: AnalyticsTotals] = [:]
+
         var stats: [String: GXAnalytics.Day] = [:]
-        var allTokens = 0
-        for (row, stamp) in spend?.rows ?? [] {
-            let day = CostUsageScanner.CostUsageDayRange.dayKey(from: stamp)
-            guard (start...today).contains(day) else { continue }
-            let input = row.inputTokens ?? 0
-            let cached = row.cachedTokens ?? 0
-            let output = row.outputTokens ?? 0
-            guard input <= Int.max - allTokens, cached <= Int.max - allTokens - input,
-                  output <= Int.max - allTokens - input - cached else { continue }
-            let tokens = input + cached + output
-            allTokens += tokens
-            let cost = row.isUltra ? 0 : row.estimatedUSD ?? 0
-            let usage = GXAnalytics.Calls(count: 1, tokens: tokens, costUSD: cost,
-                                          unpriced: row.isUnpriced ? 1 : 0)
-            stats[day, default: .init(date: day)].record(usage, ultra: row.isUltra, overflow: row.isOverflow)
-            let key = AnalyticsKey(day: day, model: row.model ?? "Unattributed model", unpriced: row.isUnpriced)
-            daily[key, default: AnalyticsTotals()].add(
-                input: input, cached: cached, output: output, cost: cost, source: row.source)
+        if let spend {
+            for (day, dayStats) in spend.localDayStats where (start...today).contains(day) {
+                stats[day] = dayStats
+            }
         }
-        for (row, stamp) in lanes?.rows ?? [] {
-            let day = CostUsageScanner.CostUsageDayRange.dayKey(from: stamp)
-            guard (start...today).contains(day) else { continue }
-            stats[day, default: .init(date: day)].completedLanes += 1
-            if row.exit == 0 { stats[day, default: .init(date: day)].successfulLanes += 1 }
+        if let lanes {
+            for (day, counts) in lanes.localDays where (start...today).contains(day) {
+                var dayStats = stats[day] ?? .init(date: day)
+                dayStats.completedLanes += counts.completed
+                dayStats.successfulLanes += counts.successful
+                stats[day] = dayStats
+            }
         }
-        let entries = daily.keys.sorted {
+
+        let matchingKeys = (spend?.localDaily.keys.filter { (start...today).contains($0.day) } ?? []).sorted {
             ($0.day, $0.model, $0.unpriced ? 1 : 0) < ($1.day, $1.model, $1.unpriced ? 1 : 0)
-        }.map { key in
-            let totals = daily[key]!
+        }
+        let entries: [CostUsageDailyReport.Entry] = matchingKeys.map { key in
+            let totals = spend!.localDaily[key]!
             let tokens = totals.input + totals.cached + totals.output
             var models: [CostUsageDailyReport.ModelBreakdown] = [
                 .init(modelName: key.model, costUSD: key.unpriced ? nil : totals.cost, totalTokens: tokens),
@@ -252,7 +246,8 @@ public enum GXSpendLedger {
                 modelsUsed: [key.model], modelBreakdowns: models,
                 accountBreakdowns: totals.bySource.keys.sorted().map { source in
                     let part = totals.bySource[source]!
-                    return .init(modelName: source, costUSD: part.cost, totalTokens: part.tokens,
+                    return .init(
+                        modelName: source, costUSD: part.cost, totalTokens: part.tokens,
                         requestCount: part.calls, modelBreakdowns: [
                             .init(modelName: key.model, costUSD: key.unpriced ? nil : part.cost,
                                   totalTokens: part.tokens),
@@ -278,24 +273,41 @@ public enum GXSpendLedger {
                 skippedSpendLines: spend?.skipped ?? 0, skippedLaneLines: lanes?.skipped ?? 0))
     }
 
-    private struct AnalyticsKey: Hashable {
+    // MARK: - Compact Aggregates (replaces raw row retention in RAM)
+
+    private struct UTCDaySummary: Sendable {
+        var calls: Int = 0
+        var unpriced: Int = 0
+        var usd: Double = 0
+    }
+
+    private struct AnalyticsKey: Hashable, Sendable {
         let day: String
         let model: String
         let unpriced: Bool
     }
 
-    private struct AnalyticsTotals {
+    private struct SourcePart: Sendable {
+        var tokens: Int = 0
+        var cost: Double = 0
+        var calls: Int = 0
+    }
+
+    private struct AnalyticsTotals: Sendable {
         var input = 0
         var cached = 0
         var output = 0
         var cost = 0.0
         var calls = 0
         /// Per caller: "gx" for gx CLI calls, "t3" for T3 Code's Neon turns.
-        var bySource: [String: (tokens: Int, cost: Double, calls: Int)] = [:]
+        var bySource: [String: SourcePart] = [:]
 
         mutating func add(input: Int, cached: Int, output: Int, cost: Double, source: String) {
-            let part = self.bySource[source] ?? (0, 0, 0)
-            self.bySource[source] = (part.tokens + input + cached + output, part.cost + cost, part.calls + 1)
+            var part = self.bySource[source] ?? SourcePart()
+            part.tokens += input + cached + output
+            part.cost += cost
+            part.calls += 1
+            self.bySource[source] = part
             self.input += input
             self.cached += cached
             self.output += output
@@ -304,45 +316,274 @@ public enum GXSpendLedger {
         }
     }
 
-    private struct Parsed<Row: Sendable>: Sendable {
-        let rows: [(Row, Date)]
-        let skipped: Int
-    }
+    private struct SpendAggregate: LedgerAggregate {
+        var utcDays: [Int64: UTCDaySummary] = [:]
+        var localDayStats: [String: GXAnalytics.Day] = [:]
+        var localDaily: [AnalyticsKey: AnalyticsTotals] = [:]
+        var totalTokens: Int = 0
+        var skipped: Int = 0
 
-    private static func parse<Row: Decodable & Sendable>(
-        _ data: Data, as _: Row.Type, timestamp: KeyPath<Row, String>) -> Parsed<Row>
-    {
-        let formatter = Self.makeTimestampFormatter()
-        let decoder = JSONDecoder()
-        var rows: [(Row, Date)] = []
-        var skipped = 0
-        for line in data.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: true) {
-            if line.allSatisfy({ $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }) { continue }
-            guard let row = try? decoder.decode(Row.self, from: Data(line)),
-                  let stamp = self.parseTimestamp(row[keyPath: timestamp], formatter: formatter)
-            else {
-                skipped += 1
-                continue
+        mutating func ingestLine(_ line: Data, dayCache: inout LocalDayKeyCache) {
+            guard let parsed = GXSpendLedger.parseSpendLine(line) else {
+                self.skipped += 1
+                return
             }
-            rows.append((row, stamp))
+            if !parsed.isUltra {
+                let utcDay = FastISO8601Timestamp.utcDayIndex(from: parsed.epochSeconds)
+                var daySummary = self.utcDays[utcDay] ?? UTCDaySummary()
+                daySummary.calls += 1
+                daySummary.usd += parsed.estimatedUSD ?? 0
+                if parsed.isUnpriced { daySummary.unpriced += 1 }
+                self.utcDays[utcDay] = daySummary
+            }
+
+            let input = parsed.inputTokens
+            let cached = parsed.cachedTokens
+            let output = parsed.outputTokens
+            guard input <= Int.max - self.totalTokens,
+                  cached <= Int.max - self.totalTokens - input,
+                  output <= Int.max - self.totalTokens - input - cached
+            else { return }
+
+            let tokens = input + cached + output
+            self.totalTokens += tokens
+            let day = dayCache.dayKey(forEpochSeconds: parsed.epochSeconds)
+            let cost = parsed.isUltra ? 0 : (parsed.estimatedUSD ?? 0)
+            let usage = GXAnalytics.Calls(
+                count: 1,
+                tokens: tokens,
+                costUSD: cost,
+                unpriced: parsed.isUnpriced ? 1 : 0)
+            var dayStats = self.localDayStats[day] ?? .init(date: day)
+            dayStats.record(usage, ultra: parsed.isUltra, overflow: parsed.isOverflow)
+            self.localDayStats[day] = dayStats
+
+            let key = AnalyticsKey(day: day, model: parsed.model ?? "Unattributed model", unpriced: parsed.isUnpriced)
+            var totals = self.localDaily[key] ?? AnalyticsTotals()
+            totals.add(input: input, cached: cached, output: output, cost: cost, source: parsed.source)
+            self.localDaily[key] = totals
         }
-        return Parsed(rows: rows, skipped: skipped)
     }
 
-    private static let spendCache = LedgerCache<LedgerRow>(timestamp: \.timestamp)
-    private static let laneCache = LedgerCache<LaneRow>(timestamp: \.end)
+    private struct LaneDayCounts: Sendable {
+        var completed: Int = 0
+        var successful: Int = 0
+    }
 
-    /// The budget and analytics share one decoded spend ledger. Day ranges are applied after loading.
-    private final class LedgerCache<Row: Decodable & Sendable>: @unchecked Sendable {
-        private let lock = NSLock()
-        private let timestamp: KeyPath<Row, String>
-        private var cached: (url: URL, modified: Date, size: Int, inode: UInt64, parsed: Parsed<Row>)?
+    private struct LaneAggregate: LedgerAggregate {
+        var localDays: [String: LaneDayCounts] = [:]
+        var skipped: Int = 0
 
-        init(timestamp: KeyPath<Row, String>) {
-            self.timestamp = timestamp
+        mutating func ingestLine(_ line: Data, dayCache: inout LocalDayKeyCache) {
+            guard let parsed = GXSpendLedger.parseLaneLine(line) else {
+                self.skipped += 1
+                return
+            }
+            let day = dayCache.dayKey(forEpochSeconds: parsed.epochSeconds)
+            var counts = self.localDays[day] ?? LaneDayCounts()
+            counts.completed += 1
+            if parsed.exitCode == 0 { counts.successful += 1 }
+            self.localDays[day] = counts
+        }
+    }
+
+    private protocol LedgerAggregate: Sendable {
+        init()
+        mutating func ingestLine(_ line: Data, dayCache: inout LocalDayKeyCache)
+    }
+
+    // MARK: - Fast JSON Line Parsers
+
+    private struct ParsedSpendLine {
+        let epochSeconds: TimeInterval
+        let estimatedUSD: Double?
+        let isUnpriced: Bool
+        let model: String?
+        let inputTokens: Int
+        let cachedTokens: Int
+        let outputTokens: Int
+        let source: String
+        let isUltra: Bool
+        let isOverflow: Bool
+    }
+
+    private struct ParsedLaneLine {
+        let epochSeconds: TimeInterval
+        let exitCode: Int
+    }
+
+    @inline(__always)
+    private static func isNSBoolean(_ number: NSNumber) -> Bool {
+        CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+
+    private static func parseOptionalNonNegativeInt(_ raw: Any?) -> (valid: Bool, value: Int) {
+        guard let raw, !(raw is NSNull) else { return (true, 0) }
+        guard let num = raw as? NSNumber, !self.isNSBoolean(num) else { return (false, 0) }
+        let dbl = num.doubleValue
+        guard dbl.isFinite, dbl >= 0, dbl <= Double(Int.max), floor(dbl) == dbl else { return (false, 0) }
+        return (true, Int(dbl))
+    }
+
+    private static func parseOptionalString(_ raw: Any?) -> (valid: Bool, value: String?) {
+        guard let raw, !(raw is NSNull) else { return (true, nil) }
+        guard let str = raw as? String else { return (false, nil) }
+        return (true, str)
+    }
+
+    private static func parseSpendLine(_ line: Data) -> ParsedSpendLine? {
+        guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return nil }
+        guard let rawTimestamp = obj["timestamp"] as? String,
+              let epoch = FastISO8601Timestamp.parseEpochSeconds(
+                  rawTimestamp,
+                  trimWhitespace: true,
+                  allowSpaceSeparator: true,
+                  defaultUTCIfNoOffset: true)
+        else { return nil }
+
+        let modelRes = self.parseOptionalString(obj["model"])
+        guard modelRes.valid else { return nil }
+        let model = modelRes.value.flatMap { $0.isEmpty ? nil : $0 }
+
+        let inputRes = self.parseOptionalNonNegativeInt(obj["input_tokens"])
+        guard inputRes.valid else { return nil }
+        let cachedRes = self.parseOptionalNonNegativeInt(obj["cached_tokens"])
+        guard cachedRes.valid else { return nil }
+        let outputRes = self.parseOptionalNonNegativeInt(obj["output_tokens"])
+        guard outputRes.valid else { return nil }
+
+        let sourceRes = self.parseOptionalString(obj["source"])
+        guard sourceRes.valid else { return nil }
+        let labelRes = self.parseOptionalString(obj["label"])
+        guard labelRes.valid else { return nil }
+        let source = (sourceRes.value == "t3" || labelRes.value == "t3-neon") ? "t3" : "gx"
+
+        let engineRes = self.parseOptionalString(obj["engine"])
+        guard engineRes.valid else { return nil }
+        let isUltra = engineRes.value == "agy"
+
+        let isOverflow: Bool
+        if let rawOverflow = obj["overflow"], !(rawOverflow is NSNull) {
+            guard let num = rawOverflow as? NSNumber, self.isNSBoolean(num) else { return nil }
+            isOverflow = num.boolValue && !isUltra
+        } else {
+            isOverflow = false
         }
 
-        func load(_ url: URL) throws -> Parsed<Row> {
+        // A non-numeric estimate is an unpriced call, not a bad line (same as gx.py).
+        let estimatedUSD: Double? = if let rawEst = obj["estimated_usd"] as? NSNumber, !self.isNSBoolean(rawEst) {
+            {
+                let v = rawEst.doubleValue
+                return (v.isFinite && v >= 0) ? v : nil
+            }()
+        } else {
+            nil
+        }
+
+        let hasUnpricedModels: Bool = if let list = obj["unpriced_models"] as? [Any] {
+            !list.isEmpty
+        } else if let str = obj["unpriced_models"] as? String {
+            !str.isEmpty
+        } else {
+            false
+        }
+
+        let isUnpriced = !isUltra && (estimatedUSD == nil || hasUnpricedModels)
+
+        return ParsedSpendLine(
+            epochSeconds: epoch,
+            estimatedUSD: estimatedUSD,
+            isUnpriced: isUnpriced,
+            model: model,
+            inputTokens: inputRes.value,
+            cachedTokens: cachedRes.value,
+            outputTokens: outputRes.value,
+            source: source,
+            isUltra: isUltra,
+            isOverflow: isOverflow)
+    }
+
+    private static func parseLaneLine(_ line: Data) -> ParsedLaneLine? {
+        guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+              let rawEnd = obj["end"] as? String,
+              let epoch = FastISO8601Timestamp.parseEpochSeconds(
+                  rawEnd,
+                  trimWhitespace: true,
+                  allowSpaceSeparator: true,
+                  defaultUTCIfNoOffset: true),
+              let rawExit = obj["exit"] as? NSNumber, !self.isNSBoolean(rawExit)
+        else { return nil }
+        let dbl = rawExit.doubleValue
+        guard dbl.isFinite, dbl >= Double(Int.min), dbl <= Double(Int.max), floor(dbl) == dbl else { return nil }
+        return ParsedLaneLine(epochSeconds: epoch, exitCode: Int(dbl))
+    }
+
+    @inline(__always)
+    private static func isBlankLine(_ slice: Data.SubSequence) -> Bool {
+        slice.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }
+    }
+
+    private static func ingestSpendData(_ data: Data, into aggregate: inout SpendAggregate, dayCache: inout LocalDayKeyCache) {
+        self.ingestData(data, into: &aggregate, dayCache: &dayCache)
+    }
+
+    private static func ingestData<A: LedgerAggregate>(_ data: Data, into aggregate: inout A, dayCache: inout LocalDayKeyCache) {
+        var start = data.startIndex
+        let end = data.endIndex
+        while start < end {
+            let nl = data[start..<end].firstIndex(of: 0x0A) ?? end
+            let line = data[start..<nl]
+            if !line.isEmpty, !self.isBlankLine(line) {
+                autoreleasepool {
+                    aggregate.ingestLine(Data(line), dayCache: &dayCache)
+                }
+            }
+            start = nl < end ? data.index(after: nl) : end
+        }
+    }
+
+    // MARK: - Incremental Append-Only Ledger Cache
+
+    private static let spendCache = IncrementalLedgerCache<SpendAggregate>()
+    private static let laneCache = IncrementalLedgerCache<LaneAggregate>()
+
+    /// Reset caches (used by tests covering truncation, rotation, and cold-load behaviour).
+    package static func resetCachesForTesting() {
+        self.spendCache.reset()
+        self.laneCache.reset()
+    }
+
+    /// Incremental append-only cache that retains only compact daily aggregates in RAM
+    /// instead of raw JSONL rows. Handles appends, partial trailing lines, truncation,
+    /// in-place rewrites, and file rotation / inode changes safely.
+    private final class IncrementalLedgerCache<Aggregate: LedgerAggregate>: @unchecked Sendable {
+        private static var anchorLength: Int { 64 }
+        private static var readChunkSize: Int { 256 * 1024 }
+
+        private struct Entry {
+            let url: URL
+            let modified: Date?
+            let fileSize: Int
+            let inode: UInt64
+            let timeZone: TimeZone
+            /// Byte offset immediately after the last newline committed into `committed`.
+            let parsedOffset: Int64
+            /// Tail bytes immediately preceding `parsedOffset` (up to 64 bytes) to detect in-place rewrites.
+            let prefixAnchorOffset: Int64
+            let prefixAnchor: Data
+            let committed: Aggregate
+            /// `committed` plus any trailing incomplete line after `parsedOffset`.
+            let effective: Aggregate
+        }
+
+        private let lock = NSLock()
+        private var cached: Entry?
+
+        func reset() {
+            self.lock.withLock { self.cached = nil }
+        }
+
+        func load(_ url: URL) throws -> Aggregate {
             try self.lock.withLock {
                 let attributes: [FileAttributeKey: Any]
                 do {
@@ -353,38 +594,167 @@ public enum GXSpendLedger {
                 } catch {
                     throw GXUsageError.readFailed(error.localizedDescription)
                 }
+
                 let size = attributes[.size] as? Int ?? 0
                 guard size <= GXSpendLedger.maxLedgerBytes else {
                     throw GXUsageError.readFailed("ledger is larger than \(GXSpendLedger.maxLedgerBytes / 1_000_000) MB")
                 }
                 let modified = attributes[.modificationDate] as? Date
                 let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-                if let cached = self.cached, cached.url == url, cached.modified == modified,
-                   cached.size == size, cached.inode == inode
+                let timeZone = TimeZone.current
+
+                if let entry = self.cached,
+                   entry.url == url,
+                   entry.inode == inode,
+                   entry.fileSize == size,
+                   entry.modified == modified,
+                   entry.timeZone == timeZone
                 {
-                    return cached.parsed
+                    return entry.effective
                 }
-                let data: Data
+
+                let handle: FileHandle
                 do {
-                    data = try Data(contentsOf: url)
+                    handle = try FileHandle(forReadingFrom: url)
                 } catch {
                     throw GXUsageError.readFailed(error.localizedDescription)
                 }
-                let parsed = GXSpendLedger.parse(data, as: Row.self, timestamp: self.timestamp)
-                if let modified { self.cached = (url, modified, size, inode, parsed) }
-                return parsed
+                defer { try? handle.close() }
+
+                var committed = Aggregate()
+                var startOffset: Int64 = 0
+                var anchor = Data()
+                var anchorOffset: Int64 = 0
+
+                if let entry = self.cached,
+                   entry.url == url,
+                   entry.inode == inode,
+                   entry.timeZone == timeZone,
+                   Int64(size) >= entry.parsedOffset,
+                   self.prefixMatches(handle: handle, entry: entry)
+                {
+                    committed = entry.committed
+                    startOffset = entry.parsedOffset
+                    anchor = entry.prefixAnchor
+                    anchorOffset = entry.prefixAnchorOffset
+                }
+
+                var dayCache = LocalDayKeyCache()
+                let parsed = try self.scanFrom(
+                    handle: handle,
+                    startOffset: startOffset,
+                    committed: &committed,
+                    priorAnchorOffset: anchorOffset,
+                    priorAnchor: anchor,
+                    dayCache: &dayCache)
+
+                self.cached = Entry(
+                    url: url,
+                    modified: modified,
+                    fileSize: size,
+                    inode: inode,
+                    timeZone: timeZone,
+                    parsedOffset: parsed.newOffset,
+                    prefixAnchorOffset: parsed.anchorOffset,
+                    prefixAnchor: parsed.anchor,
+                    committed: committed,
+                    effective: parsed.effective)
+                return parsed.effective
             }
         }
-    }
 
-    private struct LaneRow: Decodable, Sendable {
-        let end: String
-        let exit: Int
+        private func prefixMatches(handle: FileHandle, entry: Entry) -> Bool {
+            guard entry.parsedOffset > 0 else { return true }
+            guard !entry.prefixAnchor.isEmpty else { return true }
+            do {
+                try handle.seek(toOffset: UInt64(entry.prefixAnchorOffset))
+                guard let sample = try handle.read(upToCount: entry.prefixAnchor.count) else { return false }
+                return sample == entry.prefixAnchor
+            } catch {
+                return false
+            }
+        }
+
+        private func scanFrom(
+            handle: FileHandle,
+            startOffset: Int64,
+            committed: inout Aggregate,
+            priorAnchorOffset: Int64,
+            priorAnchor: Data,
+            dayCache: inout LocalDayKeyCache) throws -> (newOffset: Int64, anchorOffset: Int64, anchor: Data, effective: Aggregate)
+        {
+            do {
+                try handle.seek(toOffset: UInt64(startOffset))
+            } catch {
+                throw GXUsageError.readFailed(error.localizedDescription)
+            }
+
+            var pending = Data()
+            var committedOffset = startOffset
+            var rollingAnchor = priorAnchor
+            var rollingAnchorOffset = priorAnchorOffset
+
+            while true {
+                let chunk: Data?
+                do {
+                    chunk = try handle.read(upToCount: Self.readChunkSize)
+                } catch {
+                    throw GXUsageError.readFailed(error.localizedDescription)
+                }
+                guard let chunk, !chunk.isEmpty else { break }
+
+                pending.append(chunk)
+                var cursor = pending.startIndex
+                let end = pending.endIndex
+                while cursor < end, let nl = pending[cursor..<end].firstIndex(of: 0x0A) {
+                    let line = pending[cursor..<nl]
+                    let lineByteLength = Int64(pending.distance(from: cursor, to: nl) + 1)
+                    if !line.isEmpty, !GXSpendLedger.isBlankLine(line) {
+                        autoreleasepool {
+                            committed.ingestLine(Data(line), dayCache: &dayCache)
+                        }
+                    }
+                    // Keep rolling 64-byte anchor ending at the new committedOffset.
+                    let segmentWithNL = pending[cursor...nl]
+                    if segmentWithNL.count >= Self.anchorLength {
+                        rollingAnchor = Data(segmentWithNL.suffix(Self.anchorLength))
+                    } else {
+                        rollingAnchor.append(segmentWithNL)
+                        if rollingAnchor.count > Self.anchorLength {
+                            rollingAnchor = Data(rollingAnchor.suffix(Self.anchorLength))
+                        }
+                    }
+                    committedOffset += lineByteLength
+                    rollingAnchorOffset = committedOffset - Int64(rollingAnchor.count)
+                    cursor = pending.index(after: nl)
+                }
+                if cursor > pending.startIndex {
+                    pending = cursor == end ? Data() : Data(pending[cursor..<end])
+                }
+            }
+
+            var effective = committed
+            if !pending.isEmpty, !GXSpendLedger.isBlankLine(pending[...]) {
+                autoreleasepool {
+                    effective.ingestLine(pending, dayCache: &dayCache)
+                }
+            }
+            return (committedOffset, rollingAnchorOffset, rollingAnchor, effective)
+        }
     }
 
     /// Accepts Python isoformat output: any number of fractional digits and a Z or +HH:MM offset.
     /// A timestamp with no offset is read as UTC (gx always writes UTC).
-    static func parseTimestamp(_ raw: String, formatter: ISO8601DateFormatter = Self.makeTimestampFormatter()) -> Date? {
+    static func parseTimestamp(_ raw: String, formatter: ISO8601DateFormatter? = nil) -> Date? {
+        if let parsed = FastISO8601Timestamp.parseDate(
+            raw,
+            trimWhitespace: true,
+            allowSpaceSeparator: true,
+            defaultUTCIfNoOffset: true)
+        {
+            return parsed
+        }
+        // Fallback only for exotic ISO-8601 shapes outside the fast ASCII grammar.
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         guard let separator = trimmed.firstIndex(where: { $0 == "T" || $0 == " " }) else { return nil }
         var text = String(trimmed[..<separator]) + "T" + String(trimmed[trimmed.index(after: separator)...])
@@ -406,7 +776,8 @@ public enum GXSpendLedger {
             text += "Z"
         }
 
-        return formatter.date(from: text)?.addingTimeInterval(fraction)
+        let fmt = formatter ?? Self.makeTimestampFormatter()
+        return fmt.date(from: text)?.addingTimeInterval(fraction)
     }
 
     static let maxLedgerBytes = 64_000_000
@@ -416,66 +787,5 @@ public enum GXSpendLedger {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
         return formatter
-    }
-
-    private struct LedgerRow: Decodable, Sendable {
-        let timestamp: String
-        let estimatedUSD: Double?
-        let hasUnpricedModels: Bool
-        let model: String?
-        let inputTokens: Int?
-        let cachedTokens: Int?
-        let outputTokens: Int?
-        let source: String
-        let isUltra: Bool
-        let isOverflow: Bool
-
-        var isUnpriced: Bool { !self.isUltra && (self.estimatedUSD == nil || self.hasUnpricedModels) }
-
-        private enum CodingKeys: String, CodingKey {
-            case timestamp, model, source, label, engine, overflow
-            case inputTokens = "input_tokens"
-            case cachedTokens = "cached_tokens"
-            case outputTokens = "output_tokens"
-            case estimatedUSD = "estimated_usd"
-            case unpricedModels = "unpriced_models"
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            self.timestamp = try container.decode(String.self, forKey: .timestamp)
-            // A non-numeric estimate is an unpriced call, not a bad line (same as gx.py).
-            let estimate = try? container.decodeIfPresent(Double.self, forKey: .estimatedUSD)
-            self.estimatedUSD = estimate.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
-            self.model = try container.decodeIfPresent(String.self, forKey: .model).flatMap { $0.isEmpty ? nil : $0 }
-            func tokens(_ key: CodingKeys) throws -> Int? {
-                let value = try container.decodeIfPresent(Int.self, forKey: key)
-                if let value, value < 0 {
-                    throw DecodingError.dataCorruptedError(forKey: key, in: container, debugDescription: "Negative token count")
-                }
-                return value
-            }
-            self.inputTokens = try tokens(.inputTokens)
-            self.cachedTokens = try tokens(.cachedTokens)
-            self.outputTokens = try tokens(.outputTokens)
-            let source = try container.decodeIfPresent(String.self, forKey: .source)
-            let label = try container.decodeIfPresent(String.self, forKey: .label)
-            self.source = source == "t3" || label == "t3-neon" ? "t3" : "gx"
-            let engine = try container.decodeIfPresent(String.self, forKey: .engine)
-            // An engine this build does not know is counted as the API key, as gx spend does, so its
-            // dollars are never dropped.
-            self.isUltra = engine == "agy"
-            self.isOverflow = try container.decodeIfPresent(Bool.self, forKey: .overflow) == true && !self.isUltra
-            if let models = try? container.decodeIfPresent([String].self, forKey: .unpricedModels) {
-                self.hasUnpricedModels = !models.isEmpty
-            } else if let model = try? container.decodeIfPresent(String.self, forKey: .unpricedModels) {
-                self.hasUnpricedModels = !model.isEmpty
-            } else if let list = try? container.nestedUnkeyedContainer(forKey: .unpricedModels) {
-                // Any other non-empty list is truthy, as in gx.py's bool().
-                self.hasUnpricedModels = !list.isAtEnd
-            } else {
-                self.hasUnpricedModels = false
-            }
-        }
     }
 }

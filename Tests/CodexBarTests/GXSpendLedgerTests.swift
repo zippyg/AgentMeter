@@ -172,4 +172,71 @@ struct GXSpendLedgerTests {
         #expect(abs(snapshot.monthToDateUSD - 0.0237) < 1e-9)
         #expect(snapshot.skippedLines == 0)
     }
+
+    @Test
+    func `incremental ledger parser handles appends, partial last line, truncation, overwrite, and inode rotation`() throws {
+        let base: URL = if let tmp = ProcessInfo.processInfo.environment["TMPDIR"], !tmp.isEmpty {
+            URL(fileURLWithPath: tmp, isDirectory: true)
+        } else {
+            FileManager.default.temporaryDirectory
+        }
+        let dir = base.appendingPathComponent("gx-inc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("gx-spend.jsonl")
+        let line1 = #"{"timestamp":"2026-12-06T09:00:00Z","model":"gemini-4-neon","input_tokens":100,"output_tokens":20,"estimated_usd":1.0}"# + "\n"
+        let line2Prefix = #"{"timestamp":"2026-12-06T09:05:00Z","model":"gemini-4-neon","input_tokens":200,"#
+        let line2Suffix = #""output_tokens":40,"estimated_usd":2.5}"# + "\n"
+        let line3 = #"{"timestamp":"2026-12-06T09:10:00Z","model":"gemini-4-neon","input_tokens":300,"output_tokens":60,"estimated_usd":4.0}"# + "\n"
+
+        // 1. Initial write with one complete line + a partial trailing line (no newline).
+        try Data((line1 + line2Prefix).utf8).write(to: url)
+        let s1 = try GXSpendLedger.summarize(ledgerURL: url, monthlyCapUSD: 400, now: Self.now)
+        #expect(s1.monthCalls == 1)
+        #expect(abs(s1.monthToDateUSD - 1.0) < 1e-9)
+        #expect(s1.skippedLines == 1) // partial trailing line is invalid JSON until completed
+
+        // 2. Append the rest of line 2 + line 3 (incremental append must complete line 2 without double-counting line 1).
+        let appendHandle = try FileHandle(forWritingTo: url)
+        try appendHandle.seekToEnd()
+        try appendHandle.write(contentsOf: Data((line2Suffix + line3).utf8))
+        try appendHandle.close()
+
+        let s2 = try GXSpendLedger.summarize(ledgerURL: url, monthlyCapUSD: 400, now: Self.now)
+        #expect(s2.monthCalls == 3)
+        #expect(abs(s2.monthToDateUSD - 7.5) < 1e-9)
+        #expect(s2.skippedLines == 0)
+        let a2 = try GXSpendLedger.analytics(ledgerURL: url, now: Self.now)
+        #expect(a2.tokens.sessionTokens == 720)
+
+        // 3. Truncate back to just line 1.
+        let truncHandle = try FileHandle(forWritingTo: url)
+        try truncHandle.truncate(atOffset: UInt64(line1.utf8.count))
+        try truncHandle.close()
+
+        let s3 = try GXSpendLedger.summarize(ledgerURL: url, monthlyCapUSD: 400, now: Self.now)
+        #expect(s3.monthCalls == 1)
+        #expect(abs(s3.monthToDateUSD - 1.0) < 1e-9)
+
+        // 4. Overwrite in place with larger content that differs from line 1 (anchor mismatch).
+        let replacement = #"{"timestamp":"2026-12-06T10:00:00Z","model":"gemini-4-neon","input_tokens":500,"output_tokens":50,"estimated_usd":10.0}"# + "\n"
+            + #"{"timestamp":"2026-12-06T10:01:00Z","model":"gemini-4-neon","input_tokens":500,"output_tokens":50,"estimated_usd":15.0}"# + "\n"
+        try Data(replacement.utf8).write(to: url)
+
+        let s4 = try GXSpendLedger.summarize(ledgerURL: url, monthlyCapUSD: 400, now: Self.now)
+        #expect(s4.monthCalls == 2)
+        #expect(abs(s4.monthToDateUSD - 25.0) < 1e-9)
+
+        // 5. Rotate file (unlink + new inode at the same path with larger size).
+        try FileManager.default.removeItem(at: url)
+        let rotated = #"{"timestamp":"2026-12-06T11:00:00Z","model":"gemini-4-neon","input_tokens":10,"output_tokens":5,"estimated_usd":0.5}"# + "\n"
+            + #"{"timestamp":"2026-12-06T11:01:00Z","model":"gemini-4-neon","input_tokens":10,"output_tokens":5,"estimated_usd":0.5}"# + "\n"
+            + #"{"timestamp":"2026-12-06T11:02:00Z","model":"gemini-4-neon","input_tokens":10,"output_tokens":5,"estimated_usd":0.5}"# + "\n"
+        try Data(rotated.utf8).write(to: url)
+
+        let s5 = try GXSpendLedger.summarize(ledgerURL: url, monthlyCapUSD: 400, now: Self.now)
+        #expect(s5.monthCalls == 3)
+        #expect(abs(s5.monthToDateUSD - 1.5) < 1e-9)
+    }
 }
