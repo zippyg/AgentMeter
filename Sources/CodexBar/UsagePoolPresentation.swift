@@ -655,14 +655,15 @@ final class UsagePoolPresentation {
             newCodexModels[input.id] = UsagePoolViewModel(
                 now: now, claude: nil, codex: forecast(.codex, accounts: [account], credits: resetCredits), resetCredits: resetCredits)
         }
-        if self.errors != newErrors { self.errors = newErrors }
         if self.codexAccounts != newCodexAccounts { self.codexAccounts = newCodexAccounts }
         self.codexModels = newCodexModels
         if self.codexAccountCredits != newCodexAccountCredits { self.codexAccountCredits = newCodexAccountCredits }
         let selected = self.codexAccount.flatMap { newCodexModels[$0.id] }
+        // Stale logins are never projected: the Claude runway and events use fresh readings only.
+        let claudeForecast = forecast(.claude, accounts: self.accounts.filter { !UsagePoolFleet.isStale($0, now: now) })
+        if self.errors != newErrors { self.errors = newErrors }
         self.model = UsagePoolViewModel(
-            // Stale logins are never projected: the Claude runway and events use fresh readings only.
-            now: now, claude: forecast(.claude, accounts: self.accounts.filter { !UsagePoolFleet.isStale($0, now: now) }),
+            now: now, claude: claudeForecast,
             codex: selected?.codex, resetCredits: selected?.resetCredits,
             claudeAccounts: self.accounts, codexAccounts: self.codexAccounts,
             codexWeeklyHistory: Dictionary(uniqueKeysWithValues: self.codexInputs.map { ($0.id, $0.weeklyHistory) }),
