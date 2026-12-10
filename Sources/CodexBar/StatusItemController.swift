@@ -309,7 +309,8 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
     var pendingScreenChangePreviousCount: Int?
     var screenChangeVisibilityTask: Task<Void, Never>?
     var menuBarVisibilityWatchdogTask: Task<Void, Never>?
-    var lastMenuBarVisibilityWatchdogSignature: String?
+    var lastMenuBarVisibilityWatchdogSnapshots: [StatusItemVisibilitySnapshot]?
+    var menuBarVisibilityWatchdogTickCount = 0
     var hasAttemptedWatchdogStatusItemRecovery = false
     var lastMenuBarStatusItemRecoveryAt: Date?
     let loginLogger = CodexBarLog.logger(LogCategories.login)
@@ -600,7 +601,9 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
                 }
                 // Observation fires once. Rearm after the coalescing interval and read the latest state.
                 self.storeMenuChangeTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: self?.observedRefreshInterval ?? .seconds(10))
+                    let interval = self?.observedRefreshInterval ?? .seconds(10)
+                    let tolerance: Duration = (self?.isUsageSurfaceVisible == true) ? .milliseconds(100) : .seconds(2)
+                    try? await Task.sleep(for: interval, tolerance: tolerance)
                     guard let self, !Task.isCancelled else { return }
                     self.flushPendingStoreMenuChange()
                 }
@@ -643,8 +646,9 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
                     return
                 }
                 self.usagePoolChangeTask = Task { @MainActor [weak self] in
-                    // Use a fixed window so continuing writes cannot postpone alerts or seat updates.
-                    try? await Task.sleep(for: .milliseconds(250), tolerance: .zero)
+                    // Use a fixed window so continuing writes cannot postpone alerts or seat updates,
+                    // with modest tolerance so macOS can coalesce timer wakeups.
+                    try? await Task.sleep(for: .milliseconds(250), tolerance: .milliseconds(50))
                     guard let self, !Task.isCancelled else { return }
                     self.consumePendingUsagePoolChange(cancel: false)
                     self.refreshUsagePoolPresentation()

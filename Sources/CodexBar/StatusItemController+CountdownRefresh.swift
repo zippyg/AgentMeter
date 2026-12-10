@@ -3,6 +3,7 @@ import Foundation
 
 extension StatusItemController {
     private nonisolated static let menuBarCountdownRefreshEpsilon: TimeInterval = 0.05
+    nonisolated static let closedPoolRefreshCeiling: TimeInterval = 900
 
     func scheduleMenuBarCountdownRefreshIfNeeded(now: Date = .init()) {
         self.menuBarCountdownRefreshTask?.cancel()
@@ -21,14 +22,32 @@ extension StatusItemController {
                 snapshot: self.store.snapshot(for: provider))?.resetsAt
         }
         let legacyDelay = legacyCountdown ? Self.menuBarCountdownRefreshDelay(resetDates: resetDates, now: now) : nil
-        let poolDelay = hasPool ? Self.usagePoolRefreshDelay(
-            accounts: claude + self.usagePoolPresentation.codexAccounts, now: now) : nil
+        let isPopoverOpen = self.usagePoolPanel?.isShown == true
+        let allAccounts = claude + self.usagePoolPresentation.codexAccounts
+        let poolDelay: TimeInterval? = if !hasPool {
+            nil
+        } else if isPopoverOpen {
+            Self.usagePoolRefreshDelay(accounts: allAccounts, now: now)
+        } else {
+            Self.closedUsagePoolRefreshDelay(
+                accounts: allAccounts,
+                resetCredits: self.usagePoolPresentation.model.resetCredits,
+                now: now)
+        }
         guard let delay = [legacyDelay, poolDelay].compactMap({ $0 }).min() else { return }
+
+        let tolerance: Duration = if legacyDelay == delay {
+            .milliseconds(100)
+        } else if delay >= 60 {
+            .seconds(min(15, delay * 0.05))
+        } else {
+            .milliseconds(100)
+        }
 
         // Countdown labels and forecast deadlines can change without a new provider sample.
         self.menuBarCountdownRefreshTask = Task { @MainActor [weak self] in
             do {
-                try await Task.sleep(for: .seconds(delay))
+                try await Task.sleep(for: .seconds(delay), tolerance: tolerance)
             } catch {
                 return
             }
@@ -44,6 +63,37 @@ extension StatusItemController {
             [account.session?.resetsAt, account.weekly?.resetsAt, account.claudeStatusLineExpiresAt].compactMap { $0 }
         }.filter { $0 > now }.map { $0.timeIntervalSince(now) + Self.menuBarCountdownRefreshEpsilon }.min()
         return min(60, nextReset ?? 60)
+    }
+
+    /// When the popover is closed, nothing updates every minute unless a reset, status-line expiry,
+    /// or banked Codex credit alert threshold is due. Sleep until the next event, capped at 15 min.
+    nonisolated static func closedUsagePoolRefreshDelay(
+        accounts: [UsagePoolForecast.Account],
+        resetCredits: CodexResetCredits?,
+        now: Date)
+        -> TimeInterval
+    {
+        var earliest = Self.closedPoolRefreshCeiling
+        for account in accounts {
+            for date in [account.session?.resetsAt, account.weekly?.resetsAt, account.claudeStatusLineExpiresAt] {
+                guard let date, date > now else { continue }
+                earliest = min(earliest, date.timeIntervalSince(now) + Self.menuBarCountdownRefreshEpsilon)
+            }
+        }
+        if let credits = resetCredits?.credits {
+            for credit in credits where credit.status == "available" {
+                guard let expiry = credit.expiresAt, expiry > now else { continue }
+                for boundary in [
+                    expiry.addingTimeInterval(-86400),
+                    expiry.addingTimeInterval(-4 * 3600),
+                    expiry.addingTimeInterval(-300),
+                    expiry,
+                ] where boundary > now {
+                    earliest = min(earliest, boundary.timeIntervalSince(now) + Self.menuBarCountdownRefreshEpsilon)
+                }
+            }
+        }
+        return max(Self.menuBarCountdownRefreshEpsilon, earliest)
     }
 
     nonisolated static func menuBarCountdownRefreshDelay(

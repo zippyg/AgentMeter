@@ -62,7 +62,9 @@ enum MenuBarVisibilityWatcher {
     static let guidanceRepeatInterval: TimeInterval = 24 * 60 * 60
     static let startupFreshnessInterval: TimeInterval = 10
     static let startupCheckDelay: TimeInterval = 6
-    static let watchdogInterval: Duration = .seconds(10)
+    static let watchdogInterval: Duration = .seconds(120)
+    static let watchdogTolerance: Duration = .seconds(30)
+    static let watchdogWindowProbeStride = 5
     static let screenChangeCheckDelay: Duration = .milliseconds(750)
     static let menuExtraVerticalBandPadding: CGFloat = 44
     static let settingsURL = URL(string: "x-apple.systempreferences:com.apple.MenuBarSettings")!
@@ -229,6 +231,31 @@ enum MenuBarVisibilityWatcher {
             && snapshot.isInMenuExtraRegion
     }
 
+    static func allVisibleSnapshotsHealthy(_ snapshots: [StatusItemVisibilitySnapshot]) -> Bool {
+        let visible = snapshots.filter(\.isVisible)
+        guard !visible.isEmpty else { return true }
+        return visible.allSatisfy { snapshot in
+            self.statusItemAppearsMaterialized(snapshot)
+                && snapshot.buttonWidth > 0
+                && snapshot.windowHeight > 0
+        }
+    }
+
+    static func shouldProbeWindowServerInWatchdog(
+        snapshots: [StatusItemVisibilitySnapshot],
+        previousSnapshots: [StatusItemVisibilitySnapshot]?,
+        tickCount: Int)
+        -> Bool
+    {
+        if !self.allVisibleSnapshotsHealthy(snapshots) {
+            return true
+        }
+        if previousSnapshots == nil || previousSnapshots != snapshots {
+            return true
+        }
+        return tickCount % self.watchdogWindowProbeStride == 0
+    }
+
     static func shouldAttemptStatusItemRecovery(
         snapshot: StatusItemVisibilitySnapshot,
         allowsDisplacedWindowRecovery: Bool)
@@ -351,11 +378,14 @@ extension StatusItemController {
     func startMenuBarVisibilityWatchdog() {
         guard !SettingsStore.isRunningTests else { return }
         self.menuBarVisibilityWatchdogTask?.cancel()
+        self.menuBarVisibilityWatchdogTickCount = 0
         // The system may hide or detach an item without delivering a display-change notification.
         self.menuBarVisibilityWatchdogTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(for: MenuBarVisibilityWatcher.watchdogInterval)
+                    try await Task.sleep(
+                        for: MenuBarVisibilityWatcher.watchdogInterval,
+                        tolerance: MenuBarVisibilityWatcher.watchdogTolerance)
                 } catch {
                     return
                 }
@@ -365,12 +395,22 @@ extension StatusItemController {
     }
 
     private func refreshNativeMenuBarVisibilityFromWatchdog() {
+        self.menuBarVisibilityWatchdogTickCount &+= 1
         let snapshots = MenuBarVisibilityWatcher.visibilitySnapshots(self.startupVisibilityStatusItems)
-        let windowSnapshots = self.statusItemWindowSnapshots()
-        let signature = snapshots.map(\.description).joined(separator: " | ")
+        let previousSnapshots = self.lastMenuBarVisibilityWatchdogSnapshots
+        let changed = previousSnapshots != snapshots
+        self.lastMenuBarVisibilityWatchdogSnapshots = snapshots
         let needsUserGuidance = MenuBarVisibilityWatcher.hasAnySystemBlockCandidate(snapshots: snapshots)
-        let changed = self.lastMenuBarVisibilityWatchdogSignature != signature
-        self.lastMenuBarVisibilityWatchdogSignature = signature
+
+        // Skip expensive WindowServer CGWindowListCopyWindowInfo IPC on healthy, unchanged ticks
+        // except on the low-frequency periodic stride check.
+        let shouldProbeWindows = MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
+            snapshots: snapshots,
+            previousSnapshots: previousSnapshots,
+            tickCount: self.menuBarVisibilityWatchdogTickCount)
+        guard shouldProbeWindows || needsUserGuidance else { return }
+
+        let windowSnapshots = self.statusItemWindowSnapshots()
         if !self.hasAttemptedWatchdogStatusItemRecovery,
            self.recoverMissingStatusItemWindowsIfNeeded(
                reason: "watchdog",

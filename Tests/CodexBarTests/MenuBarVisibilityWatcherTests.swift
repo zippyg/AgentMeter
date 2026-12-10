@@ -771,4 +771,31 @@ struct MenuBarVisibilityWatcherTests {
         #expect(!MenuBarVisibilityWatcher.hasAnyBlockedVisibleSnapshot([healthy]))
         #expect(!MenuBarVisibilityWatcher.hasAnyDisplacedVisibleSnapshot([healthy]))
     }
+
+    @Test
+    func `watchdog skips WindowServer probe on healthy unchanged non-stride ticks`() {
+        let healthy = [StatusItemVisibilitySnapshot(
+            isVisible: true,
+            hasButton: true,
+            hasWindow: true,
+            hasScreen: true,
+            buttonWidth: 24,
+            windowHeight: 24)]
+        let zeroHeight = [StatusItemVisibilitySnapshot(
+            isVisible: true,
+            hasButton: true,
+            hasWindow: true,
+            hasScreen: true,
+            buttonWidth: 24,
+            windowHeight: 0)]
+
+        #expect(MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
+            snapshots: healthy, previousSnapshots: nil, tickCount: 1))
+        #expect(!MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
+            snapshots: healthy, previousSnapshots: healthy, tickCount: 2))
+        #expect(MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
+            snapshots: healthy, previousSnapshots: healthy, tickCount: MenuBarVisibilityWatcher.watchdogWindowProbeStride))
+        #expect(MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
+            snapshots: zeroHeight, previousSnapshots: zeroHeight, tickCount: 2))
+    }
 }

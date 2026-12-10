@@ -99,4 +99,38 @@ struct MenuBarCountdownRefreshTests {
         controller.prepareForAppShutdown()
         #expect(!controller._test_isMenuBarCountdownRefreshScheduled())
     }
+
+    @Test
+    func `closed pool refresh sleeps up to ceiling when no reset or credit boundary is near`() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let farAccount = UsagePoolForecast.Account(
+            id: "claude:cswap:1",
+            displayName: "Work-1",
+            weekly: RateWindow(usedPercent: 40, windowMinutes: 10080, resetsAt: now.addingTimeInterval(48 * 3600), resetDescription: nil),
+            session: RateWindow(usedPercent: 10, windowMinutes: 300, resetsAt: now.addingTimeInterval(3 * 3600), resetDescription: nil),
+            measuredAt: now)
+        let idleDelay = StatusItemController.closedUsagePoolRefreshDelay(
+            accounts: [farAccount], resetCredits: nil, now: now)
+        #expect(idleDelay == StatusItemController.closedPoolRefreshCeiling)
+
+        let soonAccount = UsagePoolForecast.Account(
+            id: "claude:cswap:1",
+            displayName: "Work-1",
+            weekly: RateWindow(usedPercent: 40, windowMinutes: 10080, resetsAt: now.addingTimeInterval(48 * 3600), resetDescription: nil),
+            session: RateWindow(usedPercent: 100, windowMinutes: 300, resetsAt: now.addingTimeInterval(42), resetDescription: nil),
+            measuredAt: now)
+        let resetDelay = StatusItemController.closedUsagePoolRefreshDelay(
+            accounts: [soonAccount], resetCredits: nil, now: now)
+        #expect(abs(resetDelay - 42.05) < 0.001)
+
+        // Credit hitting its 24h warning threshold in 120s wakes up on time.
+        let expiry = now.addingTimeInterval(86400 + 120)
+        let iso = ISO8601DateFormatter().string(from: expiry)
+        let credits = try JSONDecoder().decode(
+            CodexResetCredits.self,
+            from: Data(#"{"available_count":1,"credits":[{"id":"c1","status":"available","expires_at":"\#(iso)"}]}"#.utf8))
+        let creditDelay = StatusItemController.closedUsagePoolRefreshDelay(
+            accounts: [farAccount], resetCredits: credits, now: now)
+        #expect(abs(creditDelay - 120.05) < 0.01)
+    }
 }

@@ -44,7 +44,8 @@ extension StatusItemController {
         self.screenChangeVisibilityTask = nil
         self.menuBarVisibilityWatchdogTask?.cancel()
         self.menuBarVisibilityWatchdogTask = nil
-        self.lastMenuBarVisibilityWatchdogSignature = nil
+        self.lastMenuBarVisibilityWatchdogSnapshots = nil
+        self.menuBarVisibilityWatchdogTickCount = 0
         self.hasAttemptedWatchdogStatusItemRecovery = false
         self.lastMenuBarStatusItemRecoveryAt = nil
         self.pendingScreenChangePreviousCount = nil
