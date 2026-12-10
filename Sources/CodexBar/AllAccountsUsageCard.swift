@@ -237,17 +237,17 @@ struct AllAccountsDashboardModel: Equatable {
             guard !source.stale else { return CostUsageDailyReport(data: [], summary: nil) }
             let filtered = source.usage.report.data.filter { $0.date >= start && $0.date <= today }
             guard !filtered.isEmpty else { return CostUsageDailyReport(data: [], summary: nil) }
-            // Fast path: when all dates are already unique (Claude/Codex daily reports), avoid
-            // rebuilding and sorting every Entry through EntryAccumulator.
+            // Fast path: when all dates are already unique and already carry explicit totalTokens
+            // (Claude/Codex daily reports), avoid rebuilding and sorting every Entry through EntryAccumulator.
             var seenDates = Set<String>(minimumCapacity: filtered.count)
-            var hasDuplicateDate = false
+            var needsMerge = false
             for entry in filtered {
-                if !seenDates.insert(entry.date).inserted {
-                    hasDuplicateDate = true
+                if !seenDates.insert(entry.date).inserted || entry.totalTokens == nil {
+                    needsMerge = true
                     break
                 }
             }
-            if hasDuplicateDate {
+            if needsMerge {
                 return CostUsageDailyReport.merged([.init(data: filtered, summary: nil)])
             }
             var totalTokens = 0

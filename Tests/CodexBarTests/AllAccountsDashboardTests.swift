@@ -116,6 +116,31 @@ struct AllAccountsDashboardTests {
         #expect(model.models.contains { $0.label == "model-d" })
     }
 
+    @Test func uniqueDayWithoutTotalTokensDerivesTotalFromComponents() throws {
+        let snapshot = CostUsageTokenSnapshot(
+            sessionTokens: nil, sessionCostUSD: nil, last30DaysTokens: nil, last30DaysCostUSD: nil,
+            daily: [.init(
+                date: "2026-11-02",
+                inputTokens: 100,
+                outputTokens: 20,
+                cacheReadTokens: nil,
+                cacheCreationTokens: nil,
+                totalTokens: nil,
+                costUSD: 1.5,
+                modelsUsed: nil,
+                modelBreakdowns: nil)],
+            updatedAt: self.now)
+        let source = SharedCostUsage.Source(
+            user: "imported",
+            usage: .init(provider: .claude, snapshot: snapshot),
+            stale: false)
+        let model = try #require(AllAccountsDashboardModel.make(sources: [source], now: self.now))
+        #expect(model.tokens == 120)
+        #expect(model.todayTokens == 120)
+        #expect(model.sources.first?.tokens == 120)
+        #expect(model.days.last?.values == [120])
+    }
+
     @Test func staleSourceIsVisibleAndExcludedFromTotals() throws {
         let sources = [self.source(user: "work", provider: .claude),
                        self.source(user: "personal", provider: .codex, stale: true)]
