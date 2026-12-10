@@ -62,9 +62,9 @@ enum MenuBarVisibilityWatcher {
     static let guidanceRepeatInterval: TimeInterval = 24 * 60 * 60
     static let startupFreshnessInterval: TimeInterval = 10
     static let startupCheckDelay: TimeInterval = 6
-    static let watchdogInterval: Duration = .seconds(120)
-    static let watchdogTolerance: Duration = .seconds(30)
-    static let watchdogWindowProbeStride = 5
+    static let watchdogInterval: Duration = .seconds(10)
+    static let watchdogTolerance: Duration = .seconds(1)
+    static let watchdogWindowProbeStride = 1
     static let screenChangeCheckDelay: Duration = .milliseconds(750)
     static let menuExtraVerticalBandPadding: CGFloat = 44
     static let settingsURL = URL(string: "x-apple.systempreferences:com.apple.MenuBarSettings")!
@@ -389,12 +389,12 @@ extension StatusItemController {
                 } catch {
                     return
                 }
-                self?.refreshNativeMenuBarVisibilityFromWatchdog()
+                await self?.refreshNativeMenuBarVisibilityFromWatchdog()
             }
         }
     }
 
-    private func refreshNativeMenuBarVisibilityFromWatchdog() {
+    private func refreshNativeMenuBarVisibilityFromWatchdog() async {
         self.menuBarVisibilityWatchdogTickCount &+= 1
         let snapshots = MenuBarVisibilityWatcher.visibilitySnapshots(self.startupVisibilityStatusItems)
         let previousSnapshots = self.lastMenuBarVisibilityWatchdogSnapshots
@@ -402,15 +402,20 @@ extension StatusItemController {
         self.lastMenuBarVisibilityWatchdogSnapshots = snapshots
         let needsUserGuidance = MenuBarVisibilityWatcher.hasAnySystemBlockCandidate(snapshots: snapshots)
 
-        // Skip expensive WindowServer CGWindowListCopyWindowInfo IPC on healthy, unchanged ticks
-        // except on the low-frequency periodic stride check.
         let shouldProbeWindows = MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
             snapshots: snapshots,
             previousSnapshots: previousSnapshots,
             tickCount: self.menuBarVisibilityWatchdogTickCount)
         guard shouldProbeWindows || needsUserGuidance else { return }
 
-        let windowSnapshots = self.statusItemWindowSnapshots()
+        let names = Set(self.startupVisibilityStatusItems.compactMap { item in
+            item.autosaveName.isEmpty ? nil : item.autosaveName
+        })
+        let displayBounds = NSScreen.screens.map(\.frame)
+        let windowSnapshots = await Task.detached(priority: .utility) {
+            MenuBarStatusItemWindowProbe.snapshots(matching: names, displayBounds: displayBounds)
+        }.value
+        guard !Task.isCancelled else { return }
         if !self.hasAttemptedWatchdogStatusItemRecovery,
            self.recoverMissingStatusItemWindowsIfNeeded(
                reason: "watchdog",

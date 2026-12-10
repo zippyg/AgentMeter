@@ -773,7 +773,7 @@ struct MenuBarVisibilityWatcherTests {
     }
 
     @Test
-    func `watchdog skips WindowServer probe on healthy unchanged non-stride ticks`() {
+    func `watchdog preserves 10s WindowServer detection latency when AppKit snapshot stays healthy`() {
         let healthy = [StatusItemVisibilitySnapshot(
             isVisible: true,
             hasButton: true,
@@ -781,21 +781,14 @@ struct MenuBarVisibilityWatcherTests {
             hasScreen: true,
             buttonWidth: 24,
             windowHeight: 24)]
-        let zeroHeight = [StatusItemVisibilitySnapshot(
-            isVisible: true,
-            hasButton: true,
-            hasWindow: true,
-            hasScreen: true,
-            buttonWidth: 24,
-            windowHeight: 0)]
 
+        #expect(MenuBarVisibilityWatcher.watchdogInterval == .seconds(10))
+        #expect(MenuBarVisibilityWatcher.watchdogWindowProbeStride == 1)
         #expect(MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
             snapshots: healthy, previousSnapshots: nil, tickCount: 1))
-        #expect(!MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
+        #expect(MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
             snapshots: healthy, previousSnapshots: healthy, tickCount: 2))
         #expect(MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
-            snapshots: healthy, previousSnapshots: healthy, tickCount: MenuBarVisibilityWatcher.watchdogWindowProbeStride))
-        #expect(MenuBarVisibilityWatcher.shouldProbeWindowServerInWatchdog(
-            snapshots: zeroHeight, previousSnapshots: zeroHeight, tickCount: 2))
+            snapshots: healthy, previousSnapshots: healthy, tickCount: 3))
     }
 }

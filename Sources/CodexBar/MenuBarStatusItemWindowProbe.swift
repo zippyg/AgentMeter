@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-struct MenuBarStatusItemWindowSnapshot: Equatable, CustomStringConvertible {
+struct MenuBarStatusItemWindowSnapshot: Equatable, Sendable, CustomStringConvertible {
     let name: String
     let ownerName: String
     let bounds: CGRect
@@ -35,11 +35,73 @@ struct MenuBarStatusItemWindowSnapshot: Equatable, CustomStringConvertible {
 }
 
 enum MenuBarStatusItemWindowProbe {
+    @MainActor
     static func snapshots(matching names: Set<String>) -> [MenuBarStatusItemWindowSnapshot] {
         self.snapshots(
             matching: names,
-            windowInfo: self.windowInfo(),
             displayBounds: NSScreen.screens.map(\.frame))
+    }
+
+    /// Scans WindowServer's `CFArray` directly via CoreFoundation so non-matching windows avoid
+    /// bridging hundreds of `NSDictionary` entries into Swift dictionaries on every watchdog tick.
+    static func snapshots(
+        matching names: Set<String>,
+        displayBounds: [CGRect])
+        -> [MenuBarStatusItemWindowSnapshot]
+    {
+        guard !names.isEmpty,
+              let windowList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID)
+        else { return [] }
+        let count = CFArrayGetCount(windowList)
+        guard count > 0 else { return [] }
+
+        let nameKey = Unmanaged.passUnretained(kCGWindowName).toOpaque()
+        let boundsKey = Unmanaged.passUnretained(kCGWindowBounds).toOpaque()
+        let ownerKey = Unmanaged.passUnretained(kCGWindowOwnerName).toOpaque()
+        let onscreenKey = Unmanaged.passUnretained(kCGWindowIsOnscreen).toOpaque()
+
+        var results: [MenuBarStatusItemWindowSnapshot] = []
+        results.reserveCapacity(names.count)
+        for index in 0..<count {
+            guard let rawDict = CFArrayGetValueAtIndex(windowList, index) else { continue }
+            let dict = unsafeBitCast(rawDict, to: CFDictionary.self)
+            guard let rawName = CFDictionaryGetValue(dict, nameKey) else { continue }
+            let cfName = unsafeBitCast(rawName, to: CFTypeRef.self)
+            guard CFGetTypeID(cfName) == CFStringGetTypeID(),
+                  let name = cfName as? String,
+                  names.contains(name)
+            else { continue }
+
+            guard let rawBounds = CFDictionaryGetValue(dict, boundsKey) else { continue }
+            let cfBounds = unsafeBitCast(rawBounds, to: CFTypeRef.self)
+            guard CFGetTypeID(cfBounds) == CFDictionaryGetTypeID() else { continue }
+            var bounds = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(unsafeBitCast(cfBounds, to: CFDictionary.self), &bounds) else {
+                continue
+            }
+
+            let ownerName: String = if let rawOwner = CFDictionaryGetValue(dict, ownerKey),
+                                       let owner = unsafeBitCast(rawOwner, to: CFTypeRef.self) as? String
+            {
+                owner
+            } else {
+                "unknown"
+            }
+            let isOnscreen: Bool = if let rawOnscreen = CFDictionaryGetValue(dict, onscreenKey),
+                                      let flag = unsafeBitCast(rawOnscreen, to: CFTypeRef.self) as? NSNumber
+            {
+                flag.boolValue
+            } else {
+                false
+            }
+            results.append(MenuBarStatusItemWindowSnapshot(
+                name: name,
+                ownerName: ownerName,
+                bounds: bounds,
+                isOnscreen: isOnscreen,
+                displayBounds: displayBounds.first { $0.intersects(bounds) }))
+        }
+        return results
     }
 
     static func snapshots(
@@ -52,13 +114,6 @@ enum MenuBarStatusItemWindowProbe {
         return windowInfo.compactMap { record in
             self.snapshot(record: record, matching: names, displayBounds: displayBounds)
         }
-    }
-
-    private static func windowInfo() -> [[String: Any]] {
-        guard let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
-        return windows
     }
 
     private static func snapshot(
