@@ -87,17 +87,21 @@ package enum FastISO8601Timestamp {
         else { return nil }
 
         var idx = start + 19
-        var fraction: Double = 0
+        var microseconds = 0
         if idx < end, bytes[idx] == 0x2E { // '.'
             idx += 1
             let fracStart = idx
-            var scale = 0.1
+            var digitsConsumed = 0
+            var multiplier = 100_000
             while idx < end {
                 let b = bytes[idx]
                 guard b >= 0x30, b <= 0x39 else { break }
-                if scale >= 1e-12 {
-                    fraction += Double(b - 0x30) * scale
-                    scale *= 0.1
+                // Truncate sub-microsecond digits instead of rounding so e.g. `.999999999`
+                // never rounds up into the following second or calendar day.
+                if digitsConsumed < 6 {
+                    microseconds += Int(b - 0x30) * multiplier
+                    multiplier /= 10
+                    digitsConsumed += 1
                 }
                 idx += 1
             }
@@ -139,7 +143,11 @@ package enum FastISO8601Timestamp {
 
         let days = self.daysFromCivil(year: year, month: month, day: day)
         let wholeSeconds = days * 86400 + Int64(hour * 3600 + minute * 60 + second - offsetSeconds)
-        return Double(wholeSeconds) + fraction
+        let base = Double(wholeSeconds)
+        guard microseconds > 0 else { return base }
+        let combined = base + Double(microseconds) / 1_000_000.0
+        let nextSecond = Double(wholeSeconds + 1)
+        return combined >= nextSecond ? nextSecond.nextDown : combined
     }
 
     @inline(__always)

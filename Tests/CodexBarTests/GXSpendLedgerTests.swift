@@ -333,4 +333,46 @@ struct GXSpendLedgerTests {
         #expect(today.completedLanes == 3)
         #expect(today.successfulLanes == 1)
     }
+
+    @Test
+    func `fast timestamp truncates sub-second precision and GX rows keep ISO8601 fallback for 24h midnight`() throws {
+        // 2026-10-24T22:59:59.999999999Z is 23:59:59.999999999 BST (24 October in Europe/London).
+        // Must truncate, never round up to 2026-10-25 00:00:00 BST (epoch 1792882800).
+        let epoch = try #require(FastISO8601Timestamp.parseEpochSeconds("2026-10-24T22:59:59.999999999Z"))
+        #expect(epoch < 1_792_882_800.0)
+        var london = Calendar(identifier: .gregorian)
+        london.timeZone = try #require(TimeZone(identifier: "Europe/London"))
+        var dayCache = LocalDayKeyCache(calendar: london)
+        #expect(dayCache.dayKey(forEpochSeconds: epoch) == "2026-10-24")
+
+        // 2026-12-10T24:00:00Z is accepted by ISO8601DateFormatter (2026-12-11T00:00:00Z);
+        // GX spend and lane readers must fall back instead of skipping it.
+        let dec11 = try #require(ISO8601DateFormatter().date(from: "2026-12-11T12:00:00Z"))
+        let spendRow = #"{"timestamp":"2026-12-10T24:00:00Z","model":"gemini-4-neon","input_tokens":10,"output_tokens":5,"estimated_usd":0.25}"# + "\n"
+        let snapshot = GXSpendLedger.summarize(data: Data(spendRow.utf8), monthlyCapUSD: 400, now: dec11)
+        #expect(snapshot.skippedLines == 0)
+        #expect(snapshot.monthCalls == 1)
+        #expect(snapshot.todayCalls == 1)
+        #expect(abs(snapshot.monthToDateUSD - 0.25) < 1e-9)
+
+        let base: URL = if let tmp = ProcessInfo.processInfo.environment["TMPDIR"], !tmp.isEmpty {
+            URL(fileURLWithPath: tmp, isDirectory: true)
+        } else {
+            FileManager.default.temporaryDirectory
+        }
+        let dir = base.appendingPathComponent("gx-iso24-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let laneURL = dir.appendingPathComponent("gx-rw.jsonl")
+        try Data((#"{"end":"2026-12-10T24:00:00Z","exit":0}"# + "\n").utf8).write(to: laneURL)
+        let analytics = try GXSpendLedger.analytics(
+            ledgerURL: dir.appendingPathComponent("missing-spend.jsonl"),
+            laneURL: laneURL,
+            now: dec11)
+        #expect(analytics.history.skippedLaneLines == 0)
+        let day = try #require(analytics.history.daily.first)
+        #expect(day.completedLanes == 1)
+        #expect(day.successfulLanes == 1)
+    }
 }

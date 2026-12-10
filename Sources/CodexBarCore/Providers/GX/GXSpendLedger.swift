@@ -454,6 +454,7 @@ public enum GXSpendLedger {
                   trimWhitespace: true,
                   allowSpaceSeparator: true,
                   defaultUTCIfNoOffset: true)
+                  ?? Self.parseTimestamp(rawTimestamp)?.timeIntervalSince1970
         else { return nil }
 
         let modelRes = self.parseOptionalString(obj["model"])
@@ -525,7 +526,8 @@ public enum GXSpendLedger {
                   rawEnd,
                   trimWhitespace: true,
                   allowSpaceSeparator: true,
-                  defaultUTCIfNoOffset: true),
+                  defaultUTCIfNoOffset: true)
+                  ?? Self.parseTimestamp(rawEnd)?.timeIntervalSince1970,
               let rawExit = obj["exit"] as? NSNumber,
               let exitCode = self.parseExactInt(rawExit)
         else { return nil }
@@ -800,7 +802,7 @@ public enum GXSpendLedger {
                 end = text.index(after: end)
             }
             let digits = text[text.index(after: dot)..<end]
-            guard !digits.isEmpty, let value = Double("0." + digits) else { return nil }
+            guard !digits.isEmpty, let value = Double("0." + digits.prefix(6)) else { return nil }
             fraction = value
             text.removeSubrange(dot..<end)
         }
