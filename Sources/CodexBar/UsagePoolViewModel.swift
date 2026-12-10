@@ -426,6 +426,34 @@ struct UsagePoolViewModel {
         return "Last read \(age) ago"
     }
 
+    enum QuotaStatus: String {
+        case active = "Active"
+        case overflow = "Overflow"
+        case stale = "Stale"
+        case signIn = "Sign in"
+        case unavailable = "Unavailable"
+    }
+
+    static func geminiQuotaStatus(_ usage: AgyUsage?, now: Date) -> QuotaStatus {
+        switch usage?.state {
+        case .ok: usage?.isStale(at: now) == true ? .stale : .active
+        case .notSignedIn: .signIn
+        case .unparsed, .failed, nil: .unavailable
+        }
+    }
+
+    private static let londonCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/London")!
+        return calendar
+    }()
+
+    static func overviewReset(_ date: Date, short: Bool, now: Date, london: Bool = false) -> String {
+        let calendar = london ? Self.londonCalendar : .current
+        let absolute = Self.dateText(date, now: short ? date : now, calendar: calendar, showsWeekday: london && !short)
+        return "\(absolute) · \(Self.countdown(to: date, now: now))"
+    }
+
     private static let formatterLock = NSLock()
     private static let dateFormatters: [String: DateFormatter] = {
         Dictionary(uniqueKeysWithValues: ["HH:mm", "EEE HH:mm", "d MMM, HH:mm", "yyyy-MM-dd", "d MMM", "EEE d MMM"].map { format in
@@ -436,10 +464,16 @@ struct UsagePoolViewModel {
         })
     }()
 
-    static func dateText(_ date: Date, now: Date, calendar: Calendar = .current) -> String {
+    static func dateText(
+        _ date: Date, now: Date, calendar: Calendar = .current, showsWeekday: Bool = false
+    ) -> String {
         let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now),
                                            to: calendar.startOfDay(for: date)).day ?? 0
-        let format = days == 0 ? "HH:mm" : (1...6).contains(days) ? "EEE HH:mm" : "d MMM, HH:mm"
+        let format = if showsWeekday || (1...6).contains(days) {
+            "EEE HH:mm"
+        } else {
+            days == 0 ? "HH:mm" : "d MMM, HH:mm"
+        }
         // Keep timezone updates and formatting together when concurrent callers share the cache.
         return Self.formatterLock.withLock {
             let formatter = Self.dateFormatters[format]!
