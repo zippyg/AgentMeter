@@ -221,6 +221,8 @@ extension CostUsageScanner {
         var currentAccount = initialAccount ?? Self.claudeSwapSlotAccount(fileURL: fileURL)
         var keyedRows: [ClaudeRowKey: ClaudeUsageRow] = [:]
         var unkeyedRows: [ClaudeUsageRow] = []
+        var dayCache = LocalDayKeyCache()
+        var normalizedModelCache: [String: String] = [:]
 
         let maxLineBytes = 512 * 1024
         // Keep the full line so usage at the tail isn't dropped on large tool outputs.
@@ -254,9 +256,11 @@ extension CostUsageScanner {
                         guard let line = Self.decodeClaudeTranscriptLine(
                             line.bytes, decoder: decoder, filter: providerFilter),
                             let message = line.message, let model = message.model, let usage = message.usage,
-                            let rawTimestamp = line.timestamp, let timestamp = Self.dateFromTimestamp(rawTimestamp),
-                            let dayKey = Self.dayKeyFromTimestamp(rawTimestamp) ?? Self.dayKeyFromParsedISO(rawTimestamp)
+                            let rawTimestamp = line.timestamp,
+                            let epoch = Self.epochFromTimestamp(rawTimestamp)
                         else { return }
+                        let timestamp = Date(timeIntervalSince1970: epoch)
+                        let dayKey = dayCache.dayKey(forEpochSeconds: epoch)
                         let input = max(0, usage.input_tokens ?? 0)
                         let cacheCreate = max(0, usage.cache_creation_input_tokens ?? 0)
                         let cacheCreate1h = min(cacheCreate, max(0, usage.cache_creation?.ephemeral_1h_input_tokens ?? 0))
@@ -286,14 +290,21 @@ extension CostUsageScanner {
                             costNanos: costNanos,
                             costPriced: cost != nil)
 
-                        let normalizedModel = CostUsagePricing.normalizeClaudeModel(model)
+                        let normalizedModel: String
+                        if let cached = normalizedModelCache[model] {
+                            normalizedModel = cached
+                        } else {
+                            let resolved = CostUsagePricing.normalizeClaudeModel(model)
+                            normalizedModelCache[model] = resolved
+                            normalizedModel = resolved
+                        }
                         let row = ClaudeUsageRow(
                             dayKey: dayKey,
                             model: normalizedModel,
                             sessionId: line.session,
                             messageId: message.id,
                             requestId: line.request,
-                            timestampUnixMs: Int64((timestamp.timeIntervalSince1970 * 1000).rounded()),
+                            timestampUnixMs: Int64((epoch * 1000).rounded()),
                             isSidechain: line.isSidechain ?? false,
                             pathRole: pathRole,
                             input: tokens.input,

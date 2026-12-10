@@ -237,7 +237,7 @@ extension CostUsageScanner {
         return (try? JSONSerialization.jsonObject(with: data)) as? String
     }
 
-    private static func byteRange(
+    static func byteRange(
         _ bytes: UnsafeBufferPointer<UInt8>,
         _ range: Range<Int>,
         equals field: [UInt8]) -> Bool
@@ -251,5 +251,126 @@ extension CostUsageScanner {
             fieldIndex += 1
         }
         return true
+    }
+
+    /// Single-pass depth-1 field walker for a JSON object `range` (`{ ... }`).
+    /// The handler receives `(keyRange, keyHasEscapes, valueStartIndex)` and returns the
+    /// updated index if it consumed the value, or `nil` to have the walker skip the value.
+    @_optimize(speed)
+    static func visitJSONByteObjectFields(
+        in bytes: UnsafeBufferPointer<UInt8>,
+        range: Range<Int>,
+        onField: (_ keyRange: Range<Int>, _ keyHasEscapes: Bool, _ valueStart: Int) -> Int?)
+    {
+        let limit = range.upperBound
+        var index = range.lowerBound
+        self.skipJSONByteWhitespace(in: bytes, index: &index, limit: limit)
+        guard index < limit, bytes[index] == 0x7B else { return } // {
+        index += 1
+
+        while index < limit {
+            self.skipJSONByteWhitespace(in: bytes, index: &index, limit: limit)
+            guard index < limit else { return }
+            let ch = bytes[index]
+            if ch == 0x7D { return } // }
+            if ch == 0x2C { // ,
+                index += 1
+                continue
+            }
+            guard ch == 0x22,
+                  let key = self.parseJSONByteStringRange(in: bytes, index: &index, limit: limit)
+            else { return }
+            self.skipJSONByteWhitespace(in: bytes, index: &index, limit: limit)
+            guard index < limit, bytes[index] == 0x3A else { return } // :
+            index += 1
+            self.skipJSONByteWhitespace(in: bytes, index: &index, limit: limit)
+            guard index < limit else { return }
+
+            if let consumedEnd = onField(key.range, key.hasEscapes, index) {
+                index = consumedEnd
+            } else {
+                guard self.skipJSONByteValue(in: bytes, index: &index, limit: limit) else { return }
+            }
+        }
+    }
+
+    @_optimize(speed)
+    static func parseJSONByteStringAt(
+        in bytes: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        limit: Int) -> (value: String?, nextIndex: Int)?
+    {
+        var idx = start
+        guard let parsed = self.parseJSONByteStringRange(in: bytes, index: &idx, limit: limit) else { return nil }
+        guard parsed.range.lowerBound < parsed.range.upperBound else { return (nil, idx) }
+        let str = parsed.hasEscapes
+            ? self.decodeEscapedJSONByteString(from: bytes, in: parsed.range)
+            : String(bytes: bytes[parsed.range], encoding: .utf8)
+        return (str, idx)
+    }
+
+    @_optimize(speed)
+    static func parseJSONByteObjectAt(
+        in bytes: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        limit: Int) -> (range: Range<Int>, nextIndex: Int)?
+    {
+        var idx = start
+        guard let range = self.parseJSONByteObjectRange(in: bytes, index: &idx, limit: limit) else { return nil }
+        return (range, idx)
+    }
+
+    @_optimize(speed)
+    static func parseJSONByteIntAt(
+        in bytes: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        limit: Int) -> (value: Int, nextIndex: Int)?
+    {
+        var idx = start
+        guard let value = self.parseJSONByteInt(in: bytes, index: &idx, limit: limit) else { return nil }
+        return (value, idx)
+    }
+
+    @_optimize(speed)
+    private static func skipJSONByteValue(
+        in bytes: UnsafeBufferPointer<UInt8>,
+        index: inout Int,
+        limit: Int) -> Bool
+    {
+        guard index < limit else { return false }
+        switch bytes[index] {
+        case 0x22: // "
+            return self.parseJSONByteStringRange(in: bytes, index: &index, limit: limit) != nil
+        case 0x7B, 0x5B: // { or [
+            var depth = 0
+            while index < limit {
+                switch bytes[index] {
+                case 0x22:
+                    guard self.parseJSONByteStringRange(in: bytes, index: &index, limit: limit) != nil else {
+                        return false
+                    }
+                case 0x7B, 0x5B:
+                    depth += 1
+                    index += 1
+                case 0x7D, 0x5D:
+                    depth -= 1
+                    index += 1
+                    if depth == 0 { return true }
+                default:
+                    index += 1
+                }
+            }
+            return false
+        default:
+            let start = index
+            while index < limit {
+                let b = bytes[index]
+                if b == 0x2C || b == 0x7D || b == 0x5D || b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    break
+                }
+                index += 1
+            }
+            return index > start
+        }
     }
 }
