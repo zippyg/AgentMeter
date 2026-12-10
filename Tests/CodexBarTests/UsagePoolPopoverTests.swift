@@ -1334,6 +1334,19 @@ struct UsagePoolPopoverTests {
         #expect(state.claudeCardRows.map(\.name) == order)
         #expect(state.claudeSeatSummary == "On personal · work-1 back \(back)")
         #expect(state.overviewNextClaudeSeat == nil)
+
+        // Each state gets one heading, never repeated, with the active login first among the usable.
+        try refresh(activeSlot: 3)
+        let cards = state.claudeCardRows.map { row in
+            ClaudeAccountCard(row: row, tint: .orange, now: state.model.now,
+                              seat: state.claudeSeat(for: row.id), showsSeatRoles: state.showsClaudeSeatRoles)
+        }
+        let sections = UsagePoolPopoverView.loginSections(cards, showsSeatRoles: state.showsClaudeSeatRoles)
+        let groups = sections.compactMap { $0.first?.group }
+        #expect(groups.count == Set(groups).count)
+        #expect(sections.flatMap { $0 }.count == cards.count)
+        #expect(sections.first?.first?.row.name == "work-2")
+        #expect(sections.first?.first?.row.isActiveLogin == true)
     }
 
     @Test func oldFixtureHasNoSeatAdditions() throws {
