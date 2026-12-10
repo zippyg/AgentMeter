@@ -29,25 +29,27 @@ extension StatusItemController {
         } else if isPopoverOpen {
             Self.usagePoolRefreshDelay(accounts: allAccounts, now: now)
         } else {
-            Self.closedUsagePoolRefreshDelay(
-                accounts: allAccounts,
-                resetCredits: self.usagePoolPresentation.model.resetCredits,
-                now: now)
+            Self.closedUsagePoolRefreshDelay(presentation: self.usagePoolPresentation, now: now)
         }
         guard let delay = [legacyDelay, poolDelay].compactMap({ $0 }).min() else { return }
 
-        let tolerance: Duration = if legacyDelay == delay {
-            .milliseconds(100)
-        } else if delay >= 60 {
-            .seconds(min(15, delay * 0.05))
+        // Never wake later than a deadline (or main's 60s cadence): when coalescing a longer wait,
+        // subtract the tolerance from the target sleep so the OS wakes inside [delay - tol, delay].
+        let sleepDelay: TimeInterval
+        let tolerance: Duration
+        if legacyDelay == delay || delay <= 60 {
+            sleepDelay = delay
+            tolerance = .milliseconds(100)
         } else {
-            .milliseconds(100)
+            let tolSeconds = min(15, delay * 0.05)
+            sleepDelay = max(Self.menuBarCountdownRefreshEpsilon, delay - tolSeconds)
+            tolerance = .seconds(tolSeconds)
         }
 
         // Countdown labels and forecast deadlines can change without a new provider sample.
         self.menuBarCountdownRefreshTask = Task { @MainActor [weak self] in
             do {
-                try await Task.sleep(for: .seconds(delay), tolerance: tolerance)
+                try await Task.sleep(for: .seconds(sleepDelay), tolerance: tolerance)
             } catch {
                 return
             }
@@ -65,34 +67,142 @@ extension StatusItemController {
         return min(60, nextReset ?? 60)
     }
 
-    /// When the popover is closed, nothing updates every minute unless a reset, status-line expiry,
-    /// or banked Codex credit alert threshold is due. Sleep until the next event, capped at 15 min.
-    nonisolated static func closedUsagePoolRefreshDelay(
-        accounts: [UsagePoolForecast.Account],
-        resetCredits: CodexResetCredits?,
-        now: Date)
+    /// Computes the closed-popover sleep interval from the full pool presentation, covering every
+    /// account reset, staleness transition, inactive Codex seat credit, Claude banked grant,
+    /// forecast/Agy/switcher deadline, and local/London midnight rollover.
+    @MainActor
+    static func closedUsagePoolRefreshDelay(
+        presentation: UsagePoolPresentation,
+        now: Date,
+        calendar: Calendar = .current)
         -> TimeInterval
     {
-        var earliest = Self.closedPoolRefreshCeiling
-        for account in accounts {
-            for date in [account.session?.resetsAt, account.weekly?.resetsAt, account.claudeStatusLineExpiresAt] {
-                guard let date, date > now else { continue }
-                earliest = min(earliest, date.timeIntervalSince(now) + Self.menuBarCountdownRefreshEpsilon)
-            }
-        }
-        if let credits = resetCredits?.credits {
-            for credit in credits where credit.status == "available" {
-                guard let expiry = credit.expiresAt, expiry > now else { continue }
-                for boundary in [
-                    expiry.addingTimeInterval(-86400),
-                    expiry.addingTimeInterval(-4 * 3600),
-                    expiry.addingTimeInterval(-300),
-                    expiry,
-                ] where boundary > now {
-                    earliest = min(earliest, boundary.timeIntervalSince(now) + Self.menuBarCountdownRefreshEpsilon)
+        let accounts = presentation.accounts + presentation.codexAccounts
+        var additionalCreditExpiries: [Date] = []
+        for model in presentation.codexModels.values {
+            for credit in model.availableResets {
+                if let expiry = credit.expiresAt {
+                    additionalCreditExpiries.append(expiry)
                 }
             }
         }
+        var claudeGrantExpiries: [Date] = []
+        var claudeGrantStarts: [Date] = []
+        for account in presentation.accounts {
+            if let grants = presentation.model.claudeResets(account)?.grants {
+                for grant in grants where grant.resetsLeft > 0 {
+                    if let expiry = grant.expiresAt {
+                        claudeGrantExpiries.append(expiry)
+                    }
+                    if let rawStart = grant.startsAt,
+                       let start = FastISO8601Timestamp.parseDate(rawStart) ?? ISO8601DateFormatter().date(from: rawStart)
+                    {
+                        claudeGrantStarts.append(start)
+                    }
+                }
+            }
+        }
+        var additionalDeadlines: [Date] = []
+        if let nextAction = presentation.model.nextAction?.at {
+            additionalDeadlines.append(nextAction)
+        }
+        for result in presentation.model.results where result.provider == .codex {
+            for redemption in result.redemptions {
+                additionalDeadlines.append(redemption.at)
+            }
+        }
+        if let agy = presentation.agyUsage {
+            if let readAt = agy.readAt {
+                additionalDeadlines.append(readAt.addingTimeInterval(30 * 60))
+            }
+            if let fiveHour = agy.windows?.fiveHour?.resetsAt {
+                additionalDeadlines.append(fiveHour)
+            }
+            if let weekly = agy.windows?.weekly?.resetsAt {
+                additionalDeadlines.append(weekly)
+            }
+        }
+        if let mode = presentation.claudeMode() {
+            if let nextResetAt = mode.nextResetAt {
+                additionalDeadlines.append(Date(timeIntervalSince1970: nextResetAt))
+            }
+            additionalDeadlines.append(Date(timeIntervalSince1970: mode.updatedAt + 900))
+        }
+        return Self.closedUsagePoolRefreshDelay(
+            accounts: accounts,
+            resetCredits: presentation.model.resetCredits,
+            additionalCreditExpiries: additionalCreditExpiries,
+            claudeGrantExpiries: claudeGrantExpiries,
+            claudeGrantStarts: claudeGrantStarts,
+            additionalDeadlines: additionalDeadlines,
+            now: now,
+            calendar: calendar)
+    }
+
+    /// When the popover is closed, wake at the earliest reset, status-line expiry, staleness
+    /// transition, Claude grant / Codex credit alert threshold, or midnight rollover, capped at 15 min.
+    nonisolated static func closedUsagePoolRefreshDelay(
+        accounts: [UsagePoolForecast.Account],
+        resetCredits: CodexResetCredits?,
+        additionalCreditExpiries: [Date] = [],
+        claudeGrantExpiries: [Date] = [],
+        claudeGrantStarts: [Date] = [],
+        additionalDeadlines: [Date] = [],
+        now: Date,
+        calendar: Calendar = .current)
+        -> TimeInterval
+    {
+        var earliest = Self.closedPoolRefreshCeiling
+        func consider(_ date: Date?) {
+            guard let date, date > now else { return }
+            earliest = min(earliest, date.timeIntervalSince(now) + Self.menuBarCountdownRefreshEpsilon)
+        }
+        func considerExpiryBoundaries(_ expiry: Date) {
+            guard expiry > now else { return }
+            consider(expiry.addingTimeInterval(-86400))
+            consider(expiry.addingTimeInterval(-4 * 3600))
+            consider(expiry.addingTimeInterval(-300))
+            consider(expiry)
+        }
+
+        for account in accounts {
+            consider(account.session?.resetsAt)
+            consider(account.weekly?.resetsAt)
+            consider(account.claudeStatusLineExpiresAt)
+            if let measuredAt = account.measuredAt {
+                consider(measuredAt.addingTimeInterval(UsagePoolFleet.staleAfter))
+            }
+            consider(UsagePoolViewModel.paceStartDate(account, now: now))
+        }
+        if let credits = resetCredits?.credits {
+            for credit in credits where credit.status == "available" {
+                if let expiry = credit.expiresAt {
+                    considerExpiryBoundaries(expiry)
+                }
+            }
+        }
+        for expiry in additionalCreditExpiries {
+            considerExpiryBoundaries(expiry)
+        }
+        for expiry in claudeGrantExpiries {
+            considerExpiryBoundaries(expiry)
+        }
+        for start in claudeGrantStarts {
+            consider(start)
+        }
+        for deadline in additionalDeadlines {
+            consider(deadline)
+        }
+
+        // Catch local midnight (Codex overflow expiry and tooltip Today/Tomorrow rollover)
+        // and London midnight (PoolAlertPlanner daily counter reset and expiry wording).
+        consider(calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)))
+        var london = Calendar(identifier: .gregorian)
+        if let londonTZ = TimeZone(identifier: "Europe/London") {
+            london.timeZone = londonTZ
+            consider(london.date(byAdding: .day, value: 1, to: london.startOfDay(for: now)))
+        }
+
         return max(Self.menuBarCountdownRefreshEpsilon, earliest)
     }
 

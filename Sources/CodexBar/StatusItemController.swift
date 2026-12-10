@@ -534,6 +534,27 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
             selector: #selector(self.handleScreenParametersDidChange(_:)),
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(self.handleSystemTimeOrWakeDidChange(_:)),
+            name: .NSSystemClockDidChange,
+            object: nil)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(self.handleSystemTimeOrWakeDidChange(_:)),
+            name: .NSSystemTimeZoneDidChange,
+            object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(self.handleSystemTimeOrWakeDidChange(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil)
+    }
+
+    @objc private func handleSystemTimeOrWakeDidChange(_ notification: Notification) {
+        guard !self.hasPreparedForAppShutdown else { return }
+        self.refreshUsagePoolPresentation()
+        self.updateIcons()
     }
 
     convenience init(
@@ -1103,6 +1124,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
         self.menuBarVisibilityWatchdogTask?.cancel()
         self.pendingScreenChangePreviousCount = nil
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 }
 

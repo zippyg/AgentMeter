@@ -17,6 +17,8 @@ extension StatusItemController {
         }
 
         self.cancelShutdownTasks()
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         self.clearShutdownMenuState()
         self.removeShutdownStatusItems()
         self.creditsPurchaseWindow?.close()
