@@ -231,7 +231,6 @@ struct UsagePoolPopoverView: View {
             if let count = self.state.liveAgentCount {
                 HStack(spacing: 6) {
                     Text("\(count.total.formatted()) agents")
-                    if count.partial { Text("observed").foregroundStyle(self.secondaryText) }
                 }
                 HStack(alignment: .top, spacing: 12) {
                     self.liveAgentTotal("Claude", count: count.claude, color: self.claudeColor)
@@ -293,7 +292,7 @@ struct UsagePoolPopoverView: View {
         return UsagePoolPaceGauge(
             title: "Overall pace", status: self.model.overallPaceTitle, state: self.model.overallPaceState,
             markers: markers, rows: rows,
-            detail: self.model.overallPaceDetail,
+            detail: nil,
             legendTrailing: AnyView(self.liveAgentSummary), legendTrailingAccessibility: self.liveAgentAccessibility)
     }
 
