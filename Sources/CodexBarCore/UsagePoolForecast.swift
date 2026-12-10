@@ -573,9 +573,7 @@ public enum UsagePoolForecast {
                 nodesRemaining -= 1
                 let stateScore = state.score(kappa: self.kappa)
                 if state.loss > best.loss + epsilon { return }
-                // Because loss and score never decrease, a state that is already >= best on both
-                // cannot reach any leaf strictly better than best.
-                if state.loss >= best.loss - epsilon, stateScore >= bestScore - epsilon {
+                if abs(state.loss - best.loss) <= epsilon, stateScore > bestScore + epsilon {
                     return
                 }
                 let key = Key(
