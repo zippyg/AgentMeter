@@ -200,6 +200,17 @@ struct UsagePoolFleet: Equatable {
         return now.timeIntervalSince(measured) > Self.staleAfter || Self.weeklyResetPassed(account, now: now)
     }
 
+    /// A refresh refused with 429 does not make the last good reading wrong. Pace may still be drawn
+    /// from it while it is under an hour old: 16 Dec, Personal's pace line vanished 11 minutes after a
+    /// good reading because the next refresh was rate-limited. Headroom and runway stay strict.
+    static func paceUsable(_ account: UsagePoolForecast.Account, now: Date) -> Bool {
+        if !Self.isStale(account, now: now) { return true }
+        let rateLimitedOnly = (account.claudeReadFailure == nil || account.claudeReadFailure == .rateLimited)
+            && (account.isRateLimited || account.claudeReadFailure == .rateLimited)
+        guard rateLimitedOnly, let measured = account.measuredAt else { return false }
+        return now.timeIntervalSince(measured) <= Self.staleAfter && !Self.weeklyResetPassed(account, now: now)
+    }
+
     static func weeklyResetPassed(_ account: UsagePoolForecast.Account, now: Date) -> Bool {
         account.weekly?.resetsAt.map { $0 <= now } == true
     }
@@ -210,10 +221,13 @@ struct UsagePoolFleet: Equatable {
 
     static func row(_ account: UsagePoolForecast.Account, name: String, now: Date) -> UsagePoolAccountRow {
         let stale = Self.isStale(account, now: now)
+        let paceStale = !Self.paceUsable(account, now: now)
         let inUse = UsagePoolViewModel.isInUse(account)
         let status: UsagePoolAccountRow.Status = stale ? .stale : inUse ? .active : .idle
         let measuredAt = account.measuredAt
-        let weekly = account.weekly.map { Self.window("Week", $0, stale: stale, measuredAt: measuredAt, now: now) }
+        let weekly = account.weekly.map {
+            Self.window("Week", $0, stale: stale, paceStale: paceStale, measuredAt: measuredAt, now: now)
+        }
         return UsagePoolAccountRow(
             id: account.id,
             name: name,
@@ -222,10 +236,12 @@ struct UsagePoolFleet: Equatable {
             measuredAt: measuredAt,
             isActiveLogin: inUse,
             isCurrentWork: Self.isCurrentWork(account),
-            session: account.session.map { Self.window("5h", $0, stale: stale, measuredAt: measuredAt, now: now) },
+            session: account.session.map {
+                Self.window("5h", $0, stale: stale, paceStale: paceStale, measuredAt: measuredAt, now: now)
+            },
             weekly: weekly,
             scoped: account.scoped.filter(\.usageKnown).map {
-                Self.window($0.title, $0.window, stale: stale, measuredAt: measuredAt, now: now)
+                Self.window($0.title, $0.window, stale: stale, paceStale: paceStale, measuredAt: measuredAt, now: now)
             },
             headroom: stale ? nil : weekly.map { max(0, 100 - $0.usedPercent) },
             runway: stale ? nil : account.weekly.flatMap { Self.runway($0, now: now) },
@@ -250,6 +266,7 @@ struct UsagePoolFleet: Equatable {
         _ title: String,
         _ window: RateWindow,
         stale: Bool,
+        paceStale: Bool? = nil,
         measuredAt: Date?,
         now: Date) -> UsagePoolAccountRow.Window
     {
@@ -260,7 +277,7 @@ struct UsagePoolFleet: Equatable {
         } else {
             false
         }
-        let steady = stale || passed ? nil : UsagePoolViewModel.steadyPercent(window, now: now)
+        let steady = (paceStale ?? stale) || passed ? nil : UsagePoolViewModel.steadyPercent(window, now: now)
         return .init(
             title: title,
             usedPercent: window.usedPercent,

@@ -148,6 +148,28 @@ struct UsagePoolFleetTests {
 
     /// Review item 1: after a reset with no new reading, usage is unknown. The row is stale: no room,
     /// no runway, never most room, until a reading after the reset arrives.
+    /// 16 Dec: Personal's pace line vanished 11 minutes after a good reading because the next refresh
+    /// got a 429. A rate-limited refresh keeps pace from a reading under an hour old; headroom stays strict.
+    @Test func rateLimitedRefreshKeepsPaceFromARecentReading() {
+        let weekly = RateWindow(usedPercent: 18, windowMinutes: 10080, resetsAt: Self.hours(24 * 6),
+                                resetDescription: nil)
+        let recent = Self.account("recent", weekly: weekly, readAgo: 0.2, refused: true, rateLimited: true)
+        let row = UsagePoolFleet.row(recent, name: "Personal", now: Self.now)
+        #expect(UsagePoolFleet.isStale(recent, now: Self.now))
+        #expect(row.weekly?.steadyPercent != nil)
+        #expect(row.weekly?.pacePoints != nil)
+        #expect(row.headroom == nil)
+
+        let old = Self.account("old", weekly: weekly, readAgo: 1.5, refused: true, rateLimited: true)
+        #expect(UsagePoolFleet.row(old, name: "Old", now: Self.now).weekly?.steadyPercent == nil)
+
+        let refusedOnly = Self.account("refused", weekly: weekly, readAgo: 0.2, refused: true)
+        #expect(UsagePoolFleet.row(refusedOnly, name: "Refused", now: Self.now).weekly?.steadyPercent == nil)
+
+        let fresh = Self.account("fresh", weekly: weekly, readAgo: 0.2)
+        #expect(UsagePoolFleet.row(fresh, name: "Fresh", now: Self.now).weekly?.steadyPercent != nil)
+    }
+
     @Test func passedResetKeepsTheRecordedPercentageWithoutContributingHeadroom() {
         let passedWeekly = RateWindow(
             usedPercent: 95,
