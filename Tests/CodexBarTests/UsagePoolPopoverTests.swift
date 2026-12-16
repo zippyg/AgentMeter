@@ -53,17 +53,34 @@ struct UsagePoolPopoverTests {
         lost.claudeReadFailure = .noSeat
         let state = UsagePoolPresentation(claudeMode: { nil })
         state.update(accounts: [expired, lost], codex: nil, sources: [], now: now)
-        let seat = try JSONDecoder().decode(UsagePoolPresentation.ClaudeMode.WorkSeat.self,
-                                            from: Data(#"{"account":2,"role":"unreadable"}"#.utf8))
+        func seat(_ role: String) throws -> UsagePoolPresentation.ClaudeMode.WorkSeat {
+            try JSONDecoder().decode(UsagePoolPresentation.ClaudeMode.WorkSeat.self,
+                                     from: Data(#"{"account":2,"role":"\#(role)"}"#.utf8))
+        }
         let rows = Dictionary(uniqueKeysWithValues: state.claudeCardRows.map { ($0.name, $0) })
         let expiredRow = try #require(rows["work-1"])
         let lostRow = try #require(rows["work-3"])
-        let pill = { (row: UsagePoolAccountRow) in
-            ClaudeAccountCard(row: row, tint: .orange, now: now, seat: seat, showsSeatRoles: true).pillText
+        func card(_ row: UsagePoolAccountRow, _ role: String?) throws -> ClaudeAccountCard {
+            ClaudeAccountCard(row: row, tint: .orange, now: now, seat: try role.map(seat), showsSeatRoles: true)
         }
-        #expect(pill(expiredRow) == "Sign-in needed")
-        #expect(pill(lostRow) == "No seat")
-        #expect(ClaudeAccountCard(row: expiredRow, tint: .orange, now: now).pillText == "Sign-in needed")
+        // Expired login on a seat the feed cannot read: say what to do, grey dot, matching label.
+        let unreadable = try card(expiredRow, "unreadable")
+        #expect(unreadable.pillText == "Sign-in needed")
+        #expect(unreadable.showsNoSeatDot == false)
+        #expect(unreadable.dotHelp == "Sign-in needed")
+        // Same with no seat record at all.
+        #expect(try card(expiredRow, nil).pillText == "Sign-in needed")
+        // A seat the feed says is lost stays "No seat", even with an expired login.
+        let lostSeat = try card(expiredRow, "lost")
+        #expect(lostSeat.pillText == "No seat")
+        #expect(lostSeat.showsNoSeatDot)
+        #expect(lostSeat.dotHelp == "No seat")
+        // An active seat keeps its role pill.
+        #expect(try card(expiredRow, "active").pillText == "Active")
+        // A genuinely seatless account on an unreadable seat still reads "No seat".
+        let seatless = try card(lostRow, "unreadable")
+        #expect(seatless.pillText == "No seat")
+        #expect(seatless.showsNoSeatDot)
     }
 
     private func checkClaudeCardRendering(manual: Bool) {
