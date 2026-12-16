@@ -166,6 +166,16 @@ struct UsagePoolFleetTests {
         let refusedOnly = Self.account("refused", weekly: weekly, readAgo: 0.2, refused: true)
         #expect(UsagePoolFleet.row(refusedOnly, name: "Refused", now: Self.now).weekly?.steadyPercent == nil)
 
+        // A scoped window read two hours ago keeps no pace even when the weekly reading is recent.
+        var mixed = UsagePoolForecast.Account(
+            id: "mixed", displayName: "mixed", weekly: weekly,
+            scoped: [NamedRateWindow(id: "fable", title: "Fable", window: weekly)],
+            measuredAt: Self.hours(-0.2), refusedSince: Self.hours(-1), isRateLimited: true)
+        mixed.claudeScopedMeasuredAt = Self.hours(-2)
+        let mixedRow = UsagePoolFleet.row(mixed, name: "Mixed", now: Self.now)
+        #expect(mixedRow.weekly?.steadyPercent != nil)
+        #expect(mixedRow.scoped.first?.steadyPercent == nil)
+
         let fresh = Self.account("fresh", weekly: weekly, readAgo: 0.2)
         #expect(UsagePoolFleet.row(fresh, name: "Fresh", now: Self.now).weekly?.steadyPercent != nil)
     }
