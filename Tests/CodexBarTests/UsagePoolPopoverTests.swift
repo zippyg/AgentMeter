@@ -39,6 +39,50 @@ struct UsagePoolPopoverTests {
         self.checkClaudeCardRendering(manual: true)
     }
 
+    /// 16 Dec: work-1's login expired, the switcher's seat feed marked its seat unreadable, and the card
+    /// said "No seat" although the seat was still assigned. An expired login must read "Sign-in needed".
+    @Test func expiredLoginOnASeatSaysSignInNeededNotNoSeat() throws {
+        let now = Self.now
+        let week = RateWindow(usedPercent: 99, windowMinutes: 10080, resetsAt: now.addingTimeInterval(86400),
+                              resetDescription: nil)
+        var expired = UsagePoolForecast.Account(id: "expired", displayName: "work-1", weekly: week,
+                                                measuredAt: now.addingTimeInterval(-2 * 3600))
+        expired.claudeReadFailure = .signInNeeded
+        var lost = UsagePoolForecast.Account(id: "lost", displayName: "work-3", weekly: week,
+                                             measuredAt: now.addingTimeInterval(-14 * 3600))
+        lost.claudeReadFailure = .noSeat
+        let state = UsagePoolPresentation(claudeMode: { nil })
+        state.update(accounts: [expired, lost], codex: nil, sources: [], now: now)
+        func seat(_ role: String) throws -> UsagePoolPresentation.ClaudeMode.WorkSeat {
+            try JSONDecoder().decode(UsagePoolPresentation.ClaudeMode.WorkSeat.self,
+                                     from: Data(#"{"account":2,"role":"\#(role)"}"#.utf8))
+        }
+        let rows = Dictionary(uniqueKeysWithValues: state.claudeCardRows.map { ($0.name, $0) })
+        let expiredRow = try #require(rows["work-1"])
+        let lostRow = try #require(rows["work-3"])
+        func card(_ row: UsagePoolAccountRow, _ role: String?) throws -> ClaudeAccountCard {
+            ClaudeAccountCard(row: row, tint: .orange, now: now, seat: try role.map(seat), showsSeatRoles: true)
+        }
+        // Expired login on a seat the feed cannot read: say what to do, grey dot, matching label.
+        let unreadable = try card(expiredRow, "unreadable")
+        #expect(unreadable.pillText == "Sign-in needed")
+        #expect(unreadable.showsNoSeatDot == false)
+        #expect(unreadable.dotHelp == "Sign-in needed")
+        // Same with no seat record at all.
+        #expect(try card(expiredRow, nil).pillText == "Sign-in needed")
+        // A seat the feed says is lost stays "No seat", even with an expired login.
+        let lostSeat = try card(expiredRow, "lost")
+        #expect(lostSeat.pillText == "No seat")
+        #expect(lostSeat.showsNoSeatDot)
+        #expect(lostSeat.dotHelp == "No seat")
+        // An active seat keeps its role pill.
+        #expect(try card(expiredRow, "active").pillText == "Active")
+        // A genuinely seatless account on an unreadable seat still reads "No seat".
+        let seatless = try card(lostRow, "unreadable")
+        #expect(seatless.pillText == "No seat")
+        #expect(seatless.showsNoSeatDot)
+    }
+
     private func checkClaudeCardRendering(manual: Bool) {
         let now = Self.now
         let old = now.addingTimeInterval(-3 * 3600)
@@ -67,7 +111,7 @@ struct UsagePoolPopoverTests {
         let resetTime = UsagePoolViewModel.dateText(reset, now: now)
         #expect(text.contains("Was 72% week, resets \(resetTime) · read 3h ago"))
         #expect(text.contains("live · \(timestamp) · 28 left"))
-        #expect(text.contains("Sign in"))
+        #expect(text.contains("Sign-in needed"))
         #expect(text.contains("No seat"))
         #expect(footer.contains("Updated \(timestamp)"))
         #expect(text.contains("Updated just now") == manual)

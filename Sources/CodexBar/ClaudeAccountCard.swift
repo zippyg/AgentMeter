@@ -71,11 +71,32 @@ struct ClaudeAccountCard: View {
         .accessibilityElement(children: .contain)
     }
 
+    /// The switcher's seat feed calls any unreadable seat "No seat", but an expired login is not a lost
+    /// seat: the account's own reading says which it is, and "Sign-in needed" tells Zain what to do.
+    /// Only when the seat feed has no clearer answer: an unreadable seat or no seat record. A lost seat
+    /// stays "No seat", and an active, next or spent seat keeps its role.
+    var showsSignInNeeded: Bool {
+        guard self.row.readingStatus == .signInNeeded else { return false }
+        guard let seat = self.seat else { return true }
+        return seat.role == .unreadable
+    }
+
+    /// The red dot means a seat is gone; an expired login gets the grey dot and its own words.
+    var showsNoSeatDot: Bool {
+        !self.showsSignInNeeded
+            && (self.seat?.unavailable == true || (self.showsSeatRoles && self.row.readingStatus == .noSeat))
+    }
+
+    var dotHelp: String {
+        self.showsSignInNeeded ? "Sign-in needed" : self.showsNoSeatDot ? "No seat" : self.freshness.help
+    }
+
     var pillText: String? {
+        if self.showsSignInNeeded { return "Sign-in needed" }
         if let seat = self.seat { return seat.tag(now: self.now) }
         switch self.row.readingStatus {
         case .noSeat: return "No seat"
-        case .signInNeeded: return "Sign in"
+        case .signInNeeded: return "Sign-in needed"
         case .disabled: return "Disabled"
         case .live, .stale, .rateLimited, .unreadable: break
         }
@@ -85,15 +106,16 @@ struct ClaudeAccountCard: View {
 
     private func header(trailing: String, tone: Tone) -> some View {
         let freshness = self.freshness
-        let noSeat = self.seat?.unavailable == true || (self.showsSeatRoles && self.row.readingStatus == .noSeat)
+        let noSeat = self.showsNoSeatDot
+        let dotHelp = self.dotHelp
         let active = self.row.isActiveLogin && self.group != .unreadable
         let dotTone: Tone = self.group == .unreadable ? .grey : self.group == .usedUp ? .amber : freshness.tone
         return HStack(spacing: 6) {
             Circle()
                 .fill(noSeat ? Color.red.opacity(0.75) : self.color(dotTone))
                 .frame(width: 7, height: 7)
-                .help(self.seat?.unavailable == true ? "No seat" : freshness.help)
-                .accessibilityLabel(self.seat?.unavailable == true ? "No seat" : freshness.help)
+                .help(dotHelp)
+                .accessibilityLabel(dotHelp)
             Text(self.row.name)
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
