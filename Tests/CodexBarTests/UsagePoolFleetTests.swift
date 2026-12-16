@@ -159,6 +159,21 @@ struct UsagePoolFleetTests {
         #expect(row.weekly?.steadyPercent != nil)
         #expect(row.weekly?.pacePoints != nil)
         #expect(row.headroom == nil)
+        #expect(row.weekly?.isStale == true)
+        #expect(row.status == .stale)
+
+        // Any other read failure loses pace even with a recent reading.
+        for failure in [ClaudeSwapUsage.ReadFailure.noSeat, .signInNeeded, .disabled] {
+            var failed = recent
+            failed.claudeReadFailure = failure
+            #expect(UsagePoolFleet.row(failed, name: "Failed", now: Self.now).weekly?.steadyPercent == nil)
+        }
+
+        // A weekly reset that has passed since the reading loses pace too.
+        let passed = RateWindow(usedPercent: 18, windowMinutes: 10080, resetsAt: Self.hours(-0.1),
+                                resetDescription: nil)
+        let afterReset = Self.account("after-reset", weekly: passed, readAgo: 0.2, refused: true, rateLimited: true)
+        #expect(UsagePoolFleet.row(afterReset, name: "Reset", now: Self.now).weekly?.steadyPercent == nil)
 
         let old = Self.account("old", weekly: weekly, readAgo: 1.5, refused: true, rateLimited: true)
         #expect(UsagePoolFleet.row(old, name: "Old", now: Self.now).weekly?.steadyPercent == nil)
