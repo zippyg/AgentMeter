@@ -39,6 +39,33 @@ struct UsagePoolPopoverTests {
         self.checkClaudeCardRendering(manual: true)
     }
 
+    /// 16 Dec: work-1's login expired, the switcher's seat feed marked its seat unreadable, and the card
+    /// said "No seat" although the seat was still assigned. An expired login must read "Sign-in needed".
+    @Test func expiredLoginOnASeatSaysSignInNeededNotNoSeat() throws {
+        let now = Self.now
+        let week = RateWindow(usedPercent: 99, windowMinutes: 10080, resetsAt: now.addingTimeInterval(86400),
+                              resetDescription: nil)
+        var expired = UsagePoolForecast.Account(id: "expired", displayName: "work-1", weekly: week,
+                                                measuredAt: now.addingTimeInterval(-2 * 3600))
+        expired.claudeReadFailure = .signInNeeded
+        var lost = UsagePoolForecast.Account(id: "lost", displayName: "work-3", weekly: week,
+                                             measuredAt: now.addingTimeInterval(-14 * 3600))
+        lost.claudeReadFailure = .noSeat
+        let state = UsagePoolPresentation(claudeMode: { nil })
+        state.update(accounts: [expired, lost], codex: nil, sources: [], now: now)
+        let seat = try JSONDecoder().decode(UsagePoolPresentation.ClaudeMode.WorkSeat.self,
+                                            from: Data(#"{"account":2,"role":"unreadable"}"#.utf8))
+        let rows = Dictionary(uniqueKeysWithValues: state.claudeCardRows.map { ($0.name, $0) })
+        let expiredRow = try #require(rows["work-1"])
+        let lostRow = try #require(rows["work-3"])
+        let pill = { (row: UsagePoolAccountRow) in
+            ClaudeAccountCard(row: row, tint: .orange, now: now, seat: seat, showsSeatRoles: true).pillText
+        }
+        #expect(pill(expiredRow) == "Sign-in needed")
+        #expect(pill(lostRow) == "No seat")
+        #expect(ClaudeAccountCard(row: expiredRow, tint: .orange, now: now).pillText == "Sign-in needed")
+    }
+
     private func checkClaudeCardRendering(manual: Bool) {
         let now = Self.now
         let old = now.addingTimeInterval(-3 * 3600)
@@ -67,7 +94,7 @@ struct UsagePoolPopoverTests {
         let resetTime = UsagePoolViewModel.dateText(reset, now: now)
         #expect(text.contains("Was 72% week, resets \(resetTime) · read 3h ago"))
         #expect(text.contains("live · \(timestamp) · 28 left"))
-        #expect(text.contains("Sign in"))
+        #expect(text.contains("Sign-in needed"))
         #expect(text.contains("No seat"))
         #expect(footer.contains("Updated \(timestamp)"))
         #expect(text.contains("Updated just now") == manual)
