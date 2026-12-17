@@ -136,7 +136,7 @@ struct UsagePoolPopoverView: View {
         self.overviewCard(.claude)
         self.overviewCard(.codex)
         if self.state.geminiEnabled || self.state.agyUsage != nil {
-            self.geminiQuotaCard(self.state.agyUsage)
+            self.geminiQuotaCard(self.state.agyUsage, colab: self.state.colabUsage)
         }
     }
 
@@ -477,7 +477,7 @@ struct UsagePoolPopoverView: View {
         UsagePoolViewModel.overviewReset(date, short: short, now: self.model.now, london: london)
     }
 
-    func geminiQuotaCard(_ usage: AgyUsage?) -> some View {
+    func geminiQuotaCard(_ usage: AgyUsage?, colab: ColabUsage? = nil) -> some View {
         let status = UsagePoolViewModel.geminiQuotaStatus(usage, now: self.model.now)
         let accent = UsageMenuCardView.Model.progressColor(for: .gx)
         let tint = status == .stale ? accent.opacity(0.55) : accent
@@ -492,6 +492,12 @@ struct UsagePoolPopoverView: View {
                 self.overviewWindow("Weekly", duration: "7 day", window: .init(
                     usedPercent: weekly.used * 100, windowMinutes: 10080, resetsAt: weekly.resetsAt, resetDescription: nil),
                     tint: tint, geminiStatus: status)
+            }
+            if let colab, let reading = colab.reading {
+                let age = reading.ageLabel(now: self.model.now)
+                let freshness = age.map { " · \($0)" } ?? (colab.status == .current ? "" : " (cached)")
+                Text("Colab · \(ColabReading.units(reading.balance)) units left\(freshness)")
+                    .font(.system(size: 12)).foregroundStyle(self.secondaryText)
             }
         }
         .foregroundStyle(status == .stale ? .secondary : .primary)
@@ -584,6 +590,93 @@ struct UsagePoolPopoverView: View {
                 Text("No Google credit data.").foregroundStyle(self.secondaryText)
             }
         }.poolCard()
+        if let colab = self.state.colabUsage {
+            self.loginSectionTitle("Colab (compute units)")
+            self.colabCard(colab, tint: tint)
+        }
+    }
+
+    private func colabCard(_ colab: ColabUsage, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("Compute units").fontWeight(.medium)
+                Spacer()
+                if let reading = colab.reading {
+                    let age = reading.ageLabel(now: self.model.now)
+                    let activity = reading.assignments > 0 ? "\(reading.assignments) running" : "Idle"
+                    HStack(spacing: 5) {
+                        if reading.assignments > 0 {
+                            Circle().fill(age == nil ? Color.green : Color.secondary)
+                                .frame(width: 7, height: 7).accessibilityHidden(true)
+                        }
+                        Text(age.map { "\(activity) · \($0)" } ?? activity)
+                            .foregroundStyle(reading.assignments > 0 && age == nil
+                                ? AnyShapeStyle(.primary) : AnyShapeStyle(self.secondaryText))
+                    }.font(.system(size: 12))
+                }
+            }.frame(minHeight: 19)
+            if let reading = colab.reading {
+                Text("\(ColabReading.units(reading.balance)) units left")
+                    .font(.system(size: 18, weight: .semibold)).monospacedDigit()
+                if reading.assignments > 0 {
+                    let rate = "\(ColabReading.units(reading.rate)) units/h"
+                    let hours = reading.balance / reading.rate
+                    let hoursFormat = FloatingPointFormatStyle<Double>.number
+                        .precision(.fractionLength(hours < 1 ? 1 : 0))
+                    let runway = hours.isFinite ? " · about \(hours.formatted(hoursFormat)) h left at this rate" : ""
+                    Text(rate + runway).font(.system(size: 12)).foregroundStyle(self.secondaryText)
+                }
+                if let summary = colab.session?.summary(for: reading, now: self.model.now) {
+                    Text(summary).font(.system(size: 12)).foregroundStyle(self.secondaryText)
+                }
+            }
+            if let message = colab.status.message {
+                Text(message).font(.system(size: 11)).foregroundStyle(self.secondaryText)
+            }
+            Divider()
+            self.colabUsageChart(colab, tint: tint)
+        }.poolCard()
+    }
+
+    private func colabUsageChart(_ colab: ColabUsage, tint: Color) -> some View {
+        let days = colab.days
+        let now = self.model.now
+        let calendar = Calendar.current
+        let today = AllAccountsDashboardModel.dayKey(from: now)
+        let domain = (-29...0).compactMap { offset in
+            calendar.date(byAdding: .day, value: offset, to: now).map(AllAccountsDashboardModel.dayKey(from:))
+        }
+        let total = ColabReading.units(days.reduce(0) { $0 + $1.units })
+        let historyLabel = if !days.isEmpty {
+            "30 days: \(total) units"
+        } else if colab.reading != nil {
+            "No readings in the last 30 days"
+        } else {
+            "No local history"
+        }
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Units used").font(.subheadline).fontWeight(.medium)
+                Spacer()
+                Text(historyLabel)
+                    .font(.subheadline).foregroundStyle(self.secondaryText)
+            }
+            if !days.isEmpty {
+                self.dailyUsageBars(
+                    days.map { ($0.id, $0.units) }, domain: domain, highlight: today,
+                    tint: tint, valueLabel: "Compute units")
+                    .accessibilityLabel("Daily Colab compute units used, last 30 days")
+                HStack {
+                    Text(domain.first.map(UsagePoolViewModel.axisDateText) ?? "")
+                    Spacer()
+                    if let reading = days.last(where: { $0.id == today }) {
+                        Text("Today \(ColabReading.units(reading.units)) units")
+                    } else {
+                        Text(UsagePoolViewModel.axisDateText(today))
+                    }
+                }.font(.system(size: 11)).foregroundStyle(self.secondaryText)
+            }
+        }
     }
 
     private func geminiAPIMeter(_ title: String, percent: Double, tint: Color, amount: String) -> some View {
@@ -781,14 +874,9 @@ struct UsagePoolPopoverView: View {
                     .font(.caption).foregroundStyle(self.secondaryText)
             }
             if let cost, cost.cost > 0 {
-                Chart(daily, id: \.id) { day in
-                    BarMark(x: .value("Day", day.id), y: .value("Cost", day.cost), width: .ratio(0.7))
-                        .foregroundStyle(tint.opacity(day.id == daily.last?.id ? 1 : 0.55))
-                        .cornerRadius(1.5)
-                }
-                .chartXAxis(.hidden).chartYAxis(.hidden).chartLegend(.hidden)
-                .chartXScale(domain: cost.chartDomain)
-                .frame(height: 34)
+                self.dailyUsageBars(
+                    daily.map { ($0.id, $0.cost) }, domain: cost.chartDomain, highlight: daily.last?.id,
+                    tint: tint, valueLabel: "Cost")
                 .accessibilityLabel("Daily \(provider == .gx ? "Gemini API" : "API-equivalent") cost, last 30 days")
                 HStack {
                     Text(cost.days.first.map { UsagePoolViewModel.axisDateText($0.id) } ?? "")
@@ -798,6 +886,19 @@ struct UsagePoolPopoverView: View {
                 .font(.system(size: 11)).foregroundStyle(self.secondaryText)
             }
         }
+    }
+
+    private func dailyUsageBars(
+        _ days: [(id: String, value: Double)], domain: [String], highlight: String?, tint: Color, valueLabel: String
+    ) -> some View {
+        Chart(days, id: \.id) { day in
+            BarMark(x: .value("Day", day.id), y: .value(valueLabel, day.value), width: .ratio(0.7))
+                .foregroundStyle(tint.opacity(day.id == highlight ? 1 : 0.55))
+                .cornerRadius(1.5)
+        }
+        .chartXAxis(.hidden).chartYAxis(.hidden).chartLegend(.hidden)
+        .chartXScale(domain: domain)
+        .frame(height: 34)
     }
 
     @ViewBuilder private func runwayLine(_ result: UsagePoolForecast.Result) -> some View {

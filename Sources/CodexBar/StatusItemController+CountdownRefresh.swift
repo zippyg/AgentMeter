@@ -15,7 +15,11 @@ extension StatusItemController {
         let claude = self.usagePoolPresentation.accounts
         let hasPool = !claude.isEmpty || !self.usagePoolPresentation.model.results.isEmpty
             || self.usagePoolPresentation.codexAccounts.count > 1
-        guard legacyCountdown || hasPool else { return }
+        let isPopoverOpen = self.usagePoolPanel?.isShown == true
+        let colab = isPopoverOpen ? self.usagePoolPresentation.colabUsage : nil
+        let colabDelay = [colab?.reading?.freshUntil, colab?.session?.expiresAt].compactMap { $0 }
+            .filter { $0 >= now }.min().map { $0.timeIntervalSince(now) + Self.menuBarCountdownRefreshEpsilon }
+        guard legacyCountdown || hasPool || colabDelay != nil else { return }
 
         let resetDates = self.menuBarCountdownProviders().compactMap { provider in
             self.menuBarMetricWindow(
@@ -23,7 +27,6 @@ extension StatusItemController {
                 snapshot: self.store.snapshot(for: provider))?.resetsAt
         }
         let legacyDelay = legacyCountdown ? Self.menuBarCountdownRefreshDelay(resetDates: resetDates, now: now) : nil
-        let isPopoverOpen = self.usagePoolPanel?.isShown == true
         let allAccounts = claude + self.usagePoolPresentation.codexAccounts
         let poolDelay: TimeInterval? = if !hasPool {
             nil
@@ -35,7 +38,7 @@ extension StatusItemController {
             min(Self.closedPoolRefreshMaxDelay,
                 Self.closedUsagePoolRefreshDelay(presentation: self.usagePoolPresentation, now: now))
         }
-        guard let delay = [legacyDelay, poolDelay].compactMap({ $0 }).min() else { return }
+        guard let delay = [legacyDelay, poolDelay, colabDelay].compactMap({ $0 }).min() else { return }
 
         // Never wake later than a deadline (or main's 60s cadence): when coalescing a longer wait,
         // subtract the tolerance from the target sleep so the OS wakes inside [delay - tol, delay].

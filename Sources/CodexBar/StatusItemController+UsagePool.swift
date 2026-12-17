@@ -43,6 +43,7 @@ extension StatusItemController {
         self.flushPendingStoreMenuChange()
         // Opening always reflects claude-swap's current login, even if a change event was missed.
         if !SettingsStore.isRunningTests { self.store.reloadUsagePoolClaudeCache() }
+        self.store.scheduleColabRefresh()
         self.refreshUsagePoolPresentation(includePanelDetails: true)
         let panel = self.makeUsagePoolPanel()
         self.usagePoolPanel = panel
@@ -224,6 +225,8 @@ extension StatusItemController {
         self.usagePoolPresentation.claudeManualRefreshReadings = self.store.claudeManualRefreshReadings
         self.usagePoolPresentation.codexManualRefreshReading = self.store.manualProviderReadings[.codex]
         self.usagePoolPresentation.geminiUsageReading = self.store.manualProviderReadings[.gx]
+        let colab = buildPanelDetails && self.store.geminiEnabled ? self.store.colabUsage : nil
+        if self.usagePoolPresentation.colabUsage != colab { self.usagePoolPresentation.colabUsage = colab }
         self.usagePoolPresentation.updateGemini(
             enabled: self.store.geminiEnabled, budget: self.store.snapshot(for: .gx)?.providerCost,
             environment: self.store.environmentBase, includeBilling: buildPanelDetails)

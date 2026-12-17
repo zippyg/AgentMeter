@@ -136,6 +136,7 @@ final class UsagePoolPresentation {
         if !self.scanStatus.isEmpty { self.scanStatus = [] }
         if !self.cachedCostDates.isEmpty { self.cachedCostDates = [:] }
         if self.geminiBilling != nil { self.geminiBilling = nil }
+        if self.colabUsage != nil { self.colabUsage = nil }
         if self.liveAgentCount != nil { self.liveAgentCount = nil }
         self.panelDetailsRevision &+= 1
     }
@@ -151,6 +152,7 @@ final class UsagePoolPresentation {
     private(set) var geminiEnabled = false
     private(set) var geminiBudget: ProviderCostSnapshot?
     var geminiUsageReading: UsageRefreshReading?
+    var colabUsage: ColabUsage?
     private(set) var geminiBilling: GXBilling?
     private(set) var agyUsage: AgyUsage?
     @ObservationIgnored private var agyUsageCache = AgyUsage.Cache()

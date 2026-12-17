@@ -53,6 +53,7 @@ extension UsageStore {
         _ = self.claudeSwapModeRevision
         _ = self.codexAccountSnapshots
         _ = self.overviewTokenSnapshots
+        _ = self.colabUsage
         _ = self.geminiHistory
         _ = self.importedCostSources
         _ = self.cachedOwnCostSources
@@ -193,6 +194,10 @@ final class UsageStore {
     var kiloScopeSnapshots: [KiloScopeSnapshot] = []
     var tokenSnapshots: [UsageProvider: CostUsageTokenSnapshot] = [:]
     var sharedCostExportFailures: Set<UsageProvider> = []
+    var colabUsage: ColabUsage?
+    @ObservationIgnored var colabReadings: [ColabReading]?
+    @ObservationIgnored var colabLastAttempt: ContinuousClock.Instant?
+    @ObservationIgnored var colabRefreshInFlight = false
     var geminiHistory: GXAnalytics.History?
     @ObservationIgnored var geminiAnalyticsRefreshedAt: Date?
     var overviewTokenSnapshots: [UsageProvider: CostUsageTokenSnapshot] = [:]
@@ -697,6 +702,7 @@ final class UsageStore {
                 displayEnabledProviders: enabledProviderSet,
                 availableProviders: availableRefreshProviders)
             self.scheduleStorageFootprintRefresh(for: displayEnabledProviders)
+            self.scheduleColabRefresh()
 
             if manual, ownsSweep {
                 Task(priority: .utility) { [weak self] in

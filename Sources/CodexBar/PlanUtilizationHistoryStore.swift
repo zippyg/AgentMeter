@@ -110,7 +110,7 @@ private struct ProviderHistoryDocument: Codable {
     let accounts: [String: [PlanUtilizationSeriesHistory]]
 }
 
-struct PlanUtilizationHistoryStore {
+struct PlanUtilizationHistoryStore: Sendable {
     fileprivate static let providerSchemaVersion = 1
 
     let directoryURL: URL?
@@ -155,6 +155,24 @@ struct PlanUtilizationHistoryStore {
                 let data = try encoder.encode(payload)
                 try data.write(to: fileURL, options: Data.WritingOptions.atomic)
             }
+        } catch {
+            // Best-effort persistence only.
+        }
+    }
+
+    func loadColab() -> [ColabReading] {
+        guard let directoryURL,
+              let data = try? Data(contentsOf: directoryURL.appendingPathComponent("colab.json"))
+        else { return [] }
+        return (try? JSONDecoder().decode([ColabReading].self, from: data)) ?? []
+    }
+
+    func saveColab(_ readings: [ColabReading]) {
+        guard let directoryURL else { return }
+        do {
+            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            try JSONEncoder().encode(readings).write(
+                to: directoryURL.appendingPathComponent("colab.json"), options: .atomic)
         } catch {
             // Best-effort persistence only.
         }
