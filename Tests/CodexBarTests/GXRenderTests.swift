@@ -51,7 +51,15 @@ struct GXRenderTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let ledgerURL = directory.appendingPathComponent("gx-spend.jsonl")
-        let environment = ["AGENTMETER_GX_LEDGER": ledgerURL.path]
+        let logs = directory.appendingPathComponent(".claude/agent-logs")
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        try Data("""
+        {"state":"ok","read_at":"2026-12-07T12:00:00Z","windows":{
+          "five_hour":{"used":0.42,"resets_at":"2026-12-07T16:21:00Z"},
+          "weekly":{"used":0.65,"resets_at":"2026-12-10T12:00:00Z"}
+        }}
+        """.utf8).write(to: logs.appendingPathComponent("agy-usage.json"))
+        let environment = ["AGENTMETER_GX_LEDGER": ledgerURL.path, "HOME": directory.path]
         state.updateGemini(enabled: true, budget: nil, environment: environment)
         #expect(state.tabs.contains(.gemini))
         #expect(state.geminiBudget == nil)
@@ -82,6 +90,15 @@ struct GXRenderTests {
             codex: .init(primary: nil, secondary: weekly, updatedAt: now,
                          identity: .init(providerID: .codex, accountEmail: nil, accountOrganization: nil, loginMethod: "pro")),
             sources: sources, now: now)
+        let colabReadings = [(hours: -48.0, balance: 2500.0), (-24, 2486), (-16, 2478), (0, 2471.1)].map { sample in
+            ColabReading(timestamp: now.addingTimeInterval(sample.hours * 3600),
+                         balance: sample.balance, rate: 9.8, assignments: 1)
+        }
+        state.colabUsage = ColabUsage(
+            status: .current, reading: colabReadings.last,
+            session: ColabSession(model: "Qwen3.8 Flash Next", gpu: "G4",
+                                  started: now.timeIntervalSince1970 - 42 * 60, balanceStart: 2478, cap: 40),
+            days: ColabReading.dailyUsage(colabReadings, now: now))
         state.hideNames = true
         #expect(state.overviewLogin(.claude)?.session == session)
         #expect(state.overviewLogin(.codex)?.account.weekly == weekly)
@@ -94,7 +111,7 @@ struct GXRenderTests {
         for (tab, filename, height) in [
             (UsagePoolViewModel.Tab.gemini, "gemini-tab", 980.0),
             (.spend, "analytics-with-gemini", 1080.0),
-            (.overview, "overview", 630.0),
+            (.overview, "overview", 850.0),
         ] {
             state.tab = tab
             for dark in [true, false] {
