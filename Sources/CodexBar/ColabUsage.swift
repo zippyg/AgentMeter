@@ -7,6 +7,13 @@ struct ColabReading: Codable, Equatable, Sendable {
     let rate: Double
     let assignments: Int
 
+    var freshUntil: Date { self.timestamp.addingTimeInterval(10 * 60) }
+
+    func ageLabel(now: Date, calendar: Calendar = .current) -> String? {
+        guard now > self.freshUntil else { return nil }
+        return "as of \(UsagePoolViewModel.dateText(self.timestamp, now: now, calendar: calendar))"
+    }
+
     static func parse(_ output: String, timestamp: Date) -> Self? {
         let lines = output.split(whereSeparator: \.isNewline)
         func value(after prefix: String, before suffix: String = "") -> Substring? {
@@ -34,26 +41,53 @@ struct ColabReading: Codable, Equatable, Sendable {
 
     struct Day: Equatable, Sendable {
         let id: String
-        var units: Double
+        let units: Double
     }
 
     static func dailyUsage(_ readings: [Self], now: Date, calendar: Calendar = .current) -> [Day] {
         let firstDay = calendar.date(byAdding: .day, value: -29, to: calendar.startOfDay(for: now)) ?? now
-        var days: [Day] = []
+        var days: [Date: Double] = [:]
         var previous: Self?
         for reading in readings.sorted(by: { $0.timestamp < $1.timestamp }) where reading.timestamp <= now {
             defer { previous = reading }
             guard reading.timestamp >= firstDay else { continue }
-            let date = calendar.dateComponents([.year, .month, .day], from: reading.timestamp)
-            let key = FastISO8601Timestamp.formatDayKey(
-                year: date.year ?? 1970, month: date.month ?? 1, day: date.day ?? 1)
-            if days.last?.id != key { days.append(Day(id: key, units: 0)) }
-            // A positive change adds units. Only observed drops contribute to usage.
-            if let previous {
-                days[days.count - 1].units += max(0, previous.balance - reading.balance)
+            let day = calendar.startOfDay(for: reading.timestamp)
+            days[day, default: 0] += 0
+            guard let previous else { continue }
+            let elapsed = reading.timestamp.timeIntervalSince(previous.timestamp)
+            guard elapsed > 0 else { continue }
+            let drop = previous.balance - reading.balance
+            // A grant can hide usage, so use the previous rate to estimate a lower bound.
+            let units = drop < 0 ? max(0, previous.rate * (elapsed / 3600)) : drop
+            if elapsed <= 30 * 60 {
+                days[day, default: 0] += units
+                continue
+            }
+            var start = max(firstDay, previous.timestamp)
+            while start < reading.timestamp, let interval = calendar.dateInterval(of: .day, for: start) {
+                let end = min(interval.end, reading.timestamp)
+                days[interval.start, default: 0] += units * (end.timeIntervalSince(start) / elapsed)
+                start = end
             }
         }
-        return days
+        return days.keys.sorted().map { day in
+            let date = calendar.dateComponents([.year, .month, .day], from: day)
+            let key = FastISO8601Timestamp.formatDayKey(
+                year: date.year ?? 1970, month: date.month ?? 1, day: date.day ?? 1)
+            return Day(id: key, units: days[day, default: 0])
+        }
+    }
+
+    static func recording(_ reading: Self, in history: [Self]) -> [Self] {
+        let cutoff = reading.timestamp.addingTimeInterval(-35 * 86400)
+        var readings = history.filter { $0.timestamp >= cutoff }
+        if let last = readings.last, last.balance == reading.balance, last.assignments == reading.assignments,
+           (0..<3600).contains(reading.timestamp.timeIntervalSince(last.timestamp))
+        {
+            return readings
+        }
+        readings.append(reading)
+        return readings
     }
 
     static func units(_ value: Double) -> String {
@@ -67,15 +101,31 @@ struct ColabSession: Decodable, Equatable, Sendable {
     let started: TimeInterval
     let balanceStart: Double
     let cap: Double
+    private var modifiedAt = Date.distantPast
+
+    var expiresAt: Date { self.modifiedAt.addingTimeInterval(13 * 3600) }
 
     enum CodingKeys: String, CodingKey {
         case model, gpu, started, cap
         case balanceStart = "balance_start"
     }
 
-    func summary(for reading: ColabReading) -> String? {
+    static func load(from url: URL, for reading: ColabReading, now: Date) -> Self? {
+        guard reading.assignments > 0,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modified = attributes[.modificationDate] as? Date, modified <= now,
+              let data = try? Data(contentsOf: url),
+              var session = try? JSONDecoder().decode(Self.self, from: data),
+              session.started < reading.timestamp.timeIntervalSince1970
+        else { return nil }
+        session.modifiedAt = modified
+        return now <= session.expiresAt ? session : nil
+    }
+
+    func summary(for reading: ColabReading, now: Date) -> String? {
         let elapsed = reading.timestamp.timeIntervalSince1970 - self.started
-        guard elapsed >= 0, let minutes = Int(exactly: (elapsed / 60).rounded(.down)),
+        guard now <= self.expiresAt, reading.assignments > 0, elapsed > 0,
+              let minutes = Int(exactly: (elapsed / 60).rounded(.down)),
               !self.model.isEmpty, !self.gpu.isEmpty, self.cap > 0, self.balanceStart >= 0
         else { return nil }
         let used = ColabReading.units(max(0, self.balanceStart - reading.balance))
@@ -132,30 +182,27 @@ extension UsageStore {
             self.colabUsage = nil
             return
         }
-        if self.colabUsage == nil { self.colabUsage = ColabUsage() }
+        let historyStore = self.planUtilizationHistoryStore
+        let cached = self.colabReadings ?? historyStore.loadColab()
+        self.colabReadings = cached
+        if self.colabUsage == nil {
+            self.colabUsage = ColabUsage(
+                reading: cached.max(by: { $0.timestamp < $1.timestamp }),
+                days: ColabReading.dailyUsage(cached, now: Date()))
+        }
         let now = ContinuousClock.now
         guard !self.colabRefreshInFlight,
               self.colabLastAttempt.map({ $0.duration(to: now) >= .seconds(300) }) ?? true
         else { return }
         self.colabLastAttempt = now
         self.colabRefreshInFlight = true
-        let historyStore = self.planUtilizationHistoryStore
-        let cached = self.colabReadings
         Task.detached(priority: .utility) { [weak self] in
-            var readings = cached ?? historyStore.loadColab()
             let (status, reading) = await ColabUsage.fetch(binary: binary, environment: environment)
             let now = Date()
-            var session: ColabSession?
-            if let reading {
-                let cutoff = now.addingTimeInterval(-35 * 86400)
-                readings.removeAll { $0.timestamp < cutoff }
-                readings.append(reading)
-                historyStore.saveColab(readings)
-                if reading.assignments > 0,
-                   let data = try? Data(contentsOf: home.appendingPathComponent(".config/colab-model/state.json"))
-                {
-                    session = try? JSONDecoder().decode(ColabSession.self, from: data)
-                }
+            let readings = reading.map { ColabReading.recording($0, in: cached) } ?? cached
+            if readings != cached { historyStore.saveColab(readings) }
+            let session = reading.flatMap {
+                ColabSession.load(from: home.appendingPathComponent(".config/colab-model/state.json"), for: $0, now: now)
             }
             let latest = reading ?? readings.max(by: { $0.timestamp < $1.timestamp })
             let usage = ColabUsage(

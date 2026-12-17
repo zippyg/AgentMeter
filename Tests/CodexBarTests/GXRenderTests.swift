@@ -90,20 +90,36 @@ struct GXRenderTests {
             codex: .init(primary: nil, secondary: weekly, updatedAt: now,
                          identity: .init(providerID: .codex, accountEmail: nil, accountOrganization: nil, loginMethod: "pro")),
             sources: sources, now: now)
-        let colabReadings = [(hours: -48.0, balance: 2500.0), (-24, 2486), (-16, 2478), (0, 2471.1)].map { sample in
+        let colabReadings = [(hours: -48.0, balance: 2500.0), (-24, 2486), (-16, 2478), (-0.25, 2471.1)].map { sample in
             ColabReading(timestamp: now.addingTimeInterval(sample.hours * 3600),
                          balance: sample.balance, rate: 9.8, assignments: 1)
         }
+        let reading = try #require(colabReadings.last)
+        let stateURL = directory.appendingPathComponent("state.json")
+        try Data("""
+        {"model":"Qwen3.8 Flash Next","gpu":"G4","started":\(reading.timestamp.timeIntervalSince1970 - 42 * 60),
+        "balance_start":2478,"cap":40}
+        """.utf8).write(to: stateURL)
+        try FileManager.default.setAttributes([.modificationDate: reading.timestamp], ofItemAtPath: stateURL.path)
         state.colabUsage = ColabUsage(
-            status: .current, reading: colabReadings.last,
-            session: ColabSession(model: "Qwen3.8 Flash Next", gpu: "G4",
-                                  started: now.timeIntervalSince1970 - 42 * 60, balanceStart: 2478, cap: 40),
+            status: .current, reading: reading, session: ColabSession.load(from: stateURL, for: reading, now: now),
             days: ColabReading.dailyUsage(colabReadings, now: now))
         state.hideNames = true
         #expect(state.overviewLogin(.claude)?.session == session)
         #expect(state.overviewLogin(.codex)?.account.weekly == weekly)
         #expect(state.providerCosts[.gx]?.tokens == 142_933)
         #expect(state.analytics?.engines.map(\.id) == ["claude", "codex", "gemini"])
+
+        let age = "as of \(UsagePoolViewModel.dateText(reading.timestamp, now: now))"
+        let popover = UsagePoolPopoverView(state: state)
+        let width = UsagePoolPopoverView.panelWidth - 32
+        let gemini = RefreshTestRendering.text(in: VStack(alignment: .leading) { popover.gemini }, width: width)
+        let overview = RefreshTestRendering.text(
+            in: popover.geminiQuotaCard(state.agyUsage, colab: state.colabUsage), width: width)
+        #expect(gemini.contains("1 running · \(age)"))
+        #expect(gemini.contains("Qwen3.8 Flash Next on G4 · 42 min"))
+        #expect(gemini.contains("30 days:"))
+        #expect(overview.contains("units left · \(age)"))
 
         guard let dir = ProcessInfo.processInfo.environment["AGENTMETER_RENDER_DIR"] else { return }
         let output = URL(fileURLWithPath: dir, isDirectory: true)

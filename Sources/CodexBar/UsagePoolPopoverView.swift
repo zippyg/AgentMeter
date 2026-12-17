@@ -494,8 +494,9 @@ struct UsagePoolPopoverView: View {
                     tint: tint, geminiStatus: status)
             }
             if let colab, let reading = colab.reading {
-                let cached = colab.status == .current ? "" : " (cached)"
-                Text("Colab · \(ColabReading.units(reading.balance)) units left\(cached)")
+                let age = reading.ageLabel(now: self.model.now)
+                let freshness = age.map { " · \($0)" } ?? (colab.status == .current ? "" : " (cached)")
+                Text("Colab · \(ColabReading.units(reading.balance)) units left\(freshness)")
                     .font(.system(size: 12)).foregroundStyle(self.secondaryText)
             }
         }
@@ -601,14 +602,16 @@ struct UsagePoolPopoverView: View {
                 Text("Compute units").fontWeight(.medium)
                 Spacer()
                 if let reading = colab.reading {
+                    let age = reading.ageLabel(now: self.model.now)
+                    let activity = reading.assignments > 0 ? "\(reading.assignments) running" : "Idle"
                     HStack(spacing: 5) {
                         if reading.assignments > 0 {
-                            Circle().fill(colab.status == .current ? Color.green : Color.secondary)
+                            Circle().fill(age == nil ? Color.green : Color.secondary)
                                 .frame(width: 7, height: 7).accessibilityHidden(true)
-                            Text("\(reading.assignments) running")
-                        } else {
-                            Text("Idle").foregroundStyle(self.secondaryText)
                         }
+                        Text(age.map { "\(activity) · \($0)" } ?? activity)
+                            .foregroundStyle(reading.assignments > 0 && age == nil
+                                ? AnyShapeStyle(.primary) : AnyShapeStyle(self.secondaryText))
                     }.font(.system(size: 12))
                 }
             }.frame(minHeight: 19)
@@ -623,23 +626,20 @@ struct UsagePoolPopoverView: View {
                     let runway = hours.isFinite ? " · about \(hours.formatted(hoursFormat)) h left at this rate" : ""
                     Text(rate + runway).font(.system(size: 12)).foregroundStyle(self.secondaryText)
                 }
-                if let summary = colab.session?.summary(for: reading) {
+                if let summary = colab.session?.summary(for: reading, now: self.model.now) {
                     Text(summary).font(.system(size: 12)).foregroundStyle(self.secondaryText)
                 }
             }
             if let message = colab.status.message {
-                let freshness = colab.reading.flatMap {
-                    UsageRefreshReading(measuredAt: $0.timestamp, isCached: true).text(for: nil, now: self.model.now)
-                }
-                Text([message, freshness].compactMap { $0 }.joined(separator: " · "))
-                    .font(.system(size: 11)).foregroundStyle(self.secondaryText)
+                Text(message).font(.system(size: 11)).foregroundStyle(self.secondaryText)
             }
             Divider()
-            self.colabUsageChart(colab.days, tint: tint)
+            self.colabUsageChart(colab, tint: tint)
         }.poolCard()
     }
 
-    private func colabUsageChart(_ days: [ColabReading.Day], tint: Color) -> some View {
+    private func colabUsageChart(_ colab: ColabUsage, tint: Color) -> some View {
+        let days = colab.days
         let now = self.model.now
         let calendar = Calendar.current
         let today = AllAccountsDashboardModel.dayKey(from: now)
@@ -647,11 +647,18 @@ struct UsagePoolPopoverView: View {
             calendar.date(byAdding: .day, value: offset, to: now).map(AllAccountsDashboardModel.dayKey(from:))
         }
         let total = ColabReading.units(days.reduce(0) { $0 + $1.units })
+        let historyLabel = if !days.isEmpty {
+            "30 days: \(total) units"
+        } else if colab.reading != nil {
+            "No readings in the last 30 days"
+        } else {
+            "No local history"
+        }
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Units used").font(.subheadline).fontWeight(.medium)
                 Spacer()
-                Text(days.isEmpty ? "No local history" : "30 days: \(total) units")
+                Text(historyLabel)
                     .font(.subheadline).foregroundStyle(self.secondaryText)
             }
             if !days.isEmpty {
