@@ -11,7 +11,11 @@ struct ColabReading: Codable, Equatable, Sendable {
 
     func ageLabel(now: Date, calendar: Calendar = .current) -> String? {
         guard now > self.freshUntil else { return nil }
-        return "as of \(UsagePoolViewModel.dateText(self.timestamp, now: now, calendar: calendar))"
+        return self.asOfLabel(now: now, calendar: calendar)
+    }
+
+    func asOfLabel(now: Date, calendar: Calendar = .current) -> String {
+        "as of \(UsagePoolViewModel.dateText(self.timestamp, now: now, calendar: calendar))"
     }
 
     static func parse(_ output: String, timestamp: Date) -> Self? {
@@ -42,6 +46,19 @@ struct ColabReading: Codable, Equatable, Sendable {
     struct Day: Equatable, Sendable {
         let id: String
         let units: Double
+    }
+
+    func referenceBalance(in history: [Self]) -> Double {
+        let readings = history.sorted { $0.timestamp < $1.timestamp }
+        var reference = readings.first?.balance ?? self.balance
+        for (previous, reading) in zip(readings, readings.dropFirst()) {
+            if reading.balance - previous.balance > 50 {
+                reference = reading.balance
+            } else {
+                reference = max(reference, reading.balance)
+            }
+        }
+        return reference
     }
 
     static func dailyUsage(_ readings: [Self], now: Date, calendar: Calendar = .current) -> [Day] {
@@ -147,10 +164,21 @@ struct ColabUsage: Equatable, Sendable {
         }
     }
 
-    var status: Status = .loading
-    var reading: ColabReading?
-    var session: ColabSession?
-    var days: [ColabReading.Day] = []
+    let status: Status
+    let reading: ColabReading?
+    let session: ColabSession?
+    let days: [ColabReading.Day]
+    let referenceBalance: Double?
+
+    init(status: Status = .loading, reading: ColabReading? = nil, session: ColabSession? = nil,
+         history: [ColabReading], now: Date)
+    {
+        self.status = status
+        self.reading = reading ?? history.max(by: { $0.timestamp < $1.timestamp })
+        self.session = session
+        self.days = ColabReading.dailyUsage(history, now: now)
+        self.referenceBalance = self.reading?.referenceBalance(in: history)
+    }
 
     static func fetch(binary: String, environment: [String: String]) async -> (Status, ColabReading?) {
         do {
@@ -186,9 +214,7 @@ extension UsageStore {
         let cached = self.colabReadings ?? historyStore.loadColab()
         self.colabReadings = cached
         if self.colabUsage == nil {
-            self.colabUsage = ColabUsage(
-                reading: cached.max(by: { $0.timestamp < $1.timestamp }),
-                days: ColabReading.dailyUsage(cached, now: Date()))
+            self.colabUsage = ColabUsage(history: cached, now: Date())
         }
         let now = ContinuousClock.now
         guard !self.colabRefreshInFlight,
@@ -204,10 +230,8 @@ extension UsageStore {
             let session = reading.flatMap {
                 ColabSession.load(from: home.appendingPathComponent(".config/colab-model/state.json"), for: $0, now: now)
             }
-            let latest = reading ?? readings.max(by: { $0.timestamp < $1.timestamp })
             let usage = ColabUsage(
-                status: status, reading: latest, session: session,
-                days: ColabReading.dailyUsage(readings, now: now))
+                status: status, reading: reading, session: session, history: readings, now: now)
             await self?.finishColabRefresh(usage, readings: readings, binary: binary)
         }
     }

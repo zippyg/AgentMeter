@@ -597,89 +597,73 @@ struct UsagePoolPopoverView: View {
     }
 
     private func colabCard(_ colab: ColabUsage, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Text("Compute units").fontWeight(.medium)
-                Spacer()
-                if let reading = colab.reading {
-                    let age = reading.ageLabel(now: self.model.now)
-                    let activity = reading.assignments > 0 ? "\(reading.assignments) running" : "Idle"
-                    HStack(spacing: 5) {
-                        if reading.assignments > 0 {
-                            Circle().fill(age == nil ? Color.green : Color.secondary)
-                                .frame(width: 7, height: 7).accessibilityHidden(true)
-                        }
-                        Text(age.map { "\(activity) · \($0)" } ?? activity)
-                            .foregroundStyle(reading.assignments > 0 && age == nil
-                                ? AnyShapeStyle(.primary) : AnyShapeStyle(self.secondaryText))
-                    }.font(.system(size: 12))
-                }
-            }.frame(minHeight: 19)
-            if let reading = colab.reading {
-                Text("\(ColabReading.units(reading.balance)) units left")
-                    .font(.system(size: 18, weight: .semibold)).monospacedDigit()
-                if reading.assignments > 0 {
-                    let rate = "\(ColabReading.units(reading.rate)) units/h"
-                    let hours = reading.balance / reading.rate
-                    let hoursFormat = FloatingPointFormatStyle<Double>.number
-                        .precision(.fractionLength(hours < 1 ? 1 : 0))
-                    let runway = hours.isFinite ? " · about \(hours.formatted(hoursFormat)) h left at this rate" : ""
-                    Text(rate + runway).font(.system(size: 12)).foregroundStyle(self.secondaryText)
-                }
+        let total = colab.days.reduce(0) { $0 + $1.units }
+        return VStack(alignment: .leading, spacing: 9) {
+            if let reading = colab.reading, let reference = colab.referenceBalance {
+                let percent = reference > 0 ? max(0, (reference - reading.balance) / reference) * 100 : 0
+                let amount = "\(ColabReading.units(reading.balance)) left of \(ColabReading.units(reference))"
+                self.geminiAPIMeter("Compute units", percent: percent, tint: tint,
+                                   amount: "\(amount) · \(Self.colabActivity(reading))", singleLineAmount: true)
                 if let summary = colab.session?.summary(for: reading, now: self.model.now) {
                     Text(summary).font(.system(size: 12)).foregroundStyle(self.secondaryText)
                 }
+                Text(reading.asOfLabel(now: self.model.now))
+                    .font(.system(size: 12)).foregroundStyle(self.secondaryText)
+            } else {
+                Text("Compute units").fontWeight(.medium).frame(minHeight: 19)
             }
             if let message = colab.status.message {
                 Text(message).font(.system(size: 11)).foregroundStyle(self.secondaryText)
             }
-            Divider()
-            self.colabUsageChart(colab, tint: tint)
+            if total > 0 {
+                Divider()
+                self.colabUsageChart(colab.days, total: total, tint: tint)
+            }
         }.poolCard()
     }
 
-    private func colabUsageChart(_ colab: ColabUsage, tint: Color) -> some View {
-        let days = colab.days
+    private static func colabActivity(_ reading: ColabReading) -> String {
+        guard reading.assignments > 0 else { return "Idle" }
+        let activity = "\(reading.assignments) running · \(ColabReading.units(reading.rate)) units/h"
+        let hours = reading.balance / reading.rate
+        guard hours.isFinite else { return activity }
+        let format = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(hours < 1 ? 1 : 0))
+        return "\(activity) · ~\(hours.formatted(format)) h left"
+    }
+
+    private func colabUsageChart(_ days: [ColabReading.Day], total: Double, tint: Color) -> some View {
         let now = self.model.now
         let calendar = Calendar.current
         let today = AllAccountsDashboardModel.dayKey(from: now)
         let domain = (-29...0).compactMap { offset in
             calendar.date(byAdding: .day, value: offset, to: now).map(AllAccountsDashboardModel.dayKey(from:))
         }
-        let total = ColabReading.units(days.reduce(0) { $0 + $1.units })
-        let historyLabel = if !days.isEmpty {
-            "30 days: \(total) units"
-        } else if colab.reading != nil {
-            "No readings in the last 30 days"
-        } else {
-            "No local history"
-        }
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Units used").font(.subheadline).fontWeight(.medium)
                 Spacer()
-                Text(historyLabel)
+                Text("30 days: \(ColabReading.units(total)) units")
                     .font(.subheadline).foregroundStyle(self.secondaryText)
             }
-            if !days.isEmpty {
-                self.dailyUsageBars(
-                    days.map { ($0.id, $0.units) }, domain: domain, highlight: today,
-                    tint: tint, valueLabel: "Compute units")
-                    .accessibilityLabel("Daily Colab compute units used, last 30 days")
-                HStack {
-                    Text(domain.first.map(UsagePoolViewModel.axisDateText) ?? "")
-                    Spacer()
-                    if let reading = days.last(where: { $0.id == today }) {
-                        Text("Today \(ColabReading.units(reading.units)) units")
-                    } else {
-                        Text(UsagePoolViewModel.axisDateText(today))
-                    }
-                }.font(.system(size: 11)).foregroundStyle(self.secondaryText)
-            }
+            self.dailyUsageBars(
+                days.map { ($0.id, $0.units) }, domain: domain, highlight: today,
+                tint: tint, valueLabel: "Compute units")
+                .accessibilityLabel("Daily Colab compute units used, last 30 days")
+            HStack {
+                Text(domain.first.map(UsagePoolViewModel.axisDateText) ?? "")
+                Spacer()
+                if let reading = days.last(where: { $0.id == today }) {
+                    Text("Today \(ColabReading.units(reading.units)) units")
+                } else {
+                    Text(UsagePoolViewModel.axisDateText(today))
+                }
+            }.font(.system(size: 11)).foregroundStyle(self.secondaryText)
         }
     }
 
-    private func geminiAPIMeter(_ title: String, percent: Double, tint: Color, amount: String) -> some View {
+    private func geminiAPIMeter(
+        _ title: String, percent: Double, tint: Color, amount: String, singleLineAmount: Bool = false
+    ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(title).fontWeight(.medium)
@@ -689,7 +673,11 @@ struct UsagePoolPopoverView: View {
             .frame(minHeight: 19)
             UsageProgressBar(percent: percent, tint: tint, accessibilityLabel: title)
                 .accessibilityHidden(true)
-            Text(amount).font(.system(size: 12)).foregroundStyle(self.secondaryText)
+            Text(amount)
+                .font(.system(size: 12)).foregroundStyle(self.secondaryText)
+                .lineLimit(singleLineAmount ? 1 : nil)
+                .allowsTightening(singleLineAmount)
+                .minimumScaleFactor(singleLineAmount ? 0.8 : 1)
         }
     }
 

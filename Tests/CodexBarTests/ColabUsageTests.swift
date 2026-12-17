@@ -109,6 +109,21 @@ struct ColabUsageTests {
         #expect(ColabReading.recording(unchanged, in: [expired, oldest, stored]) == [oldest, stored])
     }
 
+    @Test func referenceBalanceTracksThePeakSinceTheLastTopUp() throws {
+        func reference(for balances: [Double]) throws -> Double {
+            let readings = balances.enumerated().map { index, balance in
+                ColabReading(timestamp: Self.timestamp.addingTimeInterval(Double(index) * 300),
+                             balance: balance, rate: 0, assignments: 0)
+            }
+            let current = try #require(readings.last)
+            return current.referenceBalance(in: readings.count == 1 ? [] : readings.reversed())
+        }
+        #expect(try reference(for: [2499.56]) == 2499.56)
+        #expect(try reference(for: [2500, 2499.56, 2450]) == 2500)
+        #expect(try reference(for: [2500, 2300, 2350, 2340]) == 2500)
+        #expect(try reference(for: [2500, 2300, 2351, 2360, 2340]) == 2360)
+    }
+
     @Test func readingAgeUsesTheTimestampAndTheTenMinuteCutoff() throws {
         let calendar = Self.utcCalendar
         let timestamp = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12, minute: 25)))

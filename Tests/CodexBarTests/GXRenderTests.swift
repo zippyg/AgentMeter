@@ -103,7 +103,7 @@ struct GXRenderTests {
         try FileManager.default.setAttributes([.modificationDate: reading.timestamp], ofItemAtPath: stateURL.path)
         state.colabUsage = ColabUsage(
             status: .current, reading: reading, session: ColabSession.load(from: stateURL, for: reading, now: now),
-            days: ColabReading.dailyUsage(colabReadings, now: now))
+            history: colabReadings, now: now)
         state.hideNames = true
         #expect(state.overviewLogin(.claude)?.session == session)
         #expect(state.overviewLogin(.codex)?.account.weekly == weekly)
@@ -113,13 +113,30 @@ struct GXRenderTests {
         let age = "as of \(UsagePoolViewModel.dateText(reading.timestamp, now: now))"
         let popover = UsagePoolPopoverView(state: state)
         let width = UsagePoolPopoverView.panelWidth - 32
-        let gemini = RefreshTestRendering.text(in: VStack(alignment: .leading) { popover.gemini }, width: width)
+        let geminiTab = VStack(alignment: .leading) { popover.gemini }.font(.system(size: 14)).monospacedDigit()
+        let gemini = RefreshTestRendering.text(in: geminiTab, width: width)
         let overview = RefreshTestRendering.text(
             in: popover.geminiQuotaCard(state.agyUsage, colab: state.colabUsage), width: width)
-        #expect(gemini.contains("1 running · \(age)"))
+        #expect(gemini.contains("Compute units 1% used"))
+        #expect(gemini.contains("2,471.1 left of 2,500 · 1 running · 9.8 units/h · ~252 h left"))
         #expect(gemini.contains("Qwen3.8 Flash Next on G4 · 42 min"))
-        #expect(gemini.contains("30 days:"))
+        #expect(gemini.contains(age))
+        #expect(gemini.contains("30 days: 28.9 units"))
+        #expect(!gemini.contains("2,471.1 units left"))
         #expect(overview.contains("units left · \(age)"))
+
+        let runningColab = state.colabUsage
+        let idleReading = ColabReading(timestamp: now, balance: 2499.56, rate: 0, assignments: 0)
+        let idleColab = ColabUsage(status: .current, history: [idleReading], now: now)
+        state.colabUsage = idleColab
+        let idle = RefreshTestRendering.text(
+            in: VStack(alignment: .leading) { popover.gemini }.font(.system(size: 14)).monospacedDigit(), width: width)
+        #expect(idle.contains("Compute units 0% used"))
+        #expect(idle.contains("2,499.56 left of 2,499.56 · Idle"))
+        #expect(idle.hasSuffix(idleReading.asOfLabel(now: now)))
+        #expect(!idle.contains("Qwen3.8 Flash Next"))
+        #expect(!idle.contains("Units used"))
+        state.colabUsage = runningColab
 
         guard let dir = ProcessInfo.processInfo.environment["AGENTMETER_RENDER_DIR"] else { return }
         let output = URL(fileURLWithPath: dir, isDirectory: true)
