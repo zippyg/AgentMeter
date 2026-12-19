@@ -17,18 +17,103 @@ struct CostUsagePricingTests {
         #expect(CostUsagePricing.normalizeCodexModel("gpt-5.3-codex-spark") == "gpt-5.3-codex-spark")
     }
 
-    @Test func codexSolUsesCachedModelPricing() throws {
-        // The installed models.dev cache's OpenAI entry, without any account or session data.
-        let catalog = try JSONDecoder().decode(ModelsDevCatalog.self, from: Data("""
-        {"openai":{"models":{"gpt-6.1-sol":{"id":"gpt-6.1-sol","cost":{
-          "input":2,"output":10,"cache_read":0.1}}}}}
-        """.utf8))
-        let root = try Self.cacheRoot()
-        ModelsDevCache.save(catalog: catalog, fetchedAt: Date(), cacheRoot: root)
-        let cost = try #require(CostUsagePricing.codexCostUSD(
-            model: "gpt-6.1-sol", inputTokens: 1_000_000, cachedInputTokens: 900_000,
-            outputTokens: 10_000, modelsDevCacheRoot: root))
-        #expect(abs(cost - 0.39) < 0.000001)
+    @Test(arguments: [
+        ("gpt-6.1-sol", 0.275, 0.53),
+        ("gpt-6.2-sol", 0.275, 0.53),
+        ("gpt-6.2-astra", 1.10, 2.12),
+        ("gpt-6.3-astra", 1.10, 2.12),
+    ])
+    func codexPublishedContextPricing(model: String, shortCost: Double, longCost: Double) throws {
+        let root = try Self.seedModelsDevCache("""
+        {"openai":{"models":{"\(model)":{"id":"\(model)","cost":{
+          "input":50,"output":50,"cache_read":5,
+          "context_over_200k":{"input":100,"output":100,"cache_read":10}}}}}}
+        """)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let emptyCatalog = ModelsDevCatalog(providers: [:])
+        for catalog in [nil, emptyCatalog] {
+            let short = try #require(CostUsagePricing.codexCostUSD(
+                model: model, inputTokens: 250_000, cachedInputTokens: 150_000, outputTokens: 6_000,
+                modelsDevCatalog: catalog, modelsDevCacheRoot: root))
+            #expect(abs(short - shortCost) < 0.000001)
+            let long = try #require(CostUsagePricing.codexCostUSD(
+                model: model, inputTokens: 300_000, cachedInputTokens: 200_000, outputTokens: 6_000,
+                modelsDevCatalog: catalog, modelsDevCacheRoot: root))
+            #expect(abs(long - longCost) < 0.000001)
+        }
+    }
+
+    @Test func codexPublishedContextBoundary() throws {
+        let catalog = ModelsDevCatalog(providers: [:])
+        for (input, expected) in [(272_000, 0.544), (272_001, 1.088004)] {
+            let cost = try #require(CostUsagePricing.codexCostUSD(
+                model: "openai/gpt-6.2-sol", inputTokens: input, cachedInputTokens: 0, outputTokens: 0,
+                modelsDevCatalog: catalog))
+            #expect(abs(cost - expected) < 0.000001)
+        }
+    }
+
+    @Test func codexAutoReviewHasNoPublishedPrice() throws {
+        let root = try Self.seedModelsDevCache("""
+        {"openai":{"models":{"codex-auto-review":{"id":"codex-auto-review","cost":{"input":1,"output":1}}}}}
+        """)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cost = CostUsagePricing.codexCostUSD(
+            model: "openai/codex-auto-review", inputTokens: 100, cachedInputTokens: 50, outputTokens: 10,
+            modelsDevCacheRoot: root)
+        #expect(cost == nil)
+    }
+
+    @Test func repricingCachedAutoReviewKeepsTokensAndRemovesCost() throws {
+        let day = "2026-12-18"
+        let model = "codex-auto-review"
+        let range = CostUsageScanner.CostUsageDayRange(sinceKey: day, untilKey: day)
+        let days = [day: [model: [200, 160, 10]]]
+        let rows = [CostUsageScanner.CodexUsageRow(
+            day: day, model: model, turnID: "review", input: 200, cached: 160, output: 10)]
+        let batch = CostUsageScanner.CodexPricingBatch(
+            rows: rows, priorityTurns: ["review": .init(turnID: "review", model: "gpt-5.4")])
+        let catalog = ModelsDevCatalog(providers: [:])
+        var usage = CostUsageScanner.makeFileUsage(mtimeUnixMs: 0, size: 0, days: days, parsedBytes: nil)
+        usage.codexCostNanos = [day: [model: 1_000]]
+        usage.codexPriorityCostNanos = [day: [model: 1_000]]
+
+        #expect(CostUsageScanner.codexCatalogPriceKey(model, catalog: catalog) != "builtin")
+        CostUsageScanner.repriceCodexFile(&usage, batches: [batch], catalog: catalog)
+        var cache = CostUsageCache()
+        cache.days = days
+        cache.files["synthetic"] = usage
+
+        let report = CostUsageScanner.buildCodexReportFromCache(cache: cache, range: range, modelsDevCatalog: catalog)
+        let breakdown = try #require(report.data.first?.modelBreakdowns?.first)
+        #expect(breakdown.costUSD == nil)
+        #expect(breakdown.totalTokens == 210)
+    }
+
+    @Test func claudeMythos52UsesFable52Pricing() throws {
+        let catalog = ModelsDevCatalog(providers: [:])
+        for model in ["claude-mythos-5-2", "claude-fable-5-2", "claude-mythos-5-2@default"] {
+            let cost = try #require(CostUsagePricing.claudeCostUSD(
+                model: model, inputTokens: 100_000, cacheReadInputTokens: 100_000,
+                cacheCreationInputTokens: 200_000, cacheCreationInputTokens1h: 100_000, outputTokens: 100_000,
+                modelsDevCatalog: catalog))
+            #expect(abs(cost - 7.42) < 0.000001)
+        }
+    }
+
+    @Test(arguments: [89_999, 90_000, 90_001])
+    func claudeHaiku55PricesAllTokensByPromptLength(cached: Int) throws {
+        let root = try Self.seedModelsDevCache("""
+        {"anthropic":{"models":{"claude-haiku-5-5":{"id":"claude-haiku-5-5","cost":{
+          "input":0.1,"output":0.5,"cache_read":0.01,"cache_write":0.125}}}}}
+        """)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cost = try #require(CostUsagePricing.claudeCostUSD(
+            model: "claude-haiku-5-5", inputTokens: 6_000, cacheReadInputTokens: cached,
+            cacheCreationInputTokens: 4_000, cacheCreationInputTokens1h: 2_000, outputTokens: 10_000,
+            modelsDevCacheRoot: root))
+        let shortCost = 0.00625 + Double(cached) * 1e-8
+        #expect(abs(cost - shortCost * (cached > 90_000 ? 5 : 1)) < 0.000000001)
     }
 
     @Test

@@ -169,6 +169,7 @@ extension CostUsageScanner {
         priorityMetadata: CodexPriorityTurnMetadata) -> String
     {
         guard let model = priorityMetadata.model,
+              CostUsagePricing.normalizeCodexModel(row.model) != CostUsagePricing.codexAutoReviewModel,
               CostUsagePricing.codexPriorityCostUSD(
                   model: model,
                   inputTokens: row.input,
