@@ -1,6 +1,7 @@
 import Foundation
 
 enum CostUsagePricing {
+    static let codexAutoReviewModel = "codex-auto-review"
     private static let codexPriorityInputTokenLimit = 272_000
 
     struct CodexPricing {
@@ -183,6 +184,60 @@ enum CostUsagePricing {
             outputCostPerToken: 1.8e-4,
             cacheReadInputCostPerToken: nil,
             displayLabel: nil),
+    ]
+
+    // Provider rates for models whose tiers are not represented accurately by models.dev.
+    private static let codexSolStandard = CodexPricing(
+        inputCostPerToken: 2e-6,
+        outputCostPerToken: 1e-5,
+        cacheReadInputCostPerToken: 1e-7,
+        displayLabel: nil,
+        thresholdTokens: 272_000,
+        inputCostPerTokenAboveThreshold: 4e-6,
+        outputCostPerTokenAboveThreshold: 1.5e-5,
+        cacheReadInputCostPerTokenAboveThreshold: 2e-7)
+
+    private static let codexAstraStandard = CodexPricing(
+        inputCostPerToken: 8e-6,
+        outputCostPerToken: 4e-5,
+        cacheReadInputCostPerToken: 4e-7,
+        displayLabel: nil,
+        thresholdTokens: 272_000,
+        inputCostPerTokenAboveThreshold: 1.6e-5,
+        outputCostPerTokenAboveThreshold: 6e-5,
+        cacheReadInputCostPerTokenAboveThreshold: 8e-7)
+
+    private static let codexPublishedStandard: [String: CodexPricing] = [
+        "gpt-6.1-sol": codexSolStandard,
+        "gpt-6.2-sol": codexSolStandard,
+        "gpt-6.2-astra": codexAstraStandard,
+        "gpt-6.3-astra": codexAstraStandard,
+    ]
+
+    private static let fable52 = ClaudePricing(
+        inputCostPerToken: 8e-6,
+        outputCostPerToken: 4e-5,
+        cacheCreationInputCostPerToken: 1e-5,
+        cacheReadInputCostPerToken: 2e-7,
+        thresholdTokens: nil,
+        inputCostPerTokenAboveThreshold: nil,
+        outputCostPerTokenAboveThreshold: nil,
+        cacheCreationInputCostPerTokenAboveThreshold: nil,
+        cacheReadInputCostPerTokenAboveThreshold: nil)
+
+    private static let claudePublishedPricing: [String: ClaudePricing] = [
+        "claude-fable-5-2": fable52,
+        "claude-mythos-5-2": fable52,
+        "claude-haiku-5-5": ClaudePricing(
+            inputCostPerToken: 1e-7,
+            outputCostPerToken: 5e-7,
+            cacheCreationInputCostPerToken: 1.25e-7,
+            cacheReadInputCostPerToken: 1e-8,
+            thresholdTokens: 100_000,
+            inputCostPerTokenAboveThreshold: 5e-7,
+            outputCostPerTokenAboveThreshold: 2.5e-6,
+            cacheCreationInputCostPerTokenAboveThreshold: 6.25e-7,
+            cacheReadInputCostPerTokenAboveThreshold: 5e-8),
     ]
 
     private static let claude: [String: ClaudePricing] = [
@@ -377,7 +432,7 @@ enum CostUsagePricing {
 
         if let datedSuffix = trimmed.range(of: #"-\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) {
             let base = String(trimmed[..<datedSuffix.lowerBound])
-            if self.codex[base] != nil {
+            if self.codex[base] != nil || self.codexPublishedStandard[base] != nil || base == self.codexAutoReviewModel {
                 return base
             }
         }
@@ -410,7 +465,7 @@ enum CostUsagePricing {
 
         if let baseRange = trimmed.range(of: #"-\d{8}$"#, options: .regularExpression) {
             let base = String(trimmed[..<baseRange.lowerBound])
-            if self.claude[base] != nil {
+            if self.claude[base] != nil || self.claudePublishedPricing[base] != nil {
                 return base
             }
         }
@@ -427,6 +482,14 @@ enum CostUsagePricing {
         modelsDevCacheRoot: URL? = nil) -> Double?
     {
         let key = self.normalizeCodexModel(model)
+        guard key != self.codexAutoReviewModel else { return nil }
+        if let pricing = self.codexPublishedStandard[key] {
+            return self.codexCostUSD(
+                pricing: pricing,
+                inputTokens: inputTokens,
+                cachedInputTokens: cachedInputTokens,
+                outputTokens: outputTokens)
+        }
         if let lookup = self.modelsDevLookup(
             providerID: self.codexModelsDevProviderID,
             model: model,
@@ -447,6 +510,18 @@ enum CostUsagePricing {
             inputTokens: inputTokens,
             cachedInputTokens: cachedInputTokens,
             outputTokens: outputTokens)
+    }
+
+    static func codexPublishedPriceKey(model: String) -> String? {
+        let key = self.normalizeCodexModel(model)
+        if key == self.codexAutoReviewModel { return "unpriced-auto-review" }
+        guard let price = self.codexPublishedStandard[key] else { return nil }
+        return "standard|" + [
+            price.inputCostPerToken, price.outputCostPerToken, price.cacheReadInputCostPerToken,
+            price.inputCostPerTokenAboveThreshold, price.outputCostPerTokenAboveThreshold,
+            price.cacheReadInputCostPerTokenAboveThreshold,
+        ].map { $0.map { String($0.bitPattern) } ?? "" }.joined(separator: "|") +
+            "|\(price.thresholdTokens ?? -1)"
     }
 
     static func codexPriorityCostUSD(
@@ -593,6 +668,15 @@ enum CostUsagePricing {
         model: String, pricingDate: Date?, modelsDevCatalog: ModelsDevCatalog?, modelsDevCacheRoot: URL?) -> ClaudePricing?
     {
         let key = self.normalizeClaudeModel(model)
+        if let pricing = self.claudePublishedPricing[key] {
+            return pricing
+        }
+        if key.contains("@"),
+           let pricing = ModelsDevModelIDNormalizer.candidates(key).lazy
+               .compactMap({ self.claudePublishedPricing[$0] }).first
+        {
+            return pricing
+        }
         if let pricingDate,
            let historicalPricing = self.claudeHistoricalLongContext[key],
            let currentPricing = self.claude[key]

@@ -619,6 +619,11 @@ struct AllAccountsUsageCard: View {
             Text(self.showsDetails ? "\(self.model.window.rangeTitle) · API-equivalent" : "API-equivalent estimate")
                 .font(self.showsDetails ? .caption : .caption2).foregroundStyle(self.secondaryText)
                 .frame(maxWidth: .infinity, alignment: .trailing)
+            if self.model.unpricedTokens > 0 {
+                Text("\(UsageFormatter.tokenCountString(self.model.unpricedTokens)) tokens unpriced")
+                    .font(self.showsDetails ? .caption : .caption2).foregroundStyle(Color.orange)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
             if !self.showsDetails {
                 HStack(spacing: 4) {
                     Text("Today").foregroundStyle(self.secondaryText)
@@ -971,12 +976,14 @@ struct AllAccountsUsageCard: View {
             let includesGemini = self.model.engines.contains { $0.id == "gemini" }
             if self.model.unpriced.isEmpty {
                 if includesGemini {
-                    Text(self.model.scope == .gemini ? "Estimates from the gx ledger" : "Estimates from models.dev and the gx ledger")
+                    Text(self.model.scope == .gemini
+                        ? "Estimates from the gx ledger"
+                        : "Estimates from API rates and the gx ledger")
                 } else {
-                    Text("Priced at models.dev rates")
+                    Text("Estimates from API rates")
                 }
             } else {
-                let prefix = includesGemini ? "Some costs unavailable: " : "Unpriced, counted as $0: "
+                let prefix = includesGemini ? "Some costs unavailable: " : "Unpriced models: "
                 Text(prefix + self.model.unpriced.prefix(3).map {
                     "\($0.label) \(UsageFormatter.tokenCountString($0.tokens))"
                 }.joined(separator: ", ") + (self.model.unpriced.count > 3 ? ", and more" : ""))

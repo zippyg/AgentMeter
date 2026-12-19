@@ -78,6 +78,7 @@ extension CostUsageScanner {
     }
 
     static func codexCatalogPriceKey(_ model: String, catalog: ModelsDevCatalog) -> String {
+        if let publishedKey = CostUsagePricing.codexPublishedPriceKey(model: model) { return publishedKey }
         guard let price = catalog.pricing(providerID: "openai", modelID: model)?.pricing else { return "builtin" }
         return [
             price.inputCostPerToken, price.outputCostPerToken, price.cacheReadInputCostPerToken,
