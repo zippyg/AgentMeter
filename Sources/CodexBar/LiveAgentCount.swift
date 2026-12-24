@@ -19,6 +19,22 @@ struct LiveAgentCount: Equatable, Sendable {
     var codex = Breakdown()
     var gemini = Breakdown()
     var partial = false
+    /// Agents on the other machines, already included in the counts above.
+    var elsewhere: [Machine] = []
+
+    struct Machine: Equatable, Sendable {
+        let name: String
+        /// Nil when the machine has not answered lately; it then adds nothing.
+        let total: Int?
+    }
+
+    /// "Mac 15 · N4 9", or nil when no other machine is set up.
+    var machineSummary: String? {
+        guard !self.elsewhere.isEmpty else { return nil }
+        let here = self.total - self.elsewhere.compactMap(\.total).reduce(0, +)
+        return (["Mac \(here)"] + self.elsewhere.map { "\($0.name) \($0.total.map(String.init) ?? "?")" })
+            .joined(separator: " · ")
+    }
 
     var total: Int {
         self.claude.total + self.codex.total + self.gemini.total
@@ -167,9 +183,42 @@ struct LiveAgentCount: Equatable, Sendable {
     }
 
     static func read() -> Self? {
-        let count = self.readHost()
+        var count = self.readHost()
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        count?.addMachines(from: home.appendingPathComponent(self.machinesFile), now: Date())
         self.audit.record(count)
         return count
+    }
+
+    /// Written every minute by agent-os `ops/fleet-agents`, which asks each machine's T3.
+    static let machinesFile = "Library/Application Support/com.zain.agentmeter/remote-agents.json"
+    static let machinesMaximumAge: TimeInterval = 300
+
+    mutating func addMachines(from file: URL, now: Date) {
+        struct Reading: Decodable {
+            let name: String
+            let at: Double
+            /// T3 driver, then [sessions, subagents].
+            let agents: [String: [Int]]
+        }
+        guard let data = try? Data(contentsOf: file),
+              let readings = try? JSONDecoder().decode([Reading].self, from: data) else { return }
+        for reading in readings {
+            let age = now.timeIntervalSince1970 - reading.at
+            guard age < Self.machinesMaximumAge else {
+                self.elsewhere.append(Machine(name: reading.name, total: nil))
+                self.partial = true
+                continue
+            }
+            var total = 0
+            for (driver, counts) in reading.agents {
+                guard let engine = Engine(driver: driver), counts.count == 2, counts.allSatisfy({ $0 >= 0 }) else { continue }
+                self.add(counts[0], engine: engine, child: false)
+                self.add(counts[1], engine: engine, child: true)
+                total += counts[0] + counts[1]
+            }
+            self.elsewhere.append(Machine(name: reading.name, total: total))
+        }
     }
 
     private static func readHost() -> Self? {
