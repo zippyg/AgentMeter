@@ -238,6 +238,9 @@ struct UsagePoolPopoverView: View {
                     self.liveAgentTotal(
                         "Gemini", count: count.gemini, color: UsageMenuCardView.Model.progressColor(for: .gx))
                 }
+                if let machines = count.machineSummary {
+                    Text(machines).foregroundStyle(self.secondaryText)
+                }
             } else {
                 Text(self.didReadLiveAgents || self.readLiveAgents == nil ? "Agents unavailable" : "Counting agents…")
                     .foregroundStyle(self.secondaryText)
@@ -253,7 +256,7 @@ struct UsagePoolPopoverView: View {
         let summary = "\(count.total) agents. Claude \(count.claude.sessions) sessions and "
             + "\(count.claude.subagents) subagents. Codex \(count.codex.sessions) sessions and "
             + "\(count.codex.subagents) subagents. Gemini \(count.gemini.sessions) sessions and "
-            + "\(count.gemini.subagents) subagents."
+            + "\(count.gemini.subagents) subagents." + (count.machineSummary.map { " By machine: \($0)." } ?? "")
         return count.partial ? "\(summary) Observed counts may miss sessions or subagents the Mac cannot detect." : summary
     }
 

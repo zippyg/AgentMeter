@@ -6,6 +6,32 @@ import Testing
 
 struct LiveAgentCountTests {
     @Test
+    func addsAgentsOnOtherMachinesAndMarksASilentOne() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let json = """
+        [{"name": "N4", "at": 1000, "agents": {"claudeAgent": [7, 2], "codex": [1, 0], "unknown": [5, 5]}},
+         {"name": "VPS", "at": 100, "agents": {"claudeAgent": [9, 9]}}]
+        """
+        try json.write(to: file, atomically: true, encoding: .utf8)
+        var count = LiveAgentCount(claude: .init(sessions: 3, subagents: 1))
+        count.addMachines(from: file, now: Date(timeIntervalSince1970: 1060))
+        #expect(count.claude == .init(sessions: 10, subagents: 3))
+        #expect(count.codex == .init(sessions: 1, subagents: 0))
+        #expect(count.total == 14)
+        #expect(count.machineSummary == "Mac 4 · N4 10 · VPS ?")
+        #expect(count.partial)
+    }
+
+    @Test
+    func isUnchangedWithoutOtherMachines() {
+        var count = LiveAgentCount(claude: .init(sessions: 3, subagents: 1))
+        count.addMachines(from: URL(fileURLWithPath: "/nonexistent"), now: Date())
+        #expect(count == LiveAgentCount(claude: .init(sessions: 3, subagents: 1)))
+        #expect(count.machineSummary == nil)
+    }
+
+    @Test
     func countsActiveRunsByDriverAndOwnership() throws {
         let database = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: database) }
