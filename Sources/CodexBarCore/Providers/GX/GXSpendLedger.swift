@@ -630,14 +630,14 @@ public enum GXSpendLedger {
                 }
                 let size = Int(size64)
                 #if canImport(Darwin)
-                let modified = st.st_mtimespec
+                let modified = st.st_mtimespec, changed = st.st_ctimespec
                 #else
-                let modified = st.st_mtim
+                let modified = st.st_mtim, changed = st.st_ctim
                 #endif
                 let mtimeSec = modified.tv_sec
                 let mtimeNsec = modified.tv_nsec
-                let ctimeSec = st.st_ctimespec.tv_sec
-                let ctimeNsec = st.st_ctimespec.tv_nsec
+                let ctimeSec = changed.tv_sec
+                let ctimeNsec = changed.tv_nsec
                 let inode = st.st_ino
                 let timeZone = TimeZone.current
 
