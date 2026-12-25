@@ -1,5 +1,11 @@
-import Darwin
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 /// The shared boundary contains daily counters only, never transcript or account metadata.
 public struct SharedCostUsage: Codable, Sendable {
