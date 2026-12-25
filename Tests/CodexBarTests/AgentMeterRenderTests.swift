@@ -151,7 +151,7 @@ struct AgentMeterRenderTests {
         #expect(accountModels.map(\.seatName) == aliases)
         #expect(accountModels.filter { $0.seatIsLive == true }.map(\.seatName) == ["work-1"])
         #expect(accountModels.allSatisfy { $0.seatName?.contains("CLI active") != true })
-        controller.refreshUsagePoolPresentation(now: now)
+        controller.refreshUsagePoolPresentation(now: now, includePanelDetails: true)
         let local = try #require(controller.usagePoolPresentation.analytics?.providers.first { $0.id == "claude" }?
             .users.first { $0.row.label == NSUserName() })
         #expect(local.accounts.map(\.label).sorted() == aliases)

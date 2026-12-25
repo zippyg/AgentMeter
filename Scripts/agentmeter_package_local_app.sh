@@ -147,6 +147,10 @@ cat > "${contents}/Info.plist" <<PLIST
     <key>AgentMeterAppGroupIdentifier</key><string>group.com.zain.agentmeter</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
+    <key>LSEnvironment</key>
+    <dict>
+        <key>MallocSpaceEfficient</key><string>1</string>
+    </dict>
     <key>CFBundleIconFile</key><string>Icon-classic</string>
     <key>NSLocalNetworkUsageDescription</key><string>AgentMeter shares your sanitized AI usage snapshot with your paired iPhone and iPad on your local network.</string>
     <key>NSBonjourServices</key>
