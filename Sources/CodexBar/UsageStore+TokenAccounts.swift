@@ -742,7 +742,7 @@ extension UsageStore {
             browserDetection: self.browserDetection,
             selectedTokenAccountID: account?.id,
             tokenAccountTokenUpdater: { [weak self] provider, accountID, token in
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     guard let self, provider == contextProvider,
                           self.settings.tokenAccounts(for: provider)
                               .first(where: { $0.id == accountID })?.token == originalAccountToken
@@ -756,7 +756,7 @@ extension UsageStore {
                 }
             },
             providerManualTokenUpdater: { [weak self] provider, token in
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     guard let self, provider == .stepfun,
                           self.settings.stepfunToken == originalManualToken
                     else { return }
