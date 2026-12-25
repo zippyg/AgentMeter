@@ -1,5 +1,11 @@
-import Darwin
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 /// Lightweight lock-guarded file cache keyed by `(path, inode, size, mtime)`.
 /// Uses a single POSIX `stat()` call to skip reading and JSON-decoding unchanged config files.
@@ -27,12 +33,17 @@ package final class StatCachedFile<Value: Sendable>: @unchecked Sendable {
             self.lock.withLock { _ = self.entries.removeValue(forKey: path) }
             return nil
         }
+        #if canImport(Darwin)
+        let modified = info.st_mtimespec
+        #else
+        let modified = info.st_mtim
+        #endif
         let stamp = Stamp(
             path: path,
             inode: info.st_ino,
             size: info.st_size,
-            mtimeSec: info.st_mtimespec.tv_sec,
-            mtimeNsec: info.st_mtimespec.tv_nsec)
+            mtimeSec: modified.tv_sec,
+            mtimeNsec: modified.tv_nsec)
 
         if let cached = self.lock.withLock({ self.entries[path] }), cached.stamp == stamp {
             return cached.value

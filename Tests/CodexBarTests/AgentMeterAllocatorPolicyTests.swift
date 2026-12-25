@@ -4,7 +4,7 @@ import Testing
 
 @Suite(.serialized)
 struct AgentMeterAllocatorPolicyTests {
-    @Test @MainActor func `the allocator setting is not passed on to tools the app starts`() throws {
+    @Test @MainActor func `the allocator setting is not passed on to tools the app starts`() {
         let key = AgentMeterApp.allocatorEnvironmentKey
         let original = getenv(key).map { String(cString: $0) }
         defer {

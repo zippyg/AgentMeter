@@ -3,8 +3,14 @@ import CryptoKit
 #else
 import Crypto
 #endif
-import Darwin
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 public enum GXUsageError: LocalizedError, Sendable, Equatable {
     case ledgerMissing(String)
@@ -623,8 +629,13 @@ public enum GXSpendLedger {
                     throw GXUsageError.readFailed("ledger is larger than \(GXSpendLedger.maxLedgerBytes / 1_000_000) MB")
                 }
                 let size = Int(size64)
-                let mtimeSec = st.st_mtimespec.tv_sec
-                let mtimeNsec = st.st_mtimespec.tv_nsec
+                #if canImport(Darwin)
+                let modified = st.st_mtimespec
+                #else
+                let modified = st.st_mtim
+                #endif
+                let mtimeSec = modified.tv_sec
+                let mtimeNsec = modified.tv_nsec
                 let ctimeSec = st.st_ctimespec.tv_sec
                 let ctimeNsec = st.st_ctimespec.tv_nsec
                 let inode = st.st_ino

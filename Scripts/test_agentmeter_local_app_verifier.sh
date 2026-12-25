@@ -50,6 +50,10 @@ make_fixture() {
     <array>
         <string>_agentmeter._tcp</string>
     </array>
+    <key>LSEnvironment</key>
+    <dict>
+        <key>MallocSpaceEfficient</key><string>1</string>
+    </dict>
     <key>AgentMeterLocalBuild</key><true/>
 </dict>
 </plist>
@@ -160,7 +164,7 @@ mv "${GUARD_REPO}/dirty" "${TEMP_DIR}/dirty"
 mkdir -p "${TEMP_DIR}/fake-bin"
 cat > "${TEMP_DIR}/fake-bin/swift" <<'SWIFT'
 #!/usr/bin/env bash
-[[ "$*" == "build --build-system native -j 4 -c release --product AgentMeter" ]] || exit 2
+[[ "$*" == "build -j 3 --build-system native -c release --product AgentMeter -Xlinker -dead_strip" ]] || exit 2
 echo "fixture release build invoked" >&2
 exit 1
 SWIFT
