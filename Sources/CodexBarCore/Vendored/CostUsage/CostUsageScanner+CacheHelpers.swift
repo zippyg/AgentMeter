@@ -648,13 +648,8 @@ extension CostUsageScanner {
         let modifiedSeconds = Int64(info.st_mtim.tv_sec)
         let modifiedNanoseconds = Int64(info.st_mtim.tv_nsec)
         #else
-        #if canImport(Darwin)
-        let modified = info.st_mtimespec
-        #else
-        let modified = info.st_mtim
-        #endif
-        let modifiedSeconds = Int64(modified.tv_sec)
-        let modifiedNanoseconds = Int64(modified.tv_nsec)
+        let modifiedSeconds = Int64(info.st_mtimespec.tv_sec)
+        let modifiedNanoseconds = Int64(info.st_mtimespec.tv_nsec)
         #endif
         return CodexFileMetadata(
             path: path,
