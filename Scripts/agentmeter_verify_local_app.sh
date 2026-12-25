@@ -66,6 +66,7 @@ expect_plist CFBundlePackageType APPL
 expect_plist AgentMeterAppGroupIdentifier group.com.zain.agentmeter
 expect_plist AgentMeterLocalBuild true
 expect_plist NSLocalNetworkUsageDescription "AgentMeter shares your sanitized AI usage snapshot with your paired iPhone and iPad on your local network."
+expect_plist LSEnvironment:MallocSpaceEfficient 1
 expect_missing_plist CodexBuildTimestamp
 expect_missing_plist CodexBarTeamID
 

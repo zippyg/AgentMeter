@@ -9,6 +9,15 @@ import SwiftUI
 
 @main
 struct AgentMeterApp: App {
+    /// The package's Info.plist sets this, and malloc reads it before main: freed scan memory goes back to macOS at
+    /// once, where `malloc_zone_pressure_relief` returns nothing on macOS 27. From CodexBar #5795. The tools the app
+    /// starts must not inherit it.
+    static let allocatorEnvironmentKey = "MallocSpaceEfficient"
+
+    static func removeAllocatorEnvironmentOverride() {
+        unsetenv(self.allocatorEnvironmentKey)
+    }
+
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var settings: SettingsStore
     @State private var store: UsageStore
@@ -18,6 +27,7 @@ struct AgentMeterApp: App {
     private let account: AccountInfo
 
     init() {
+        Self.removeAllocatorEnvironmentOverride()
         if let exitCode = AgentMeterLocalAutomationCommand.executeIfRequested() {
             Darwin.exit(exitCode)
         }
