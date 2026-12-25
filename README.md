@@ -83,8 +83,9 @@ Install AgentMeter on this Mac from source, from https://github.com/zippyg/Agent
 2. Clone the repo into ~/Developer/AgentMeter (or update it with git pull if it is
    already there) and cd into it.
 3. Build and test with the native build system, which this package needs:
-     swift build --build-system native -c release --product AgentMeter
-     swift test --build-system native --filter AgentMeter
+     swift build --build-system native -c release --product AgentMeter $(./Scripts/swiftpm_clt_flags.sh)
+     swift test --build-system native --filter AgentMeter $(./Scripts/swiftpm_clt_flags.sh)
+   (The script adds what a Mac without the full Xcode needs, and nothing when Xcode is there.)
    If the build fails, show me the first error and stop.
 4. Package, install and verify:
      ./Scripts/agentmeter_package_local_app.sh
